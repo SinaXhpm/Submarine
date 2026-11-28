@@ -477,12 +477,16 @@ fn files_dir() -> PathBuf {
 /// name carries this process's id: another copy of Submarine (a portable
 /// one) numbers its tabs the same way.
 pub fn write_file(session_id: &str, ext: &str, contents: &str) -> Result<PathBuf, String> {
-    let dir = files_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| format!("couldn't make the folder for the .rdp file: {e}"))?;
+    write_file_in(&files_dir(), session_id, ext, contents)
+}
+
+/// `write_file`, into `dir`.
+fn write_file_in(dir: &Path, session_id: &str, ext: &str, contents: &str) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("couldn't make the folder for the .rdp file: {e}"))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
     }
     let safe: String = session_id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
     let path = dir.join(format!("{}-{safe}.{ext}", std::process::id()));
@@ -555,6 +559,8 @@ pub enum App {
     /// macOS: whatever opens `.rdp` files (Windows App).
     MacOpen,
     Remmina(PathBuf),
+    /// Remmina from the Snap Store: it has a /tmp of its own.
+    RemminaSnap(PathBuf),
     /// Remmina from Flathub, started by `flatpak` (this program).
     RemminaFlatpak(PathBuf),
     FreeRdp(PathBuf),
@@ -564,10 +570,31 @@ pub enum App {
 /// run it.
 const REMMINA_FLATPAK: &str = "org.remmina.Remmina";
 
+/// Whether `program` is a snap's command: snapd keeps them in a folder of its
+/// own (/snap/bin, or /var/lib/snapd/snap/bin where there's no /snap).
+fn is_snap(program: &Path) -> bool {
+    program.starts_with("/snap/bin") || program.starts_with("/var/lib/snapd/snap/bin")
+}
+
+/// A snap's runtime folder: in memory, this user's only, and at the same path
+/// inside the snap (its `XDG_RUNTIME_DIR`). Its /tmp isn't the system's, so a
+/// file for it goes here.
+fn snap_runtime_dir(snap: &str) -> Result<PathBuf, String> {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: getuid can't fail.
+        Ok(PathBuf::from(format!("/run/user/{}/snap.{snap}", unsafe { libc::getuid() })))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err(format!("{snap} is a snap: snaps run on Linux only"))
+    }
+}
+
 /// The RDP app this system has. Linux and the other Unixes: Remmina first
-/// (it asks for the password in a window), the system's own before the one
-/// from Flathub, else FreeRDP's SDL client (a window too), else its X11
-/// client. `find` looks a program up (`find_program`).
+/// (it asks for the password in a window), the one on PATH (the system's, or
+/// a snap) before the one from Flathub, else FreeRDP's SDL client (a window
+/// too), else its X11 client. `find` looks a program up (`find_program`).
 pub fn pick_app(find: impl Fn(&str) -> Option<PathBuf>) -> Result<App, String> {
     if cfg!(target_os = "windows") {
         let root = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
@@ -580,7 +607,7 @@ pub fn pick_app(find: impl Fn(&str) -> Option<PathBuf>) -> Result<App, String> {
         return Err("On a phone or tablet, RDP servers open in the built-in RDP client".into());
     }
     if let Some(program) = find("remmina") {
-        return Ok(App::Remmina(program));
+        return Ok(if is_snap(&program) { App::RemminaSnap(program) } else { App::Remmina(program) });
     }
     // Flatpak's script shows it is there, but can't hand it a file: `flatpak`
     // itself starts it.
@@ -625,6 +652,7 @@ pub struct Launcher {
 pub fn prepare(app: App, session_id: &str, address: &str, user: &str, options: &RdpOptions, password: Option<&str>) -> Result<Launcher, String> {
     let path_arg = |p: &PathBuf| p.to_string_lossy().into_owned();
     let flatpak = matches!(app, App::RemminaFlatpak(_));
+    let snap = matches!(app, App::RemminaSnap(_));
     Ok(match app {
         App::Mstsc(program) => {
             // Without it when it can't be protected: the app then asks.
@@ -640,9 +668,10 @@ pub fn prepare(app: App, session_id: &str, address: &str, user: &str, options: &
             let file = write_file(session_id, "rdp", &rdp_file(address, user, options, None))?;
             Launcher { name: "the app that opens .rdp files", program: PathBuf::from("/usr/bin/open"), args: vec![path_arg(&file)], tracked: false, file: Some(file), secret: false }
         }
-        App::Remmina(program) | App::RemminaFlatpak(program) => {
+        App::Remmina(program) | App::RemminaSnap(program) | App::RemminaFlatpak(program) => {
             let home = crate::ssh_config::home_dir().map(PathBuf::from);
-            let file = write_file(session_id, "remmina", &remmina_file(address, user, options, home.as_deref()))?;
+            let profile = remmina_file(address, user, options, home.as_deref());
+            let file = if snap { write_file_in(&snap_runtime_dir("remmina")?, session_id, "remmina", &profile)? } else { write_file(session_id, "remmina", &profile)? };
             let file_arg = path_arg(&file);
             let args = if flatpak {
                 // A Flatpak sees only some folders (Remmina: the home folder,
@@ -996,6 +1025,12 @@ mod tests {
         assert_eq!(pick_app(flathub), Ok(App::RemminaFlatpak("/usr/bin/flatpak".into())));
         assert!(pick_app(only("org.remmina.Remmina")).is_err(), "no flatpak to start it");
         assert!(pick_app(only("flatpak")).is_err(), "flatpak, no Remmina");
+        // Remmina from the Snap Store, where snapd keeps the snaps' commands.
+        let at = |dir: &'static str| move |p: &str| (p == "remmina").then(|| Path::new(dir).join(p));
+        assert_eq!(pick_app(at("/snap/bin")), Ok(App::RemminaSnap("/snap/bin/remmina".into())));
+        assert_eq!(pick_app(at("/var/lib/snapd/snap/bin")), Ok(App::RemminaSnap("/var/lib/snapd/snap/bin/remmina".into())));
+        assert_eq!(pick_app(at("/usr/local/bin")), Ok(App::Remmina("/usr/local/bin/remmina".into())));
+        assert_eq!(pick_app(at("/home/a/snap/bin")), Ok(App::Remmina("/home/a/snap/bin/remmina".into())));
         // Remmina first when both are there, the system's before Flathub's;
         // FreeRDP's SDL client before its X11 one.
         let both = |p: &str| matches!(p, "remmina" | "xfreerdp3").then(|| PathBuf::from(p));
@@ -1026,6 +1061,31 @@ mod tests {
         assert_eq!((fp.name, fp.tracked, fp.secret), ("Remmina", false, false));
         assert!(std::fs::read_to_string(&file).unwrap().starts_with("[remmina]\n"));
         let _ = std::fs::remove_file(file);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_snap_gets_its_file_where_it_can_see_it() {
+        let uid = unsafe { libc::getuid() };
+        let dir = PathBuf::from(format!("/run/user/{uid}/snap.remmina"));
+        assert_eq!(snap_runtime_dir("remmina"), Ok(dir.clone()));
+        // Only where this user has a runtime folder (a desktop session).
+        if !dir.parent().unwrap().is_dir() {
+            return;
+        }
+        let made = !dir.exists();
+        let r = prepare(App::RemminaSnap("/snap/bin/remmina".into()), "session-rdp-prep-snap", "h:1", "u", &RdpOptions::default(), Some("pw")).unwrap();
+        let file = r.file.clone().unwrap();
+        assert_eq!(file.parent(), Some(dir.as_path()));
+        assert_eq!(r.args, ["-c", &*file.to_string_lossy()]);
+        assert_eq!((r.name, r.tracked, r.secret), ("Remmina", false, false));
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        let _ = std::fs::remove_file(file);
+        if made {
+            let _ = std::fs::remove_dir(dir);
+        }
     }
 
     #[test]
