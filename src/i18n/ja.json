@@ -1058,7 +1058,7 @@
   "Logins": "ログイン情報",
   "Logs": "ログ",
   "logs failed": "ログの取得に失敗しました",
-  "Logs in with a key from an SSH agent on this device: 1Password, Bitwarden, Pageant or ssh-agent. Nothing is saved here, and the agent asks you to approve each use. In 1Password, turn on Settings → Developer → Use the SSH agent.": "このデバイスのSSHエージェント (1Password、Bitwarden、Pageant、ssh-agent) の鍵でログインします。ここには何も保存されず、使うたびにエージェントが承認を求めます。1Passwordでは Settings → Developer → Use the SSH agent をオンにしてください。",
+  "Logs in with a key from an SSH agent on this device: 1Password, Bitwarden, Pageant or ssh-agent. Nothing is saved here. In 1Password, turn on Settings → Developer → Use the SSH agent.": "このデバイスのSSHエージェント (1Password、Bitwarden、Pageant、ssh-agent) の鍵でログインします。ここには何も保存されません。1Passwordでは Settings → Developer → Use the SSH agent をオンにしてください。",
   "Look for a newer release on GitHub": "GitHubで新しいリリースを探す",
   "Maintenance": "メンテナンス",
   "Make a folder inside this one": "このフォルダー内にフォルダーを作成",

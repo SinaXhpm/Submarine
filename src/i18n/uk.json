@@ -1096,7 +1096,7 @@
   "Logins": "Облікові дані",
   "Logs": "Журнали",
   "logs failed": "не вдалося отримати журнали",
-  "Logs in with a key from an SSH agent on this device: 1Password, Bitwarden, Pageant or ssh-agent. Nothing is saved here, and the agent asks you to approve each use. In 1Password, turn on Settings → Developer → Use the SSH agent.": "Вхід ключем з SSH-агента на цьому пристрої: 1Password, Bitwarden, Pageant або ssh-agent. Тут нічого не зберігається, а агент просить підтвердити кожне використання. В 1Password увімкніть Settings → Developer → Use the SSH agent.",
+  "Logs in with a key from an SSH agent on this device: 1Password, Bitwarden, Pageant or ssh-agent. Nothing is saved here. In 1Password, turn on Settings → Developer → Use the SSH agent.": "Вхід ключем з SSH-агента на цьому пристрої: 1Password, Bitwarden, Pageant або ssh-agent. Тут нічого не зберігається. В 1Password увімкніть Settings → Developer → Use the SSH agent.",
   "Look for a newer release on GitHub": "Пошукати новіший випуск на GitHub",
   "Maintenance": "Обслуговування",
   "Make a folder inside this one": "Створити папку всередині цієї",

@@ -1058,7 +1058,7 @@
   "Logins": "Credenciales",
   "Logs": "Registros",
   "logs failed": "no se pudieron obtener los registros",
-  "Logs in with a key from an SSH agent on this device: 1Password, Bitwarden, Pageant or ssh-agent. Nothing is saved here, and the agent asks you to approve each use. In 1Password, turn on Settings → Developer → Use the SSH agent.": "Inicia sesión con una clave de un agente SSH de este dispositivo: 1Password, Bitwarden, Pageant o ssh-agent. Aquí no se guarda nada y el agente te pide aprobar cada uso. En 1Password, activa Settings → Developer → Use the SSH agent.",
+  "Logs in with a key from an SSH agent on this device: 1Password, Bitwarden, Pageant or ssh-agent. Nothing is saved here. In 1Password, turn on Settings → Developer → Use the SSH agent.": "Inicia sesión con una clave de un agente SSH de este dispositivo: 1Password, Bitwarden, Pageant o ssh-agent. Aquí no se guarda nada. En 1Password, activa Settings → Developer → Use the SSH agent.",
   "Look for a newer release on GitHub": "Buscar una versión más reciente en GitHub",
   "Maintenance": "Mantenimiento",
   "Make a folder inside this one": "Crear una carpeta dentro de esta",

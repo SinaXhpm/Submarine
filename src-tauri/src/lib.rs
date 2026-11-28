@@ -13786,7 +13786,7 @@ fn resolve_jump_auth(
     conn: &rusqlite::Connection,
     server_id: i32,
 ) -> Result<
-    // host, port, user, password, (private_key, passphrase, key_name), via an ssh-agent
+    // host, port, user, password, (private_key, passphrase, key_name), set to log in with an ssh-agent's keys
     Option<(String, i32, String, Option<String>, Option<(String, Option<String>, Option<String>)>, bool)>,
     String,
 > {
@@ -13858,8 +13858,7 @@ fn resolve_jump_auth(
         None
     };
 
-    let via_agent = cfg!(desktop) && server_auth_type == "agent";
-    Ok(Some((host, port, username, password, key_data, via_agent)))
+    Ok(Some((host, port, username, password, key_data, server_auth_type == "agent")))
 }
 
 /// What every hop of one connection shares: the target session's prompt
@@ -14077,7 +14076,7 @@ async fn connect_jump_host(
 ) -> Result<Vec<russh::client::Handle<ssh_manager::ClientHandler>>, String> {
     // Resolve the bastion synchronously and drop the DB guard before any await
     // (rusqlite Connection is not Send).
-    let ((host, port, user, password, key_data, via_agent), jump_name) = {
+    let ((host, port, user, password, key_data, agent_server), jump_name) = {
         let guard = ctx.db.lock().map_err(|_| "[STATE] LOCK_FAILED".to_string())?;
         let conn = guard
             .as_ref()
@@ -14092,8 +14091,10 @@ async fn connect_jump_host(
     for line in &target.log {
         ctx.log(line, "info");
     }
-    let save_to = if key_data.is_none() && !via_agent { SaveTarget::for_server(ctx.app, jump_server_id) } else { None };
-    let hop = Hop { target, password, key_data, cache_id: format!("jump{jump_server_id}"), save_to, via_agent };
+    // A typed password isn't saved for a server set to log in with an
+    // ssh-agent's keys, on a phone (no agent) either.
+    let save_to = if key_data.is_none() && !agent_server { SaveTarget::for_server(ctx.app, jump_server_id) } else { None };
+    let hop = Hop { target, password, key_data, cache_id: format!("jump{jump_server_id}"), save_to, via_agent: cfg!(desktop) && agent_server };
     reach_hop(ctx, hop, route, 0).await
 }
 
@@ -14857,8 +14858,10 @@ async fn initiate_connection(
         }
     };
     // A server set to log in with an ssh-agent's keys uses the agent whatever
-    // the device's "Use keys from an ssh-agent" setting says.
-    let via_agent = cfg!(desktop) && server_auth_type == "agent";
+    // the device's "Use keys from an ssh-agent" setting says. A password typed
+    // for it isn't saved, on a phone (no agent) either.
+    let agent_server = server_auth_type == "agent";
+    let via_agent = cfg!(desktop) && agent_server;
 
     // What ~/.ssh/config says about this host: an alias's address and port, a
     // User for a node saved without one, the agent (and, for later steps, the
@@ -15326,7 +15329,7 @@ async fn initiate_connection(
                     // Not for a quick connect (no saved server), a key login,
                     // or one through an ssh-agent (a saved password would
                     // replace the agent).
-                    save_to: if server_id > 0 && key_data.is_none() && !via_agent { SaveTarget::for_server(&app, server_id) } else { None },
+                    save_to: if server_id > 0 && key_data.is_none() && !agent_server { SaveTarget::for_server(&app, server_id) } else { None },
                     agent: AgentSlot::new(use_agent || via_agent, identity_agent.clone(), identities.clone()),
                     session_unusable: std::sync::atomic::AtomicBool::new(false),
                     server_time: std::sync::atomic::AtomicU64::new(0),

@@ -1058,7 +1058,7 @@
   "Logins": "登入資訊",
   "Logs": "記錄",
   "logs failed": "取得記錄失敗",
-  "Logs in with a key from an SSH agent on this device: 1Password, Bitwarden, Pageant or ssh-agent. Nothing is saved here, and the agent asks you to approve each use. In 1Password, turn on Settings → Developer → Use the SSH agent.": "使用此裝置上 SSH 代理程式中的金鑰登入：1Password、Bitwarden、Pageant 或 ssh-agent。這裡不會儲存任何內容，每次使用時代理程式都會請你核准。在 1Password 中，開啟 Settings → Developer → Use the SSH agent。",
+  "Logs in with a key from an SSH agent on this device: 1Password, Bitwarden, Pageant or ssh-agent. Nothing is saved here. In 1Password, turn on Settings → Developer → Use the SSH agent.": "使用此裝置上 SSH 代理程式中的金鑰登入：1Password、Bitwarden、Pageant 或 ssh-agent。這裡不會儲存任何內容。在 1Password 中，開啟 Settings → Developer → Use the SSH agent。",
   "Look for a newer release on GitHub": "在 GitHub 上尋找較新的發行版本",
   "Maintenance": "維護",
   "Make a folder inside this one": "在此資料夾中新增資料夾",

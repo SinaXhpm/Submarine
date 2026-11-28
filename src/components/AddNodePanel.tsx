@@ -828,7 +828,7 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                 <p className="text-[10px] text-zinc-500 ml-1">
                   {IS_MOBILE
                     ? t("This device has no SSH agent: the password is asked for when connecting.")
-                    : t("Logs in with a key from an SSH agent on this device: 1Password, Bitwarden, Pageant or ssh-agent. Nothing is saved here, and the agent asks you to approve each use. In 1Password, turn on Settings → Developer → Use the SSH agent.")}
+                    : t("Logs in with a key from an SSH agent on this device: 1Password, Bitwarden, Pageant or ssh-agent. Nothing is saved here. In 1Password, turn on Settings → Developer → Use the SSH agent.")}
                 </p>
               </div>
             )}

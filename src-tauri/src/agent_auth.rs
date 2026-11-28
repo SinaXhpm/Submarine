@@ -197,7 +197,7 @@ async fn find_agent() -> Option<AgentSession> {
             return Some(agent);
         }
     }
-    let home = std::env::var_os("HOME").map(std::path::PathBuf::from)?;
+    let home = std::path::PathBuf::from(crate::ssh_config::home_dir()?);
     for (path, source) in password_manager_sockets(&home) {
         if !path.exists() {
             continue;
@@ -221,6 +221,14 @@ fn password_manager_sockets(home: &std::path::Path) -> Vec<(std::path::PathBuf, 
     }
     out.push((home.join(".1password/agent.sock"), "1Password's SSH agent"));
     out.push((home.join(".bitwarden-ssh-agent.sock"), "Bitwarden's SSH agent"));
+    // Bitwarden from an app store keeps it in the app's own folder.
+    if cfg!(target_os = "macos") {
+        out.push((home.join("Library/Containers/com.bitwarden.desktop/Data/.bitwarden-ssh-agent.sock"), "Bitwarden's SSH agent"));
+    }
+    if cfg!(target_os = "linux") {
+        out.push((home.join("snap/bitwarden/current/.bitwarden-ssh-agent.sock"), "Bitwarden's SSH agent"));
+        out.push((home.join(".var/app/com.bitwarden.desktop/data/.bitwarden-ssh-agent.sock"), "Bitwarden's SSH agent"));
+    }
     out
 }
 
@@ -935,5 +943,20 @@ pub(crate) mod tests {
         assert!(!is_pipe_path(r"\\.\pipe\"));
         assert!(!is_pipe_path("/tmp/ssh-XXXX/agent.123"));
         assert!(!is_pipe_path(""));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn password_managers_agents_are_looked_for_where_each_install_keeps_them() {
+        let found: Vec<_> = password_manager_sockets(std::path::Path::new("/h")).into_iter().map(|(p, s)| (p.to_string_lossy().into_owned(), s)).collect();
+        assert_eq!(
+            found,
+            [
+                ("/h/.1password/agent.sock".to_string(), "1Password's SSH agent"),
+                ("/h/.bitwarden-ssh-agent.sock".to_string(), "Bitwarden's SSH agent"),
+                ("/h/snap/bitwarden/current/.bitwarden-ssh-agent.sock".to_string(), "Bitwarden's SSH agent"),
+                ("/h/.var/app/com.bitwarden.desktop/data/.bitwarden-ssh-agent.sock".to_string(), "Bitwarden's SSH agent"),
+            ]
+        );
     }
 }

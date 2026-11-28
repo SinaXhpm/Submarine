@@ -1058,7 +1058,7 @@
   "Logins": "लॉगिन",
   "Logs": "लॉग",
   "logs failed": "लॉग नहीं मिल सके",
-  "Logs in with a key from an SSH agent on this device: 1Password, Bitwarden, Pageant or ssh-agent. Nothing is saved here, and the agent asks you to approve each use. In 1Password, turn on Settings → Developer → Use the SSH agent.": "इस डिवाइस के SSH एजेंट की कुंजी से लॉग इन करता है: 1Password, Bitwarden, Pageant या ssh-agent। यहाँ कुछ भी सेव नहीं होता, और एजेंट हर इस्तेमाल की मंज़ूरी माँगता है। 1Password में Settings → Developer → Use the SSH agent चालू करें।",
+  "Logs in with a key from an SSH agent on this device: 1Password, Bitwarden, Pageant or ssh-agent. Nothing is saved here. In 1Password, turn on Settings → Developer → Use the SSH agent.": "इस डिवाइस के SSH एजेंट की कुंजी से लॉग इन करता है: 1Password, Bitwarden, Pageant या ssh-agent। यहाँ कुछ भी सेव नहीं होता। 1Password में Settings → Developer → Use the SSH agent चालू करें।",
   "Look for a newer release on GitHub": "GitHub पर नई रिलीज़ खोजें",
   "Maintenance": "रखरखाव",
   "Make a folder inside this one": "इसके अंदर एक फ़ोल्डर बनाएँ",

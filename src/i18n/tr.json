@@ -1058,7 +1058,7 @@
   "Logins": "Giriş bilgileri",
   "Logs": "Günlükler",
   "logs failed": "günlükler alınamadı",
-  "Logs in with a key from an SSH agent on this device: 1Password, Bitwarden, Pageant or ssh-agent. Nothing is saved here, and the agent asks you to approve each use. In 1Password, turn on Settings → Developer → Use the SSH agent.": "Bu cihazdaki bir SSH ajanının anahtarıyla giriş yapar: 1Password, Bitwarden, Pageant veya ssh-agent. Burada hiçbir şey kaydedilmez ve ajan her kullanım için onay ister. 1Password'de Settings → Developer → Use the SSH agent seçeneğini açın.",
+  "Logs in with a key from an SSH agent on this device: 1Password, Bitwarden, Pageant or ssh-agent. Nothing is saved here. In 1Password, turn on Settings → Developer → Use the SSH agent.": "Bu cihazdaki bir SSH ajanının anahtarıyla giriş yapar: 1Password, Bitwarden, Pageant veya ssh-agent. Burada hiçbir şey kaydedilmez. 1Password'de Settings → Developer → Use the SSH agent seçeneğini açın.",
   "Look for a newer release on GitHub": "GitHub'da daha yeni bir sürüm ara",
   "Maintenance": "Bakım",
   "Make a folder inside this one": "Bu klasörün içinde bir klasör oluştur",

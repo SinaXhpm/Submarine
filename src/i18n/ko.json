@@ -1058,7 +1058,7 @@
   "Logins": "로그인 정보",
   "Logs": "로그",
   "logs failed": "로그를 가져오지 못했습니다",
-  "Logs in with a key from an SSH agent on this device: 1Password, Bitwarden, Pageant or ssh-agent. Nothing is saved here, and the agent asks you to approve each use. In 1Password, turn on Settings → Developer → Use the SSH agent.": "이 기기의 SSH 에이전트(1Password, Bitwarden, Pageant, ssh-agent)에 있는 키로 로그인합니다. 여기에는 아무것도 저장되지 않으며, 사용할 때마다 에이전트가 승인을 요청합니다. 1Password에서는 Settings → Developer → Use the SSH agent을(를) 켜세요.",
+  "Logs in with a key from an SSH agent on this device: 1Password, Bitwarden, Pageant or ssh-agent. Nothing is saved here. In 1Password, turn on Settings → Developer → Use the SSH agent.": "이 기기의 SSH 에이전트(1Password, Bitwarden, Pageant, ssh-agent)에 있는 키로 로그인합니다. 여기에는 아무것도 저장되지 않습니다. 1Password에서는 Settings → Developer → Use the SSH agent을(를) 켜세요.",
   "Look for a newer release on GitHub": "GitHub에서 새 릴리스 찾기",
   "Maintenance": "유지 관리",
   "Make a folder inside this one": "이 폴더 안에 폴더 만들기",
