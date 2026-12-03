@@ -1,16 +1,16 @@
 <div align="center">
   <img src="src/assets/logo.png" alt="Submarine logo" width="120" />
   <h1>Submarine — SSH, SFTP, FTP, RDP, VNC &amp; Telnet Client</h1>
-  <p><strong>A fast, free, open-source remote-access client for Windows, macOS, Linux and Android.</strong></p>
+  <p><strong>A fast, free, open-source remote-access client for Windows, macOS, Linux, Android, iPhone and iPad.</strong></p>
   <p>Terminal, dual-pane SFTP and FTP, port forwarding, folder mirror, remote desktops, encrypted profile sync and an optional AI assistant in one native window. Built with Rust and Tauri.</p>
   <p>
     <a href="https://github.com/sinaxhpm/submarine/releases"><img alt="release" src="https://img.shields.io/github/v/release/sinaxhpm/submarine?include_prereleases" /></a>
     <a href="https://github.com/sinaxhpm/submarine/releases"><img alt="downloads" src="https://img.shields.io/github/downloads/sinaxhpm/submarine/total" /></a>
     <a href="https://github.com/sinaxhpm/submarine/actions"><img alt="ci" src="https://img.shields.io/github/actions/workflow/status/sinaxhpm/submarine/release.yml?event=push" /></a>
-    <img alt="platforms" src="https://img.shields.io/badge/platform-windows%20%7C%20macos%20%7C%20linux%20%7C%20android-blue" />
+    <img alt="platforms" src="https://img.shields.io/badge/platform-windows%20%7C%20macos%20%7C%20linux%20%7C%20android%20%7C%20ios-blue" />
     <img alt="license" src="https://img.shields.io/badge/license-MIT-green" />
   </p>
-  <p><a href="https://submarine.sinaxhpm.com/">Website</a> · <a href="https://submarine.sinaxhpm.com/security/">How your data is protected</a> · <a href="https://submarine.sinaxhpm.com/privacy/">Privacy</a> · <a href="https://github.com/sinaxhpm/submarine/releases">Download</a></p>
+  <p><a href="https://submarine.sinaxhpm.com/">Website</a> · <a href="https://submarine.sinaxhpm.com/security/">How your data is protected</a> · <a href="https://submarine.sinaxhpm.com/privacy/">Privacy</a> · <a href="https://github.com/sinaxhpm/submarine/releases">Download</a> · <a href="https://apps.apple.com/app/id6825098521">App Store (iPhone, iPad)</a></p>
 </div>
 
 ---
@@ -19,7 +19,7 @@
   <img src="docs/screenshots/hero.png" alt="Submarine main window: an SSH terminal on the left and the dual-pane SFTP browser (local folder on top, remote folder below) open on the right" width="900" />
 </div>
 
-> **TL;DR** — Submarine is a free, open-source SSH, SFTP and FTP client for Windows, macOS, Linux and Android. It replaces the usual PuTTY + WinSCP + FileZilla + tunnel-manager (+ Remmina / VNC viewer) stack with one tabbed window per server: terminal, SFTP and FTP, port forwarding (SOCKS / HTTP / local / remote), folder mirror, server info, Docker, and RDP, VNC and Telnet sessions. Profiles are encrypted on your device, and optional cloud sync can keep them in step across your machines and your phone. An optional AI assistant works on a server with your own AI provider, and AI agents on your computer, such as Claude Code, can work through Submarine without getting your passwords, keys or the server's address. Built with Rust and Tauri. MIT licensed.
+> **TL;DR** — Submarine is a free, open-source SSH, SFTP and FTP client for Windows, macOS, Linux, Android, iPhone and iPad. It replaces the usual PuTTY + WinSCP + FileZilla + tunnel-manager (+ Remmina / VNC viewer) stack with one tabbed window per server: terminal, SFTP and FTP, port forwarding (SOCKS / HTTP / local / remote), folder mirror, server info, Docker, and RDP, VNC and Telnet sessions. Profiles are encrypted on your device, and optional cloud sync can keep them in step across your machines and your phone. An optional AI assistant works on a server with your own AI provider, and AI agents on your computer, such as Claude Code, can work through Submarine without getting your passwords, keys or the server's address. Built with Rust and Tauri. MIT licensed.
 
 ## At a glance
 
@@ -30,7 +30,7 @@
 - **Access for AI agents** — an agent on your computer, such as Claude Code, can work on your servers through Submarine over MCP: you approve each access, and it never gets a password, a key or the server's address
 - **Watch many servers at once** — split view for two sessions, a **Wall** pinboard for any terminals across hosts, and **broadcast input** to several sessions at once
 - **Works with your existing SSH setup** — reads `~/.ssh/config` (Include, Match, ProxyJump, ProxyCommand, IdentityFile, certificates), logs in with keys from **ssh-agent / Pageant / the Windows OpenSSH agent**, trusts your `known_hosts`
-- **Native and cross-platform** — Windows, macOS (one app for Apple Silicon and Intel), Linux (`.deb` / `.rpm` / Arch / AppImage) and Android, with iPhone and iPad builds for the App Store, and the same encrypted vault on all of them
+- **Native and cross-platform** — Windows, macOS (one app for Apple Silicon and Intel), Linux (`.deb` / `.rpm` / Arch / AppImage) and Android, plus iPhone and iPad from the [App Store](https://apps.apple.com/app/id6825098521), and the same encrypted vault on all of them
 - **Encrypted profiles** — Argon2id + AES-256-GCM on your device; open a profile with **Windows Hello** or an **Android fingerprint** if you turn that on
 - **Optional cloud sync** — records are encrypted before upload; use the hosted server, or [point Submarine at your own](#cloud-sync-optional)
 - **Import from anywhere** — PuTTY `.reg`, MobaXterm `.mxtsessions`, OpenSSH config and Submarine JSON exports
@@ -304,7 +304,8 @@ Pick a binary from the [latest release](https://github.com/sinaxhpm/submarine/re
 | Arch / Manjaro / EndeavourOS | `.pkg.tar.zst` — `sudo pacman -U submarine-*.pkg.tar.zst` |
 | Any Linux | `.AppImage` — `chmod +x` and double-click; a Flatpak can be built from `packaging/flatpak` |
 | Android 7.0+ | `.apk` — sideload, no Play Store required |
-| iPhone / iPad (iOS 15+), and macOS signed by Apple | the beta on [TestFlight](https://testflight.apple.com/join/TmefAPrY) — install Apple's TestFlight app, then open the link |
+| iPhone / iPad (iOS 15+) | the [App Store](https://apps.apple.com/app/id6825098521) (free) |
+| macOS signed by Apple, and iPhone / iPad betas | the beta on [TestFlight](https://testflight.apple.com/join/TmefAPrY) — install Apple's TestFlight app, then open the link; the Mac App Store version is with Apple's review |
 
 The Windows `.exe` installs for the current user and needs no administrator rights; `/S` installs silently and `/D=<folder>` (last on the line) picks the folder. The `.msi` installs for all users.
 
@@ -446,7 +447,7 @@ Yes. Install the APK, turn on cloud sync, and unlock with the same master passwo
 
 ### Is there an iPhone or iPad app?
 
-The same source builds for iPhone and iPad (iOS and iPadOS 15 or later). The beta is on [TestFlight](https://testflight.apple.com/join/TmefAPrY), and the App Store version is with Apple's review. It works like the Android app: terminal, SFTP, port forwarding, VNC and the built-in RDP client, the same vault and sync. Exports land in the app's folder in the Files app; there are no folder mirrors, and no files are shared with an RDP server.
+The same source builds for iPhone and iPad (iOS and iPadOS 15 or later). Get it free on the [App Store](https://apps.apple.com/app/id6825098521); betas are on [TestFlight](https://testflight.apple.com/join/TmefAPrY). It works like the Android app: terminal, SFTP, port forwarding, VNC and the built-in RDP client, the same vault and sync. Exports land in the app's folder in the Files app; there are no folder mirrors, and no files are shared with an RDP server.
 
 ### Is Submarine on the Play Store?
 
