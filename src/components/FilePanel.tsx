@@ -19,6 +19,7 @@ import { COMPARE_LABEL, CompareMark, compareListings } from "../fs/compare";
 import { useConfirm, useOverwritePrompt, OverwriteChoice } from "../ui/confirm";
 import { useBackdropClose } from "../ui/backdrop";
 import { IS_ANDROID, IS_IOS, IS_MOBILE, IS_WINDOWS } from "../util/platform";
+import { FILE_SHORTCUTS, matchClick, matchShortcut } from "../util/shortcuts";
 import { nameFilterMatcher } from "../util/nameFilter";
 import { BOOKMARKS_MAX, readBookmarks, writeBookmarks } from "../util/sftpBookmarks";
 import { t, tk, tn, tx, useLanguage, useT } from "../i18n";
@@ -852,6 +853,9 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
   // Files and folders alike. A row that is part of the selection takes the
   // whole selection along; any other row goes alone.
   const handleRowMouseDown = (e: React.MouseEvent, entry: FileEntry) => {
+    // Copy path's click (see onRowAuxClick): the wheel button's own scrolling
+    // doesn't start.
+    if (e.button === 1 && matchClick(e.nativeEvent, FILE_SHORTCUTS)) e.preventDefault();
     if (disabled || e.button !== 0) return;
 
     const startX = e.clientX;
@@ -1506,6 +1510,15 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
     }
   };
 
+  // Copy path's click (Settings → Keyboard shortcuts; a middle click by
+  // default, as in MobaXterm, #437): the path of the row under the pointer,
+  // whatever is selected.
+  const onRowAuxClick = (e: React.MouseEvent, entry: FileEntry) => {
+    if (disabled || matchClick(e.nativeEvent, FILE_SHORTCUTS) !== "copyPath") return;
+    e.preventDefault();
+    void copyText(entry.path, t("Copied path"));
+  };
+
   // Local: reveal in OS file manager.
   const revealLocalEntry = async (entry: FileEntry) => {
     try {
@@ -1743,6 +1756,17 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
       return Math.max(1, Math.floor((dropTargetRef.current?.clientHeight ?? 0) / (row?.offsetHeight || 24)) - 2);
     };
     const typing = Date.now() - typeAheadRef.current.at <= TYPE_AHEAD_MS;
+    // Copy path's keys (none by default; Settings → Keyboard shortcuts): the
+    // selected rows' paths, one per line, as their menu copies them, or the
+    // path of the row the keys are on.
+    if (matchShortcut(e.nativeEvent, FILE_SHORTCUTS) === "copyPath") {
+      e.preventDefault();
+      e.stopPropagation();
+      const rows = selectedEntries.length > 0 ? selectedEntries : current ? [current] : [];
+      if (rows.length === 1) void copyText(rows[0].path, t("Copied path"));
+      else if (rows.length > 1) void copyText(rows.map((x) => x.path).join("\n"), t("Copied {count} paths", { count: rows.length }));
+      return;
+    }
     switch (e.key) {
       case "ArrowDown": moveCursor(at < 0 ? 0 : at + 1, e); break;
       case "ArrowUp":
@@ -1864,8 +1888,8 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
   // stands for shownColumns and movedColumns, new arrays on each render. What a
   // row does when used goes through rowActions, as it depends on far more than
   // the row shows, and has to see the pane as it is by then.
-  const rowActions = useRef({ handleRowMouseDown, openMenu, onRowClick, openEntry });
-  rowActions.current = { handleRowMouseDown, openMenu, onRowClick, openEntry };
+  const rowActions = useRef({ handleRowMouseDown, onRowAuxClick, openMenu, onRowClick, openEntry });
+  rowActions.current = { handleRowMouseDown, onRowAuxClick, openMenu, onRowClick, openEntry };
   const rows = useMemo(() => sortedEntries.map((entry) => {
     const isSel = selected.has(entry.path);
     const isCursor = entry.path === cursor;
@@ -1875,6 +1899,7 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
     <div
       key={entry.path}
       onMouseDown={(e) => rowActions.current.handleRowMouseDown(e, entry)}
+      onAuxClick={(e) => rowActions.current.onRowAuxClick(e, entry)}
       onContextMenu={(e) => rowActions.current.openMenu(e, entry)}
       onClick={(e) => rowActions.current.onRowClick(e, entry, sortedEntries)}
       onDoubleClick={() => rowActions.current.openEntry(entry)}
