@@ -20,6 +20,7 @@ const KINDS: [string, string][] = [
   ["ssh_keys", tk("SSH keys")],
   ["commands", tk("Commands")],
   ["notes", tk("Notes")],
+  ["scripts", tk("Scripts")],
   ["monitor_configs", tk("Monitoring settings")],
 ];
 

@@ -569,7 +569,7 @@ pub(crate) fn write_atomic(path: &Path, tmp_path: &Path, blob: &[u8]) -> Result<
 /// (tombstone) columns. `known_hosts`, `cmd_history`, `monitor_settings`, and
 /// `schema_meta` are intentionally device-local and NOT synced.
 const SYNCED_TABLES: &[&str] = &[
-    "folders", "ssh_keys", "credentials", "servers", "commands", "notes", "monitor_configs",
+    "folders", "ssh_keys", "credentials", "servers", "commands", "notes", "scripts", "monitor_configs",
 ];
 
 /// Opaque 128-bit hex id for a synced row. Not RFC-4122 formatted — we only
@@ -667,6 +667,7 @@ fn backfill_identity_cols(table: &str) -> &'static [&'static str] {
         "servers" => &["name", "host", "port", "username"],
         "commands" => &["title", "content"],
         "notes" => &["title"],
+        "scripts" => &["title", "body"],
         // monitor_configs hangs off a server; its identity is that server's.
         "monitor_configs" => &[],
         _ => &[],
@@ -906,6 +907,7 @@ mod sync_trigger_tests {
              CREATE TABLE servers(id INTEGER PRIMARY KEY, name TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
              CREATE TABLE commands(id INTEGER PRIMARY KEY, title TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
              CREATE TABLE notes(id INTEGER PRIMARY KEY, title TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
+             CREATE TABLE scripts(id INTEGER PRIMARY KEY, title TEXT, body TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
              CREATE TABLE monitor_configs(node_id INTEGER PRIMARY KEY, enabled_metrics TEXT, custom_metrics TEXT, paused INTEGER NOT NULL DEFAULT 1, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);",
         ).unwrap();
         let hlc = std::sync::Arc::new(hlc::Hlc::new("testnode".into(), 0));
@@ -1032,6 +1034,9 @@ const ENTITIES: &[EntitySpec] = &[
     },
     EntitySpec { table: "commands", cols: &["title", "content", "edited_by", "scope", "is_secret", "tags"], fks: &[] },
     EntitySpec { table: "notes", cols: &["title", "body", "edited_by"], fks: &[] },
+    // SFTP scripts (#45). What a synced one would do is held for review in a
+    // shared profile (approvals::hold_changes).
+    EntitySpec { table: "scripts", cols: &["title", "body", "keep_going", "edited_by"], fks: &[] },
     // Must come after `servers`: its node_id is resolved from the server's uuid,
     // so the server has to already be in place when this is applied.
     //
@@ -1077,11 +1082,12 @@ fn col_kind(table: &str, col: &str) -> ColKind {
         | ("credentials", "name" | "auth_type" | "username")
         | ("servers", "name" | "host")
         | ("commands", "title" | "content")
-        | ("notes", "title" | "body") => ColKind::RequiredText,
+        | ("notes", "title" | "body")
+        | ("scripts", "title" | "body") => ColKind::RequiredText,
         ("servers", "port") => ColKind::Int32,
         ("servers", "proxy_port") => ColKind::OptionalInt32,
         ("servers", "autostart" | "auto_open" | "position" | "run_on_connect_every") => ColKind::OptionalInt,
-        ("commands", "is_secret") => ColKind::OptionalInt,
+        ("commands", "is_secret") | ("scripts", "keep_going") => ColKind::OptionalInt,
         ("servers", "tunnels" | "mirrors") => ColKind::ObjectList,
         _ => ColKind::Text,
     }
@@ -4305,6 +4311,7 @@ mod sync_engine_tests {
              CREATE TABLE servers(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, host TEXT, port INTEGER, username TEXT, password TEXT, credential_id INTEGER, folder_id INTEGER, proxy_type TEXT, proxy_host TEXT, proxy_port INTEGER, tunnels TEXT, auth_type TEXT, key_id INTEGER, autostart INTEGER, auto_open INTEGER, mirrors TEXT, color TEXT, notes TEXT, run_on_connect TEXT, run_on_connect_every INTEGER, jump_host_id INTEGER, protocol TEXT, position INTEGER NOT NULL DEFAULT 0, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT{});
              CREATE TABLE commands(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, content TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT, scope TEXT, is_secret INTEGER, tags TEXT);
              CREATE TABLE notes(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, body TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
+             CREATE TABLE scripts(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, body TEXT, keep_going INTEGER, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
              CREATE TABLE monitor_configs(node_id INTEGER PRIMARY KEY, enabled_metrics TEXT, custom_metrics TEXT, paused INTEGER, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT{});",
             fk("FOREIGN KEY(key_id) REFERENCES ssh_keys(id)"),
             fk("FOREIGN KEY(folder_id) REFERENCES folders(id)"),
@@ -7575,6 +7582,13 @@ async fn setup_master_db_inner(
             "CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, body TEXT)",
             [],
         ).map_err(|e| format!("[DATABASE] NOTES_MIGRATION_FAILED: {}", e))?;
+        // The same for SFTP scripts (#45), made with the sync columns, as in
+        // the schema batch below. `keep_going` is nullable so a record from a
+        // peer that never sent it still lands.
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS scripts (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, body TEXT, keep_going INTEGER, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT)",
+            [],
+        ).map_err(|e| format!("[DATABASE] SCRIPTS_MIGRATION_FAILED: {}", e))?;
         // Schema migration for the autostart-on-launch flag added later. We
         // can't use `IF NOT EXISTS` on ALTER, so swallow the "duplicate
         // column" error specifically — anything else propagates.
@@ -7777,6 +7791,7 @@ async fn setup_master_db_inner(
              CREATE TABLE servers (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, host TEXT, port INTEGER, username TEXT, password TEXT, credential_id INTEGER, folder_id INTEGER, proxy_type TEXT DEFAULT 'none', proxy_host TEXT, proxy_port INTEGER, tunnels TEXT, auth_type TEXT DEFAULT 'vault', key_id INTEGER, autostart INTEGER NOT NULL DEFAULT 0, mirrors TEXT NOT NULL DEFAULT '[]', color TEXT, notes TEXT NOT NULL DEFAULT '', run_on_connect TEXT NOT NULL DEFAULT '', run_on_connect_every INTEGER, jump_host_id INTEGER, protocol TEXT, position INTEGER NOT NULL DEFAULT 0, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT, auto_open INTEGER, FOREIGN KEY(folder_id) REFERENCES folders(id));
              CREATE TABLE commands (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, content TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT, scope TEXT, is_secret INTEGER, tags TEXT);
              CREATE TABLE notes (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, body TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
+             CREATE TABLE scripts (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, body TEXT, keep_going INTEGER, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
              CREATE TABLE known_hosts (id INTEGER PRIMARY KEY AUTOINCREMENT, host TEXT, port INTEGER, fingerprint TEXT, key_type TEXT);
              CREATE TABLE monitor_configs (node_id INTEGER PRIMARY KEY, enabled_metrics TEXT NOT NULL DEFAULT '[\"cpu\",\"mem\",\"disk\",\"load\"]', custom_metrics TEXT NOT NULL DEFAULT '[]', paused INTEGER NOT NULL DEFAULT 1, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT, FOREIGN KEY(node_id) REFERENCES servers(id) ON DELETE CASCADE);
              CREATE TABLE monitor_settings (id INTEGER PRIMARY KEY, json TEXT NOT NULL);
@@ -7846,7 +7861,7 @@ async fn setup_master_db_inner(
                SELECT updated_at FROM servers UNION ALL SELECT updated_at FROM credentials
                UNION ALL SELECT updated_at FROM ssh_keys UNION ALL SELECT updated_at FROM folders
                UNION ALL SELECT updated_at FROM commands UNION ALL SELECT updated_at FROM notes
-               UNION ALL SELECT updated_at FROM monitor_configs)",
+               UNION ALL SELECT updated_at FROM scripts UNION ALL SELECT updated_at FROM monitor_configs)",
             [],
             |r| r.get::<_, String>(0),
         )
@@ -10186,6 +10201,117 @@ async fn get_notes(state: tauri::State<'_, DbState>) -> Result<Vec<serde_json::V
         list.push(r.map_err(|e| format!("[DATABASE] ROW_FETCH_FAILED: {}", e))?);
     }
     Ok(list)
+}
+
+// ───────────────────────── Scripts ─────────────────────────
+// SFTP scripts (#45): psftp-style lists of file commands, run by hand in an
+// open SFTP or FTP tab (src/util/sftpScript.ts reads and runs them). Synced
+// like notes. In a shared profile, one that came from someone else waits
+// until this device's user has read it (approvals.rs, `allow_script`).
+
+#[tauri::command]
+async fn add_script(state: tauri::State<'_, DbState>, title: String, body: String, keep_going: bool) -> Result<(), String> {
+    let conn_guard = state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
+    let conn = conn_guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
+
+    conn.execute(
+        "INSERT INTO scripts (title, body, keep_going) VALUES (?1, ?2, ?3)",
+        rusqlite::params![title, body, keep_going as i64],
+    ).map_err(|e| format!("[DATABASE] SCRIPT_INSERT_FAILED: {}", e))?;
+
+    drop(conn_guard);
+    save_vault_internal(&state)?;
+    Ok(())
+}
+
+/// Only a change is written, so saving a script as it was doesn't send it to
+/// every device again.
+#[tauri::command]
+async fn edit_script(state: tauri::State<'_, DbState>, id: i32, title: String, body: String, keep_going: bool) -> Result<(), String> {
+    let conn_guard = state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
+    let conn = conn_guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
+
+    let changed = conn.execute(
+        "UPDATE scripts SET title=?1, body=?2, keep_going=?3
+          WHERE id=?4 AND (title IS NOT ?1 OR body IS NOT ?2 OR keep_going IS NOT ?3)",
+        rusqlite::params![title, body, keep_going as i64, id],
+    ).map_err(|e| format!("[DATABASE] SCRIPT_UPDATE_FAILED: {}", e))?;
+
+    drop(conn_guard);
+    if changed > 0 {
+        save_vault_internal(&state)?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn delete_script(state: tauri::State<'_, DbState>, id: i32) -> Result<(), String> {
+    let conn_guard = state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
+    let conn = conn_guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
+
+    conn.execute("DELETE FROM scripts WHERE id=?1", rusqlite::params![id])
+        .map_err(|e| format!("[DATABASE] SCRIPT_DELETE_FAILED: {}", e))?;
+
+    drop(conn_guard);
+    save_vault_internal(&state)?;
+    Ok(())
+}
+
+/// In the order they were made. `held`: it came from someone else and waits
+/// for this device's user to read it before it runs.
+#[tauri::command]
+async fn get_scripts(state: tauri::State<'_, DbState>) -> Result<Vec<serde_json::Value>, String> {
+    let conn_guard = state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
+    let conn = conn_guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
+    let held = approvals::held_scripts(conn);
+    // Read leniently: one odd row mustn't hide every script.
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, CAST(COALESCE(title, '') AS TEXT), CAST(COALESCE(body, '') AS TEXT), COALESCE(keep_going, 0) <> 0,
+                    CAST(uuid AS TEXT), CAST(edited_by AS TEXT)
+               FROM scripts ORDER BY id",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |row| {
+            let uuid: Option<String> = row.get(4)?;
+            Ok(json!({
+                "id": row.get::<_, i64>(0)?,
+                "title": row.get::<_, String>(1)?,
+                "body": row.get::<_, String>(2)?,
+                "keep_going": row.get::<_, bool>(3)?,
+                "held": uuid.is_some_and(|u| held.contains(&u)),
+                "edited_by": row.get::<_, Option<String>>(5)?,
+            }))
+        })
+        .map_err(|e| e.to_string())?;
+    let mut list = Vec::new();
+    for r in rows {
+        list.push(r.map_err(|e| format!("[DATABASE] ROW_FETCH_FAILED: {}", e))?);
+    }
+    Ok(list)
+}
+
+/// The user read a held script (`body`, `keep_going` as shown) and lets it
+/// run. Fails when it changed meanwhile, so what runs is what they read.
+/// Returns whether it was held.
+#[tauri::command]
+async fn allow_script(state: tauri::State<'_, DbState>, id: i32, body: String, keep_going: bool) -> Result<bool, String> {
+    use rusqlite::OptionalExtension;
+    let conn_guard = state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
+    let conn = conn_guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
+    let uuid: Option<String> = conn
+        .query_row("SELECT CAST(uuid AS TEXT) FROM scripts WHERE id=?1", [id], |r| r.get(0))
+        .optional()
+        .map_err(|e| format!("[DATABASE] SCRIPT_READ_FAILED: {}", e))?
+        .ok_or("[SCRIPT] NOT_FOUND: this script is gone.")?;
+    let Some(uuid) = uuid else { return Ok(false) };
+    let was_held = approvals::allow_script(conn, &uuid, &body, keep_going)?;
+    drop(conn_guard);
+    if was_held {
+        save_vault_internal(&state)?;
+    }
+    Ok(was_held)
 }
 
 /// One-shot inline auth bundle for "quick connect" — connecting to a host
@@ -21889,6 +22015,7 @@ async fn sftp_remove_dir(
     state: tauri::State<'_, SshState>,
     session_id: String,
     path: String,
+    only_empty: Option<bool>,
 ) -> Result<(), String> {
     use std::sync::atomic::AtomicBool;
     use std::time::{Duration, Instant};
@@ -21896,6 +22023,9 @@ async fn sftp_remove_dir(
 
     let root = sftp_remove::tree_root(&path)?;
     let sftp = get_sftp_session(&state, &session_id).await?;
+    // `only_empty`: only an empty folder, whatever the path (a script's
+    // `rmdir`, as in psftp).
+    let root = root.filter(|_| only_empty != Some(true));
     let Some(root) = root else {
         // Not a path that starts with "/": removed the way folders always
         // were, only when empty. A link to a folder lists as a folder, and
@@ -22101,6 +22231,7 @@ async fn sftp_stat(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn sftp_download_file(
     app: tauri::AppHandle,
     state: tauri::State<'_, SshState>,
@@ -22108,6 +22239,8 @@ async fn sftp_download_file(
     remote_path: String,
     local_path: String,
     overwrite: Option<bool>,
+    transfer_id: Option<String>,
+    save_as: Option<bool>,
 ) -> Result<(), String> {
     use tauri::Emitter;
     use tokio::io::AsyncReadExt;
@@ -22116,7 +22249,8 @@ async fn sftp_download_file(
     // The file name is the one part of the destination the server controls
     // (the frontend joins `<chosen folder><sep><remote name>`), so check it
     // before anything touches the path — see validate_download_target.
-    validate_download_target(&local_path, &remote_path)?;
+    // `save_as`: the caller gave its own name for the file instead.
+    validate_download_target(&local_path, &remote_path, save_as == Some(true))?;
 
     // Overwrite protection: when the caller has NOT explicitly opted in
     // (overwrite==Some(true)), refuse to clobber an existing local file.
@@ -22147,7 +22281,7 @@ async fn sftp_download_file(
         .and_then(|n| n.to_str())
         .unwrap_or("file")
         .to_string();
-    let id = session_transfer_id(&session_id);
+    let id = session_transfer_id_for(&session_id, transfer_id.as_deref())?;
     let event_name = format!("sftp-transfer-{}", session_id);
     let emit_progress = |bytes: u64, status: &str, error: Option<String>| {
         let _ = app.emit(
@@ -23019,6 +23153,7 @@ mod download_walk_tests {
 /// card per file. Cancellation uses the same `transfer_cancels` map as
 /// single-file downloads, so the user's Cancel button works identically.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn sftp_download_dir(
     app: tauri::AppHandle,
     state: tauri::State<'_, SshState>,
@@ -23026,6 +23161,8 @@ async fn sftp_download_dir(
     remote_path: String,
     local_path: String,
     overwrite: Option<bool>,
+    transfer_id: Option<String>,
+    save_as: Option<bool>,
 ) -> Result<(), String> {
     use tauri::Emitter;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -23034,14 +23171,18 @@ async fn sftp_download_dir(
     // basename underneath it so the user gets `local/{folder}/...`,
     // matching scp -r and rsync semantics. That parent is the user's own
     // folder (picker or pane); everything the server names below it is
-    // checked one component at a time.
-
-    // The folder name is the basename of a server-controlled remote path, and
-    // it's the first path component we join onto local_path. On a Windows
-    // client a basename like `C:` is drive-relative (join discards local_path);
-    // `..` would climb out. Reject anything that isn't a single safe component
-    // up front so the whole tree stays under the chosen destination.
-    {
+    // checked one component at a time. `save_as`: local_path is the folder
+    // itself, under the caller's own name (a script's `get -r dir copy`, as
+    // in psftp), made or added to.
+    let (parent, folder_name) = if save_as == Some(true) {
+        own_folder_target(&local_path)?
+    } else {
+        // The folder name is the basename of a server-controlled remote path, and
+        // it's the first path component we join onto local_path. On a Windows
+        // client a basename like `C:` is drive-relative (join discards local_path);
+        // `..` would climb out. Reject anything that isn't a single safe component
+        // up front so the whole tree stays under the chosen destination. Strip
+        // trailing slashes first so `/home/user/data/` still yields `data`.
         let folder_name = remote_path
             .trim_end_matches('/')
             .rsplit('/')
@@ -23053,41 +23194,24 @@ async fn sftp_download_dir(
                 folder_name
             ));
         }
-        check_download_dir_target(
-            &local_path,
-            if folder_name.is_empty() { "folder" } else { folder_name },
-        )?;
-    }
+        (local_path.clone(), if folder_name.is_empty() { "folder" } else { folder_name }.to_string())
+    };
+    check_download_dir_target(&parent, &folder_name)?;
 
     // Overwrite protection for the destination folder: if the target
     // `local_path/{folder}` already exists, refuse unless explicitly
     // allowed. Per-file confirmation inside the tree would be unworkable
     // for the bulk path — the user picks once at the directory level.
-    {
-        let folder_name = remote_path
-            .trim_end_matches('/')
-            .rsplit('/')
-            .next()
-            .unwrap_or("folder");
-        let dst_root = std::path::PathBuf::from(&local_path).join(folder_name);
-        if overwrite != Some(true) && dst_root.exists() {
+    if overwrite != Some(true) {
+        let dst_root = std::path::PathBuf::from(&parent).join(&folder_name);
+        if dst_root.exists() {
             return Err(format!("EXISTS:{}", dst_root.to_string_lossy()));
         }
     }
 
     let sftp = get_sftp_session(&state, &session_id).await?;
 
-    // Compute the folder name from the remote path. Strip trailing slashes
-    // first so `/home/user/data/` still yields `data`, not "".
-    let folder_name = remote_path
-        .trim_end_matches('/')
-        .rsplit('/')
-        .next()
-        .unwrap_or("folder")
-        .to_string();
-    let folder_name = if folder_name.is_empty() { "folder".to_string() } else { folder_name };
-
-    let id = session_transfer_id(&session_id);
+    let id = session_transfer_id_for(&session_id, transfer_id.as_deref())?;
     let event_name = format!("sftp-transfer-{}", session_id);
 
     // Register cancel flag early so the user can abort even during the
@@ -23129,8 +23253,8 @@ async fn sftp_download_dir(
     // its relative path (so we can preserve the tree on the local side) and
     // its size (so the progress bar has a meaningful total).
     let remote_root = remote_path.trim_end_matches('/').to_string();
-    // The tree goes in {local_path}/{folder_name}/.
-    let local_root = std::path::PathBuf::from(&local_path).join(&folder_name);
+    // The tree goes in {parent}/{folder_name}/.
+    let local_root = std::path::PathBuf::from(&parent).join(&folder_name);
     let over_shell = state.sftp_shell.lock().await.contains(&session_id);
     let listings = if over_shell { 1 } else { DIR_LISTINGS_AT_ONCE };
     let mut tree = DownloadTree::default();
@@ -23170,7 +23294,7 @@ async fn sftp_download_dir(
     }
 
     // Phase 2: download. The local destination tree is rooted at
-    // {local_path}/{folder_name}/... so multi-level files preserve their
+    // {parent}/{folder_name}/... so multi-level files preserve their
     // structure. Create each parent directory lazily right before we open
     // the file.
     if let Err(e) = tokio::fs::create_dir_all(&local_root).await {
@@ -23222,6 +23346,7 @@ async fn sftp_upload_file(
     local_path: String,
     remote_path: String,
     overwrite: Option<bool>,
+    transfer_id: Option<String>,
 ) -> Result<(), String> {
     use tauri::Emitter;
     use tokio::io::AsyncWriteExt;
@@ -23250,7 +23375,7 @@ async fn sftp_upload_file(
         .and_then(|n| n.to_str())
         .unwrap_or("file")
         .to_string();
-    let id = session_transfer_id(&session_id);
+    let id = session_transfer_id_for(&session_id, transfer_id.as_deref())?;
     let event_name = format!("sftp-transfer-{}", session_id);
     let emit_progress = |bytes: u64, status: &str, error: Option<String>| {
         let _ = app.emit(
@@ -23393,6 +23518,7 @@ async fn finish_cancelled_upload(
 /// EXISTS sentinel match the download path so the UI can reuse its prompt /
 /// progress / abort hooks unchanged.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn sftp_upload_dir(
     app: tauri::AppHandle,
     state: tauri::State<'_, SshState>,
@@ -23400,12 +23526,16 @@ async fn sftp_upload_dir(
     local_path: String,
     remote_path: String,
     overwrite: Option<bool>,
+    transfer_id: Option<String>,
+    save_as: Option<bool>,
 ) -> Result<(), String> {
     use tauri::Emitter;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     // remote_path is the PARENT directory; we hang the basename of
     // local_path underneath it. Matches scp -r / sftp_download_dir.
+    // `save_as`: remote_path is the folder itself (a script's `put -r dir
+    // copy`, as in psftp).
     let _guarded_local = guard_local_path(&local_path, false)?;
 
     let local_root = std::path::PathBuf::from(&local_path);
@@ -23420,16 +23550,18 @@ async fn sftp_upload_dir(
 
     // Overwrite gate on the destination folder. Refuse unless the caller
     // explicitly opted in — symmetric with sftp_download_dir.
-    let remote_root = format!("{}/{}",
-        remote_path.trim_end_matches('/'),
-        folder_name);
+    let remote_root = if save_as == Some(true) {
+        own_remote_folder(&remote_path)?
+    } else {
+        format!("{}/{}", remote_path.trim_end_matches('/'), folder_name)
+    };
     if overwrite != Some(true) {
         if sftp.metadata(&remote_root).await.is_ok() {
             return Err(format!("EXISTS:{}", remote_root));
         }
     }
 
-    let id = session_transfer_id(&session_id);
+    let id = session_transfer_id_for(&session_id, transfer_id.as_deref())?;
     let event_name = format!("sftp-transfer-{}", session_id);
 
     // Cancel flag registered before the slow enumeration so the user can
@@ -23814,6 +23946,21 @@ fn session_transfer_id(session_id: &str) -> String {
     format!("{}~{}", session_id, transfer_id())
 }
 
+/// The same with the caller's own last part when it gave one: a script names
+/// its transfers so its Stop can cancel the one running (sftp_cancel_transfer
+/// with `{session}~{name}`). A name starts with a letter, so it is never one
+/// of `transfer_id`'s.
+fn session_transfer_id_for(session_id: &str, name: Option<&str>) -> Result<String, String> {
+    let Some(name) = name else { return Ok(session_transfer_id(session_id)) };
+    let ok = name.len() <= 64
+        && name.starts_with(|c: char| c.is_ascii_alphabetic())
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if !ok {
+        return Err("[SFTP] BAD_TRANSFER_ID: a transfer name is up to 64 letters, digits, - and _, starting with a letter.".into());
+    }
+    Ok(format!("{session_id}~{name}"))
+}
+
 /// Stop what `session_id` has moving, as its card's Cancel would. Not the
 /// sessions whose id only starts the same: `session-1` and `session-10`.
 async fn cancel_session_transfers(state: &SshState, session_id: &str) {
@@ -23848,6 +23995,25 @@ mod transfer_cancel_tests {
         cancel_session_transfers(&state, "session-1").await;
         let flipped: Vec<bool> = flags.iter().map(|f| f.load(Ordering::Relaxed)).collect();
         assert_eq!(flipped, [true, false, false, false]);
+    }
+
+    #[tokio::test]
+    async fn a_named_transfer_stays_under_its_session() {
+        let named = session_transfer_id_for("session-1", Some("script-7_a")).unwrap();
+        assert_eq!(named, "session-1~script-7_a");
+        assert!(session_transfer_id_for("session-1", None).unwrap().starts_with("session-1~"));
+        let long = "a".repeat(65);
+        for bad in ["", "7up", "-x", "a~b", "a/b", "a b", "ä", long.as_str()] {
+            assert!(session_transfer_id_for("session-1", Some(bad)).is_err(), "{bad:?} is refused");
+        }
+        assert!(session_transfer_id_for("session-1", Some(&"a".repeat(64))).is_ok());
+
+        // A Disconnect stops it like any other of the session's transfers.
+        let state = SshState::new();
+        let flag = Arc::new(AtomicBool::new(false));
+        state.transfer_cancels.lock().await.insert(named, Arc::clone(&flag));
+        cancel_session_transfers(&state, "session-1").await;
+        assert!(flag.load(Ordering::Relaxed));
     }
 }
 
@@ -25740,20 +25906,27 @@ pub(crate) fn is_safe_dir_entry_name(name: &str) -> bool {
 /// paths, so a `.`, `..` or empty step means a "name" that was several steps:
 /// `a/../../x` ends in a harmless `x` while the folder part of `local_path`
 /// has picked up `a/../..`, the server's and not the user's.
-fn validate_download_target(local_path: &str, remote_path: &str) -> Result<(), String> {
+///
+/// `save_as`: the caller named the file itself (a script's `get a.txt b.txt`),
+/// so the last component of `local_path` is the user's, not the server's. It
+/// is then the name that must be one this OS can store.
+fn validate_download_target(local_path: &str, remote_path: &str, save_as: bool) -> Result<(), String> {
     let name = remote_path.rsplit('/').next().unwrap_or("");
-    if !is_safe_dir_entry_name(name) {
+    let last = std::path::Path::new(local_path).file_name().and_then(|n| n.to_str());
+    // The name as typed: `file_name` steps over a separator at the end.
+    let typed = local_path.rsplit(|c| c == '/' || (cfg!(windows) && c == '\\')).next();
+    let saved_name = if save_as { typed.filter(|t| Some(*t) == last).unwrap_or("") } else { name };
+    if !is_safe_dir_entry_name(saved_name) {
         return Err(format!(
             "\"{}\" can't be saved here: its name isn't a valid file name on this computer.",
-            name
+            saved_name
         ));
     }
     // A leading `/` is an absolute path, and some servers answer with two.
     if remote_path.trim_start_matches('/').split('/').any(|step| step.is_empty() || step == "." || step == "..") {
         return Err(format!("Refusing a download whose remote path has a \".\", \"..\" or empty step: {}", remote_path));
     }
-    let last = std::path::Path::new(local_path).file_name().and_then(|n| n.to_str());
-    if last != Some(name) {
+    if !save_as && last != Some(name) {
         return Err(format!(
             "Refusing a download destination that doesn't end in the file's name: {}",
             local_path
@@ -25777,6 +25950,34 @@ fn check_download_dir_target(parent: &str, name: &str) -> Result<(), String> {
     }
     guard_local_path(&parent_dir.join(name).to_string_lossy(), true)?;
     Ok(())
+}
+
+/// A folder download under the caller's own name (`save_as`): `local_path`
+/// split into the folder it goes in and its name. The name is the path's last
+/// part as typed (not `..`, not a root) and one this computer can store.
+fn own_folder_target(local_path: &str) -> Result<(String, String), String> {
+    let path = std::path::Path::new(local_path);
+    // The name as typed: `file_name` steps over a separator at the end.
+    let typed = local_path.rsplit(|c| c == '/' || (cfg!(windows) && c == '\\')).next();
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| Some(*n) == typed && is_safe_dir_entry_name(n));
+    let parent = path.parent().and_then(|p| p.to_str()).filter(|p| !p.is_empty());
+    match (parent, name) {
+        (Some(parent), Some(name)) => Ok((parent.to_string(), name.to_string())),
+        _ => Err(format!("\"{}\" can't be made as a folder: give its full path, ending in its name.", local_path)),
+    }
+}
+
+/// The same on the server: `remote_path` is the folder itself, so its last
+/// part has to be a name.
+fn own_remote_folder(remote_path: &str) -> Result<String, String> {
+    let root = remote_path.trim_end_matches('/');
+    match root.rsplit('/').next() {
+        Some(last) if !last.is_empty() && last != "." && last != ".." => Ok(root.to_string()),
+        _ => Err(format!("\"{}\" can't be made as a folder: give its path, ending in its name.", remote_path)),
+    }
 }
 
 /// The note on a finished folder-download card when the walk skipped names
@@ -26442,6 +26643,35 @@ mod local_browse_tests {
         }
         let dir = std::env::temp_dir().to_string_lossy().to_string();
         assert!(check_download_dir_target(&dir, "submarine-no-such-folder").is_ok());
+    }
+
+    #[test]
+    fn a_folder_saved_under_its_own_name_ends_in_that_name() {
+        let tmp = std::env::temp_dir();
+        let inside = tmp.join("copy");
+        let parent = inside.parent().unwrap().to_string_lossy().to_string();
+        assert_eq!(own_folder_target(&inside.to_string_lossy()).unwrap(), (parent, "copy".to_string()));
+        let mut bad = vec![
+            format!("{}/..", tmp.display()),
+            format!("{}/.", tmp.display()),
+            format!("{}/", tmp.display()),
+            "/".to_string(),
+            String::new(),
+        ];
+        if cfg!(windows) {
+            bad.extend([r"C:\".to_string(), "C:".to_string(), format!(r"{}\nul", tmp.display()), format!(r"{}\a:b", tmp.display())]);
+        }
+        for path in bad {
+            assert!(own_folder_target(&path).is_err(), "{path:?}");
+        }
+        // Relative: refused where it's checked, as a parent that isn't a full path.
+        let (parent, name) = own_folder_target("relative/copy").unwrap();
+        assert!(check_download_dir_target(&parent, &name).is_err());
+
+        assert_eq!(own_remote_folder("/srv/copy/").unwrap(), "/srv/copy");
+        for path in ["/", "", "/srv/..", "/srv/.", "//"] {
+            assert!(own_remote_folder(path).is_err(), "{path:?}");
+        }
     }
 
     #[test]
@@ -27456,6 +27686,7 @@ pub fn run() {
             add_command, edit_command, set_command_scope, set_command_secret_tags, delete_command, get_commands,
             cmd_history_add, cmd_history_list, cmd_history_clear,
             add_note, edit_note, delete_note, get_notes,
+            add_script, edit_script, delete_script, get_scripts, allow_script,
             mirror_dry_run, start_mirror, stop_mirror, list_mirrors, pick_local_directory,
             shell_sync_probe, shell_sync_preview, shell_sync_push,
             add_credential, edit_credential, delete_credential,
@@ -27718,40 +27949,56 @@ mod tests {
         let sep = if cfg!(windows) { "\\" } else { "/" };
         let dest = |name: &str| format!("{}{}{}", dir, sep, name);
 
-        assert!(validate_download_target(&dest("report.txt"), "/srv/report.txt").is_ok());
-        assert!(validate_download_target(&dest(".bashrc"), "/home/x/.bashrc").is_ok());
+        assert!(validate_download_target(&dest("report.txt"), "/srv/report.txt", false).is_ok());
+        assert!(validate_download_target(&dest(".bashrc"), "/home/x/.bashrc", false).is_ok());
         // A `..` the user typed in their own folder is fine; only the name is
         // the server's.
         let typed = format!("{}{}..{}Desktop{}report.txt", dir, sep, sep, sep);
-        assert!(validate_download_target(&typed, "/srv/report.txt").is_ok());
+        assert!(validate_download_target(&typed, "/srv/report.txt", false).is_ok());
 
         // The destination must end in exactly the remote file's name.
-        assert!(validate_download_target(&dest("other.txt"), "/srv/report.txt").is_err());
+        assert!(validate_download_target(&dest("other.txt"), "/srv/report.txt", false).is_err());
         // No name at all, or `..` as the name.
-        assert!(validate_download_target(&dest(""), "/srv/").is_err());
-        assert!(validate_download_target(&dest(".."), "/srv/..").is_err());
+        assert!(validate_download_target(&dest(""), "/srv/", false).is_err());
+        assert!(validate_download_target(&dest(".."), "/srv/..", false).is_err());
 
         // A "name" of several steps from a hostile listing: the last step
         // alone looks fine, and the local path climbs out of the folder.
         for name in ["../x", "/../x", "a/../../x", "../../.ssh/config", "./x", "a/./x", "a//x"] {
             let remote = format!("/srv/{}", name);
-            assert!(validate_download_target(&dest(name), &remote).is_err(), "{name}");
+            assert!(validate_download_target(&dest(name), &remote, false).is_err(), "{name}");
         }
         // Clean paths from any corner of a server.
-        assert!(validate_download_target(&dest("x"), "/x").is_ok());
-        assert!(validate_download_target(&dest("x"), "//srv/x").is_ok());
-        assert!(validate_download_target(&dest("x"), "/C:/Users/me/x").is_ok());
-        assert!(validate_download_target(&dest("x"), "/srv/..a/a../.b/x").is_ok());
+        assert!(validate_download_target(&dest("x"), "/x", false).is_ok());
+        assert!(validate_download_target(&dest("x"), "//srv/x", false).is_ok());
+        assert!(validate_download_target(&dest("x"), "/C:/Users/me/x", false).is_ok());
+        assert!(validate_download_target(&dest("x"), "/srv/..a/a../.b/x", false).is_ok());
 
         // A name that climbs out on Windows is refused there; on POSIX it's
         // one literal (odd) file name that stays in the folder.
         let climb = "..\\..\\Startup\\x.bat";
         assert_eq!(
-            validate_download_target(&dest(climb), &format!("/srv/{}", climb)).is_ok(),
+            validate_download_target(&dest(climb), &format!("/srv/{}", climb), false).is_ok(),
             !cfg!(windows)
         );
         #[cfg(windows)]
-        assert!(validate_download_target(&dest("a:b"), "/srv/a:b").is_err());
+        assert!(validate_download_target(&dest("a:b"), "/srv/a:b", false).is_err());
+
+        // Saved under the caller's own name (a script's `get a b`): that
+        // name has to be a plain one, the server's doesn't matter.
+        assert!(validate_download_target(&dest("copy.txt"), "/srv/report.txt", true).is_ok());
+        #[cfg(windows)]
+        assert!(validate_download_target(&dest("a.txt"), "/srv/a:b", true).is_ok());
+        for bad in ["", "..", "nul.txt", "trailing."] {
+            if bad == "nul.txt" || bad == "trailing." {
+                assert_eq!(validate_download_target(&dest(bad), "/srv/report.txt", true).is_ok(), !cfg!(windows), "{bad}");
+            } else {
+                assert!(validate_download_target(&dest(bad), "/srv/report.txt", true).is_err(), "{bad}");
+            }
+        }
+        // The remote path is still checked step by step.
+        assert!(validate_download_target(&dest("x"), "/srv/a/../../x", true).is_err());
+        assert!(validate_download_target(&dest("x"), "/srv/", true).is_err());
     }
 
     // A server that lists only folders grows the list of folders to visit, not

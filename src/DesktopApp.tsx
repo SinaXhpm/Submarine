@@ -7,7 +7,7 @@ import {
   Plus, X, RefreshCw, Terminal, Key, Trash2,
   ArrowLeftRight, Shield, User, Cpu, TerminalSquare, List, Edit2,
   StickyNote, Search, Square, Copy, ChevronLeft, ChevronRight, MoreVertical, Radio,
-  ChevronDown, Columns, LayoutGrid, Pin, PinOff, Server, Lock, Tag
+  ChevronDown, Columns, LayoutGrid, Pin, PinOff, Server, Lock, Tag, FileCode2
 } from "lucide-react";
 import { useBroadcast } from "./ui/broadcast";
 
@@ -50,6 +50,8 @@ import { folderTree } from "./util/folderTree";
 import { CommandScope, describeScope, parseCommandScope, scopeToJson } from "./util/commandScope";
 import CommandScopePicker from "./components/CommandScopePicker";
 import type { HeldDeletion } from "./components/HeldDeletions";
+import { ScriptsTab, type ScriptItem, type ScriptsTabHandle } from "./components/ScriptsTab";
+import { forgetScriptRun, forgetScriptRuns } from "./util/sftpScript";
 import { isFtp, serverProtocol, type ServerProtocol } from "./util/serverProtocol";
 import { startupChoice } from "./util/startupChoice";
 import { ai, errText, AI_OPEN_EVENT, AI_OPEN_SERVER_EVENT, type AiOpenServerDetail } from "./util/aiApi";
@@ -393,7 +395,12 @@ function DesktopApp() {
   // Commands↔Notes switch lets the user narrow both lists with the same
   // typing — filter is applied against whichever array is active.
   const [libraryQuery, setLibraryQuery] = useState("");
-  const [libraryTab, setLibraryTab] = useState<"commands" | "notes">("commands");
+  const [libraryTab, setLibraryTab] = useState<"commands" | "notes" | "scripts">("commands");
+  // The Scripts tab keeps its own list (ScriptsTab); this copy is for the
+  // count, and `scriptsReload` has the tab load again after a sync.
+  const [libraryScripts, setLibraryScripts] = useState<ScriptItem[]>([]);
+  const [scriptsReload, setScriptsReload] = useState(0);
+  const libraryScriptsRef = useRef<ScriptsTabHandle | null>(null);
 
   const [isCredPanelOpen, setIsCredPanelOpen] = useState(false);
   const [editCredData, setEditCredData] = useState<any>(EMPTY_CRED);
@@ -667,6 +674,7 @@ function DesktopApp() {
         setSessionStatuses(prev => { const { [sessId]: _, ...rest } = prev; return rest; });
         clearTabName(sessId);
         clearOscTitle(sessId);
+        forgetScriptRun(sessId);
         setActiveView(prev => (prev === sessId ? "nodes" : prev));
         // Purge the closing session from broadcast state so a stale id doesn't
         // linger in the target set (would let a user re-enable broadcast and
@@ -782,6 +790,12 @@ function DesktopApp() {
     try { setNotes((await invoke("get_notes")) as any[]); }
     catch (e) { addLog(`SYNC_NOTES: ${e}`, "error"); }
   };
+  const refreshScripts = async () => {
+    try {
+      setLibraryScripts(await invoke<ScriptItem[]>("get_scripts"));
+      setScriptsReload((n) => n + 1);
+    } catch (e) { addLog(`SYNC_SCRIPTS: ${e}`, "error"); }
+  };
   const refreshAll = async () => {
     await Promise.all([
       refreshServers(),
@@ -790,6 +804,7 @@ function DesktopApp() {
       refreshFolders(),
       refreshCommands(),
       refreshNotes(),
+      refreshScripts(),
     ]);
   };
 
@@ -798,7 +813,7 @@ function DesktopApp() {
   // Reload both lists when the Library view is opened so it never shows
   // a stale copy of what the panel just added.
   useEffect(() => {
-    if (activeView === "library") { refreshCommands(); refreshNotes(); }
+    if (activeView === "library") { refreshCommands(); refreshNotes(); refreshScripts(); }
     // refreshCommands/refreshNotes are plain functions (new each render);
     // listing them would re-fire on every render. They read no state.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1394,8 +1409,9 @@ function DesktopApp() {
     setSessions([]);
     setTabNames({});
     setOscTitles({});
+    forgetScriptRuns();
     setActiveView("nodes");
-    setServers([]); setCredentials([]); setSshKeys([]); setFolders([]); setCommands([]); setNotes([]);
+    setServers([]); setCredentials([]); setSshKeys([]); setFolders([]); setCommands([]); setNotes([]); setLibraryScripts([]);
     // The next profile numbers its servers from 1 too, so anything kept by
     // session id would land on its sessions: an armed broadcast most of all.
     broadcast.disable();
@@ -1795,6 +1811,7 @@ function DesktopApp() {
     setSessions(prev => prev.filter(x => x.id !== sid));
     setSessionStatuses(prev => { const { [sid]: _, ...rest } = prev; return rest; });
     clearTabName(sid);
+    forgetScriptRun(sid);
     broadcast.removeSession(sid);
     setMergedSessionIds(prev => {
       const next = prev.filter(id => id !== sid);
@@ -3456,10 +3473,19 @@ function DesktopApp() {
                     (n.title || "").toLowerCase().includes(q) ||
                     (n.body || "").toLowerCase().includes(q))
                 : notes;
+              const filteredScriptCount = q
+                ? libraryScripts.filter(s =>
+                    (s.title || "").toLowerCase().includes(q) ||
+                    (s.body || "").toLowerCase().includes(q)).length
+                : libraryScripts.length;
               const onCommandsTab = libraryTab === "commands";
-              const addLabel = onCommandsTab ? t("Add command") : t("Add note");
+              const onNotesTab = libraryTab === "notes";
+              const onScriptsTab = libraryTab === "scripts";
+              const addLabel = onCommandsTab ? t("Add command") : onNotesTab ? t("Add note") : t("Add script");
               const openAdd = () => {
-                if (onCommandsTab) {
+                if (onScriptsTab) {
+                  void libraryScriptsRef.current?.beginAdd();
+                } else if (onCommandsTab) {
                   setEditCommandData({ id: null, title: "", content: "", scope: null, is_secret: false, tags: "" });
                   setIsCommandPanelOpen(true);
                 } else {
@@ -3525,14 +3551,27 @@ function DesktopApp() {
                       <button
                         onClick={() => setLibraryTab("notes")}
                         className={`h-8 px-3 rounded-lg text-[12px] font-semibold transition-all flex items-center gap-1.5 ${
-                          !onCommandsTab
+                          onNotesTab
                             ? "bg-primary/15 text-primary shadow-inner"
                             : "text-zinc-400 hover:text-zinc-100"
                         }`}
                       >
                         <StickyNote size={12} /> {t("Notes")}
-                        <span className={`text-[9px] font-bold ${!onCommandsTab ? "text-primary/70" : "text-zinc-600"}`}>
+                        <span className={`text-[9px] font-bold ${onNotesTab ? "text-primary/70" : "text-zinc-600"}`}>
                           {filteredNotes.length}
+                        </span>
+                      </button>
+                      <button
+                        onClick={() => setLibraryTab("scripts")}
+                        className={`h-8 px-3 rounded-lg text-[12px] font-semibold transition-all flex items-center gap-1.5 ${
+                          onScriptsTab
+                            ? "bg-primary/15 text-primary shadow-inner"
+                            : "text-zinc-400 hover:text-zinc-100"
+                        }`}
+                      >
+                        <FileCode2 size={12} /> {t("Scripts")}
+                        <span className={`text-[9px] font-bold ${onScriptsTab ? "text-primary/70" : "text-zinc-600"}`}>
+                          {filteredScriptCount}
                         </span>
                       </button>
                     </div>
@@ -3582,6 +3621,10 @@ function DesktopApp() {
                           </div>
                         ))
                       )}
+                    </div>
+                  ) : onScriptsTab ? (
+                    <div className="max-w-3xl w-full space-y-2 pb-10">
+                      <ScriptsTab ref={libraryScriptsRef} search={q} onList={setLibraryScripts} onChanged={bumpSync} reloadKey={scriptsReload} />
                     </div>
                   ) : (
                     <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 pb-10">
