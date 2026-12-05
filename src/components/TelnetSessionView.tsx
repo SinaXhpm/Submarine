@@ -8,6 +8,7 @@ import { readUseSshAgent } from "../util/sshAgent";
 import { tk, useT } from "../i18n";
 import NotConnected from "./NotConnected";
 import { useWaitToConnect } from "../hooks/useWaitToConnect";
+import { exportSession, freezeTerminals, isLeaving, markLeaving, takeArrival, terminalBlocked, thawTerminals } from "../util/detach";
 
 // A telnet server's tab (#179). It connects — straight to the server, or
 // through the node's SSH server, asking that server's host-key and login
@@ -19,21 +20,39 @@ import { useWaitToConnect } from "../hooks/useWaitToConnect";
 type LogLine = { msg: string; type: string; time: string };
 type Status = "connecting" | "connected" | "failed" | "disconnected";
 
+// What the tab takes along to another window (util/detach): the session goes
+// on, and the view there starts from this (its terminal, from its own
+// snapshot). `waiting`: it was opened without connecting, and waits there too.
+type MovedTelnet = {
+  waiting: boolean;
+  status: Status;
+  logs: LogLine[];
+  reason: string;
+  via: string | null;
+  epoch: number;
+  showLog: boolean;
+};
+
 const NOT_ENCRYPTED = tk("Telnet isn't encrypted: what is typed here, passwords too, crosses the network as plain text.");
 
 export default function TelnetSessionView({ session, displayName, onClose, onStatusChange, isActiveView = false, shown = true, onPromptChange, onSessionTitle }: any) {
   const t = useT();
+  // Came from another window with its session (util/detach): it starts from
+  // there instead of connecting.
+  const [arrived] = useState(() => takeArrival<MovedTelnet>(session.id));
+  const adopted = arrived && !arrived.waiting ? arrived : undefined;
+  const adoptRef = useRef(adopted);
   // A tab opened at startup without connecting waits for Connect: the tab
   // shows it as "idle", and the status here stays "connecting" until then.
-  const { waiting, connectNow } = useWaitToConnect(session);
-  const [status, setStatus] = useState<Status>("connecting");
-  const [logs, setLogs] = useState<LogLine[]>([]);
-  const [reason, setReason] = useState("");
-  const [via, setVia] = useState<string | null>(null);
+  const { waiting, connectNow } = useWaitToConnect(session, !!adopted);
+  const [status, setStatus] = useState<Status>(() => adopted?.status ?? "connecting");
+  const [logs, setLogs] = useState<LogLine[]>(() => adopted?.logs ?? []);
+  const [reason, setReason] = useState(() => adopted?.reason ?? "");
+  const [via, setVia] = useState<string | null>(() => adopted?.via ?? null);
   // The terminal comes with the first connection and stays after a drop,
   // with what it showed; each reconnect opens it again (connectionEpoch).
-  const [epoch, setEpoch] = useState(-1);
-  const [showLog, setShowLog] = useState(false);
+  const [epoch, setEpoch] = useState(() => adopted?.epoch ?? -1);
+  const [showLog, setShowLog] = useState(() => adopted?.showLog ?? false);
   const [focusTick, setFocusTick] = useState(0);
   // Its id starts with the session's, so a Disconnect ends it with the rest.
   const terminalId = `${session.id}-term-telnet`;
@@ -45,6 +64,34 @@ export default function TelnetSessionView({ session, displayName, onClose, onSta
   const kbiNonceRef = useRef<string | null>(null);
   const kbiFirstInputRef = useRef<HTMLInputElement | null>(null);
   const promptWaiting = !!(fingerprintPrompt || kbiPrompt);
+
+  // What a move to another window takes along, as things are now.
+  const nowRef = useRef<() => MovedTelnet>(null!);
+  nowRef.current = () => ({ waiting, status, logs, reason, via, epoch, showLog });
+  const promptRef = useRef(promptWaiting);
+  promptRef.current = promptWaiting;
+  useEffect(() => exportSession(session.id, {
+    blocked: () => {
+      const now = nowRef.current();
+      if (now.waiting) return null;
+      if (now.status === "connecting") return t("This tab is still connecting.");
+      if (promptRef.current) return t("Answer the login prompt first.");
+      // Its terminal, once there is one: open, or showing what it did.
+      return now.epoch >= 0 ? terminalBlocked(terminalId) : null;
+    },
+    freeze: async () => {
+      const view = nowRef.current();
+      if (view.waiting) return { view, terminals: {} };
+      const terminals = view.epoch >= 0 ? await freezeTerminals([terminalId]) : {};
+      markLeaving([session.id], true);
+      return { view, terminals };
+    },
+    thaw: async () => {
+      markLeaving([session.id], false);
+      await thawTerminals([terminalId]);
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }), [session.id]);
 
   useEffect(() => { onStatusChange?.(session.id, waiting ? "idle" : status); }, [onStatusChange, session.id, status, waiting]);
   useEffect(() => { onPromptChange?.(session.id, promptWaiting); }, [onPromptChange, session.id, promptWaiting]);
@@ -129,7 +176,22 @@ export default function TelnetSessionView({ session, displayName, onClose, onSta
         setReason((r) => r || t("Disconnected."));
       }),
     ]);
-    subs.then(() => { if (!cancelled) connect(); });
+    // Came from another window: the session there goes on here, if it's
+    // still up. A telnet session is its terminal's connection.
+    const takeOver = async (from: MovedTelnet) => {
+      if (from.status !== "connected") return;
+      const alive = await invoke<boolean>("detach_session_alive", { sessionId: id, terminals: [terminalId] }).catch(() => false);
+      if (cancelled || alive) return;
+      setStatus((s) => (s === "connected" ? "disconnected" : s));
+      setReason((r) => r || t("The connection closed."));
+    };
+    subs.then(() => {
+      if (cancelled) return;
+      const from = adoptRef.current;
+      adoptRef.current = undefined;
+      if (from) void takeOver(from);
+      else connect();
+    });
     // The tab menu's Reconnect.
     const onReconnect = () => connect();
     window.addEventListener(`session-reconnect-${id}`, onReconnect);
@@ -137,6 +199,11 @@ export default function TelnetSessionView({ session, displayName, onClose, onSta
       cancelled = true;
       window.removeEventListener(`session-reconnect-${id}`, onReconnect);
       subs.then((fns) => fns.forEach((f) => f()));
+      // Gone to another window (util/detach): the session goes on there.
+      if (isLeaving(id)) {
+        markLeaving([id], false);
+        return;
+      }
       invoke("disconnect_session", { sessionId: id }).catch(console.error);
     };
   }, [session.id, terminalId, connect, pushLog, waiting]);

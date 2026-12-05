@@ -22,6 +22,7 @@ mod ftp_sftp;
 mod vnc_client;
 mod screen_flow;
 mod screen_link;
+mod detach;
 mod monitor;
 mod cloud;
 mod cloud_config;
@@ -18165,8 +18166,9 @@ async fn rdp_builtin_open(
                 connected(w, h)
             }
         };
-        let flow = screens.start(&session_id, generation);
-        let frame = screen_frame_sender(frames, Arc::clone(&flow));
+        let page = Arc::new(screen_flow::FramePage::new(frames_to(frames)));
+        let flow = screens.start(&session_id, generation, Arc::clone(&page));
+        let frame = screen_frame_sender(page, Arc::clone(&flow));
         // A decoder that panics on a bad screen update ends this tab only.
         // What the client wants the tab's log to say along the way.
         let notice = {
@@ -18402,23 +18404,85 @@ async fn rdp_builtin_shown(rdp_clients: tauri::State<'_, RdpClients>, session_id
     Ok(())
 }
 
-/// What a screen session (VNC, built-in RDP) sends its frames with: to the
-/// page, counted in `flow` until the page says it drew them (`screen_ack`).
-/// False when the page is gone.
+/// What a screen session (VNC, built-in RDP) sends its frames with: to its
+/// tab's page, counted in `flow` until the page says it drew them
+/// (`screen_ack`). False when the page is gone.
 fn screen_frame_sender(
-    frames: tauri::ipc::Channel<tauri::ipc::InvokeResponseBody>,
+    page: std::sync::Arc<screen_flow::FramePage>,
     flow: std::sync::Arc<screen_flow::Flow>,
 ) -> impl Fn(Vec<u8>) -> bool {
     move |bytes: Vec<u8>| {
         let cost = screen_flow::frame_cost(bytes.len());
         // Counted first: the page can answer before this call returns.
         flow.sent(cost);
-        let sent = frames.send(tauri::ipc::InvokeResponseBody::Raw(bytes)).is_ok();
-        if !sent {
+        let sent = page.send(bytes);
+        if sent != screen_flow::Sent::Yes {
             flow.drawn(cost as u64);
         }
-        sent
+        sent != screen_flow::Sent::Gone
     }
+}
+
+/// Frames to a tab's page, over the channel it gave.
+fn frames_to(frames: tauri::ipc::Channel<tauri::ipc::InvokeResponseBody>) -> screen_flow::PageSend {
+    Box::new(move |bytes| frames.send(tauri::ipc::InvokeResponseBody::Raw(bytes)).is_ok())
+}
+
+/// Whether a tab that moved to another window (detach.rs) still has its
+/// session: what told of its end may have come while no window listened. The
+/// session's id, or one of its `terminals` (a telnet tab's is only that).
+#[tauri::command]
+async fn detach_session_alive(
+    ssh: tauri::State<'_, SshState>,
+    rdp_sessions: tauri::State<'_, rdp::RdpSessions>,
+    rdp_clients: tauri::State<'_, RdpClients>,
+    vnc_clients: tauri::State<'_, vnc_client::VncClients>,
+    session_id: String,
+    terminals: Vec<String>,
+) -> Result<bool, String> {
+    if ssh.connections.lock().await.contains_key(&session_id)
+        || ssh.ftp_sessions.lock().await.contains_key(&session_id)
+        || rdp_sessions.lock().await.contains_key(&session_id)
+        || rdp_clients.lock().await.contains_key(&session_id)
+        || vnc_clients.lock().await.contains_key(&session_id)
+    {
+        return Ok(true);
+    }
+    let txs = ssh.terminal_txs.lock().await;
+    Ok(terminals.iter().any(|id| txs.contains_key(id)))
+}
+
+/// A VNC or built-in RDP tab is moving to another window (detach.rs): its
+/// frames wait for the page there (`screen_reattach`), and the page here may go.
+#[tauri::command]
+async fn screen_park(screen_flows: tauri::State<'_, screen_flow::ScreenFlows>, session_id: String) -> Result<(), String> {
+    if screen_flows.park(&session_id) {
+        Ok(())
+    } else {
+        Err("The session has ended".into())
+    }
+}
+
+/// A VNC or built-in RDP tab's page is now this one (the window it moved to,
+/// or its own again after a move that broke off): its frames go over
+/// `frames`, starting with the whole picture.
+#[tauri::command]
+async fn screen_reattach(
+    screen_flows: tauri::State<'_, screen_flow::ScreenFlows>,
+    rdp_clients: tauri::State<'_, RdpClients>,
+    vnc_clients: tauri::State<'_, vnc_client::VncClients>,
+    session_id: String,
+    frames: tauri::ipc::Channel<tauri::ipc::InvokeResponseBody>,
+) -> Result<(), String> {
+    if !screen_flows.reattach(&session_id, frames_to(frames)) {
+        return Err("The session has ended".into());
+    }
+    if let Some((_, tx)) = rdp_clients.lock().await.get(&session_id) {
+        let _ = tx.send(rdp_client::Cmd::Redraw);
+    } else if let Some((_, tx)) = vnc_clients.lock().await.get(&session_id) {
+        let _ = tx.send(vnc_client::Cmd::Redraw);
+    }
+    Ok(())
 }
 
 /// A VNC or RDP tab's page drew `bytes` of the frames it was sent: the session
@@ -19477,8 +19541,9 @@ async fn vnc_open(
                 }
             }
         };
-        let flow = screens.start(&session_id, generation);
-        let frame = screen_frame_sender(frames, Arc::clone(&flow));
+        let page = Arc::new(screen_flow::FramePage::new(frames_to(frames)));
+        let flow = screens.start(&session_id, generation, Arc::clone(&page));
+        let frame = screen_frame_sender(page, Arc::clone(&flow));
         // What the user copied on the server, for the tab to put on this device's clipboard.
         let remote_copy = {
             let (app, attempt, sid) = (app.clone(), attempt.clone(), session_id.clone());
@@ -27582,8 +27647,9 @@ pub fn run() {
     // it intercepts window events; no JS-facing commands to lock down.
     // Mobile builds skip this entirely: Android and iOS decide window
     // geometry, not us, and the plugin's crate isn't compiled for them.
+    // Only the main window's: one a tab moved into opens where it's put.
     #[cfg(desktop)]
-    let builder = builder.plugin(tauri_plugin_window_state::Builder::default().build());
+    let builder = builder.plugin(tauri_plugin_window_state::Builder::default().with_filter(|label| label == detach::MAIN).build());
     // Cross-platform URL opener — Android (Intent.ACTION_VIEW), Windows
     // (start), macOS (open), Linux (xdg-open). about.rs's open_external_url
     // dispatches through this so the same code path works in the desktop
@@ -27600,6 +27666,7 @@ pub fn run() {
         .manage(telnet::Pending::default())
         .manage(vnc_client::VncClients::default())
         .manage(screen_flow::ScreenFlows::default())
+        .manage(detach::Detach::default())
         .manage(RdpClients::default())
         // Docker live-log stream registry — keyed by frontend-issued stream id,
         // values are tokio AbortHandles so the user can stop tailing on demand.
@@ -27645,9 +27712,16 @@ pub fn run() {
             if payload.event() != tauri::webview::PageLoadEvent::Started {
                 return;
             }
+            // A window a tab moved into: its own (detach.rs).
+            if webview.label() != detach::MAIN {
+                detach::page_loading(webview);
+                return;
+            }
+            let app = webview.app_handle().clone();
+            // The tabs in windows of their own go with the rest.
+            detach::close_all(&app);
             // Taken here, before the new page can ask to open anything. If
             // it's taken already, a teardown is running and sees to it all.
-            let app = webview.app_handle().clone();
             let closing = std::sync::Arc::clone(&app.state::<DbState>().closing);
             if let Ok(closing) = closing.try_lock_owned() {
                 tauri::async_runtime::spawn(close_after_reload(app, closing));
@@ -27696,6 +27770,10 @@ pub fn run() {
             initiate_rdp, rdp_open_again, rdp_builtin_open, rdp_builtin_input, rdp_builtin_paste, rdp_builtin_paste_key, rdp_builtin_paste_files, rdp_builtin_fetch_files, rdp_builtin_stop_files, rdp_builtin_files_mark,
             rdp_builtin_files_to_clipboard, rdp_builtin_resize, rdp_builtin_shown, rdp_builtin_close, rdp_share_drives,
             telnet_connect, telnet_open_terminal, ftp_connect, vnc_open, vnc_input, vnc_resize, vnc_paste, vnc_shown, screen_ack,
+            screen_park, screen_reattach, detach_session_alive,
+            detach::detach_open, detach::detach_take, detach::detach_give, detach::detach_return, detach::detach_take_back,
+            detach::detach_backs, detach::detach_focus, detach::detach_close, detach::detach_pointer_over,
+            detach::terminal_hold, detach::terminal_release,
             start_tunnel, stop_tunnel, list_tunnels, restart_session_tunnels, persist_session_tunnels,
             list_tunnel_rules, remove_tunnel_rule, rename_tunnel_rule,
             open_terminal, session_log_default_folder, local_shell, write_terminal_data, type_saved_password, terminal_drawn, resize_terminal, close_terminal,
@@ -27760,6 +27838,12 @@ pub fn run() {
             if let tauri::RunEvent::WindowEvent { event: window_event @ (tauri::WindowEvent::Suspended | tauri::WindowEvent::Resumed), .. } = &event {
                 use tauri::Emitter;
                 let _ = _app.emit("app-shown", matches!(window_event, tauri::WindowEvent::Resumed));
+            }
+            // A window closed: the main one takes the app with it, one a tab
+            // moved into may have lost it (detach.rs).
+            #[cfg(desktop)]
+            if let tauri::RunEvent::WindowEvent { label, event: tauri::WindowEvent::Destroyed, .. } = &event {
+                detach::destroyed(_app, label);
             }
             if let tauri::RunEvent::Exit = event {
                 // What is only in memory goes to the vault: the commands typed

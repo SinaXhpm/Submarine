@@ -12,7 +12,7 @@
 // whose character changes with Shift and with the layout, the key's place
 // ("Minus", "BracketLeft"…, as KeyboardEvent.code says).
 import { useSyncExternalStore } from "react";
-import { IS_ANDROID, IS_IOS, IS_LINUX, IS_MAC, IS_WINDOWS } from "./platform";
+import { IS_ANDROID, IS_IOS, IS_LINUX, IS_MAC, IS_MOBILE, IS_WINDOWS } from "./platform";
 
 /** An Apple keyboard: ⌘ is the shortcut key, and keys are written ⌃⌥⇧⌘. */
 export const APPLE_KEYS = IS_MAC || IS_IOS;
@@ -21,6 +21,7 @@ export type ShortcutAction =
   | "openServer"
   | "nextTab"
   | "previousTab"
+  | "detachTab"
   | "newTerminal"
   | "closeTerminal"
   | "find"
@@ -30,8 +31,11 @@ export type ShortcutAction =
   | "paste"
   | "selectAll";
 
-/** Shortcuts that work anywhere in the window (DesktopApp). */
-export const APP_SHORTCUTS: readonly ShortcutAction[] = ["openServer", "nextTab", "previousTab"];
+/** Shortcuts that work anywhere in the window (DesktopApp). A tab gets a
+ *  window of its own on a computer only (util/detach). */
+export const APP_SHORTCUTS: readonly ShortcutAction[] = IS_MOBILE
+  ? ["openServer", "nextTab", "previousTab"]
+  : ["openServer", "nextTab", "previousTab", "detachTab"];
 /** Shortcuts that work in the terminal that has the keyboard (TerminalView). */
 export const TERMINAL_SHORTCUTS: readonly ShortcutAction[] = [
   "newTerminal", "closeTerminal", "find", "history", "clear", "copy", "paste", "selectAll",
@@ -54,6 +58,9 @@ const DEFAULTS: Record<ShortcutAction, string[]> = {
   openServer: [APPLE_KEYS ? "Meta+T" : "Ctrl+Shift+T"],
   nextTab: ["Ctrl+Tab"],
   previousTab: ["Ctrl+Shift+Tab"],
+  // As Windows Terminal's new window. In a tab's own window, the same keys
+  // take it back.
+  detachTab: ctrlShift("N"),
   newTerminal: ctrlShift("Plus"),
   closeTerminal: ctrlShift("W"),
   find: ctrlShift("F"),
@@ -373,6 +380,13 @@ const subscribe = (l: () => void) => {
   listeners.add(l);
   return () => { listeners.delete(l); };
 };
+
+// Changed in another window of the app (a tab's own, or the main one).
+if (typeof window !== "undefined") {
+  window.addEventListener("storage", (e) => {
+    if (e.key === SHORTCUTS_KEY || e.key === null) notify();
+  });
+}
 
 /** The table, kept up to date in a component. */
 export function useShortcuts(): ShortcutTable {

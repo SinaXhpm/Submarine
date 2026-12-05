@@ -34,6 +34,7 @@ import { parseOsc1337, parseOsc7, type ShellFolder } from '../util/shellFolder';
 import { titleReporter, type TitleReporter } from '../util/terminalTitle';
 import { tn, useT } from '../i18n';
 import { readClipboardText, copyText } from '../util/clipboard';
+import { exportTerminal, holdTerminalOutput, isLeaving, markLeaving, releaseTerminalOutput, takeArrival, type TermSnapshot } from '../util/detach';
 
 // Does the recent remote OUTPUT look like a no-echo password / passphrase
 // prompt? Used to skip command-history capture so typed secrets (sudo, su,
@@ -132,6 +133,31 @@ const WALL_TILE_CLOSED = 'submarine-wall-tile-closed';
 // would keep the connection up. Not when a newer view has the terminal by then:
 // a server tab closed and opened again has the same first terminal.
 const shellViews = new Map<string, object>();
+// What xterm-addon-serialize leaves out of a terminal's state, for a move to
+// another window: the scroll region, the mouse report format and a hidden
+// cursor, which full-screen programs set. From xterm's private fields; when
+// they aren't there, the program puts things right at its next full redraw.
+const MOUSE_ENCODINGS: Record<string, string> = { SGR: '1006', SGR_PIXELS: '1016' };
+const unserializedModes = (term: Terminal): string => {
+  try {
+    const core = (term as any)._core;
+    let out = '';
+    const top = core?.buffers?.active?.scrollTop;
+    const bottom = core?.buffers?.active?.scrollBottom;
+    if (typeof top === 'number' && typeof bottom === 'number' && (top !== 0 || bottom !== term.rows - 1)) {
+      // Setting the region moves the cursor home: it goes back after.
+      const cursor = term.buffer.active;
+      const row = cursor.cursorY + 1 - (term.modes.originMode ? top : 0);
+      out += `\x1b[${top + 1};${bottom + 1}r\x1b[${row};${Math.min(cursor.cursorX, term.cols - 1) + 1}H`;
+    }
+    const encoding = MOUSE_ENCODINGS[String(core?.coreMouseService?.activeEncoding)];
+    if (encoding) out += `\x1b[?${encoding}h`;
+    if (core?.coreService?.isCursorHidden) out += '\x1b[?25l';
+    return out;
+  } catch {
+    return '';
+  }
+};
 // How long a terminal's size must hold before its PTY gets it. A layout
 // change passes through sizes for a few frames: the narrow and the wide
 // layout swap at 640 px (the terminal is 2 columns wide for a frame) and
@@ -352,7 +378,16 @@ const TerminalView = ({
   // (`ownLogin`), `<tab>::term-<terminal>`, which the backend takes as the
   // tab's for what was typed there (a password asked for, a host key).
   const ownConn = `${sessionId}::term-${terminalId}`;
-  const shellConnRef = useRef(sessionId);
+  // Came from another window (util/detach): what it showed there, and its
+  // shell, which is open already.
+  const [arrival] = useState(() => (attachOnly ? undefined : takeArrival<TermSnapshot>(terminalId)));
+  const shellConnRef = useRef(arrival?.ownConn ?? sessionId);
+  // A shell is being opened (or opened again): the terminal can't move to
+  // another window meanwhile. The input hold of that opening (holdInput).
+  const openingRef = useRef<object | null>(null);
+  // Handed over to another window: what still comes here is for the view
+  // there (the backend sends a held terminal's output to every window).
+  const frozenRef = useRef(false);
   // Ends the wait of this terminal's own login while it is in progress.
   const cancelOwnRef = useRef<(() => void) | null>(null);
   // Logs in on this terminal's own connection; resolves to the session to
@@ -670,6 +705,18 @@ const TerminalView = ({
     return false;
   };
 
+  // Keys wait while the shell opens (holdTerminalInput), and the terminal
+  // can't move to another window meanwhile (openingRef).
+  const holdInput = () => {
+    const release = holdTerminalInput(terminalId);
+    const hold = {};
+    openingRef.current = hold;
+    return (opened: boolean) => {
+      if (openingRef.current === hold) openingRef.current = null;
+      release(opened);
+    };
+  };
+
   // Reconnect handler: when the parent bumps connectionEpoch we re-open
   // the PTY against the new SSH handle and write a divider line into the
   // existing xterm so the user can scroll up to see everything they did
@@ -699,7 +746,7 @@ const TerminalView = ({
     // already did it and this instance just needs to keep reading
     // events off the same terminal_id.
     if (attachOnly) return;
-    const releaseInput = holdTerminalInput(terminalId);
+    const releaseInput = holdInput();
     releaseInputRef.current = releaseInput;
     // As on the first open: the backend only takes resizes once the shell is
     // up, so a resize that landed while it was starting again (the window
@@ -807,7 +854,7 @@ const TerminalView = ({
   // Not said for a connection that dropped: the banner and the badge do that.
   useEffect(() => {
     const off = listen(`terminal-closed-${terminalId}`, (e: any) => {
-      if (!e.payload?.shell_ended) return;
+      if (!e.payload?.shell_ended || frozenRef.current) return;
       shellEndedRef.current = true;
       xtermRef.current?.write("\r\n\x1b[33m" + t("── this shell has ended; + opens a new terminal ──") + "\x1b[0m\r\n");
     });
@@ -1240,9 +1287,20 @@ const TerminalView = ({
 
     // Its shell is this view's (shellViews).
     if (!attachOnly) shellViews.set(terminalId, viewRef.current);
+    // Came from another window: its shell is open already, and it starts
+    // with what it showed there, at the size it had there (the fit below
+    // gives it this window's).
+    if (arrival) {
+      openedRef.current = true;
+      shellEndedRef.current = arrival.shellEnded;
+      recentOutputRef.current = arrival.recent;
+      markLeaving([terminalId], false);
+      if (arrival.cols > 0 && arrival.rows > 0) term.resize(arrival.cols, arrival.rows);
+      term.write(arrival.data);
+    }
     // Keys are taken from now on, the shell comes a little later.
     if (!openedRef.current && !attachOnly && !releaseInputRef.current) {
-      releaseInputRef.current = holdTerminalInput(terminalId);
+      releaseInputRef.current = holdInput();
     }
 
     const openTimer = window.setTimeout(() => {
@@ -2432,6 +2490,7 @@ const TerminalView = ({
 
     // Handle Output with proper async cleanup for StrictMode
     const unlistenPromise = listen(`terminal-output-${terminalId}`, (event: any) => {
+      if (frozenRef.current) return;
       // The backend now coalesces output and sends it base64-encoded (was a raw
       // JSON byte array — ~4x larger and one event per SSH packet, which flooded
       // this main-thread handler and froze the tab on big output). Decode back
@@ -2454,6 +2513,55 @@ const TerminalView = ({
         recentOutputRef.current = combined.length > 512 ? combined.slice(-512) : combined;
         showPasswordButton(looksLikePasswordPrompt(recentOutputRef.current));
       } catch { /* decode hiccup on a split multibyte chunk — ignore */ }
+    });
+    // What was held for it while it moved comes once it listens here.
+    if (arrival) void unlistenPromise.then(() => releaseTerminalOutput(terminalId));
+
+    // Moving to another window (util/detach): the backend holds the output
+    // from here on, this view draws what came before, then hands over its
+    // screen and stops; back here (thaw) when the move breaks off.
+    const unexport = attachOnly ? () => {} : exportTerminal(terminalId, {
+      blocked: () => (openingRef.current || cancelOwnRef.current || !openedRef.current
+        ? t('This terminal is still opening.')
+        : null),
+      freeze: async () => {
+        await holdTerminalOutput(terminalId);
+        frozenRef.current = true;
+        try {
+          await new Promise<void>((resolve) => term.write('', resolve));
+          // What it drew is told now: the backend waits for that.
+          window.clearTimeout(drawnTimer);
+          drawnTimer = 0;
+          if (drawnBytes) invoke('terminal_drawn', { terminalId, bytes: drawnBytes }).catch(() => {});
+          drawnBytes = 0;
+          const { SerializeAddon } = await import('xterm-addon-serialize');
+          const serializer = new SerializeAddon();
+          term.loadAddon(serializer);
+          let data: string;
+          try {
+            data = serializer.serialize() + unserializedModes(term);
+          } finally {
+            serializer.dispose();
+          }
+          return {
+            data,
+            cols: term.cols,
+            rows: term.rows,
+            shellEnded: shellEndedRef.current,
+            ownConn: shellConnRef.current === ownConn ? ownConn : null,
+            recent: recentOutputRef.current,
+          };
+        } catch (e) {
+          frozenRef.current = false;
+          await releaseTerminalOutput(terminalId);
+          throw e;
+        }
+      },
+      thaw: async () => {
+        frozenRef.current = false;
+        markLeaving([terminalId], false);
+        await releaseTerminalOutput(terminalId);
+      },
     });
 
     // Coalesce resize bursts via rAF, and skip the refit on hidden tabs
@@ -2640,13 +2748,20 @@ const TerminalView = ({
       // Attach-only viewers unmount without closing so the primary
       // xterm (in the session tab) keeps working.
       if (!attachOnly) {
+        unexport();
+        // Gone to another window (util/detach): its shell and its own login
+        // go on there.
+        const moved = isLeaving(terminalId);
+        if (moved) markLeaving([terminalId], false);
         // Keys kept for a shell still opening go nowhere: it opens for no
         // one, and what they do there would go unseen. That shell is closed
         // once it's open (keepShell): the close below comes too early for it.
         releaseInputRef.current?.(false);
         if (shellViews.get(terminalId) === viewRef.current) shellViews.delete(terminalId);
-        invoke('close_terminal', { terminalId }).catch(console.error);
-        closeOwn();
+        if (!moved) {
+          invoke('close_terminal', { terminalId }).catch(console.error);
+          closeOwn();
+        }
         window.removeEventListener(WALL_TILE_CLOSED, onWallTileClosed);
         ptySizes.delete(terminalId);
       } else {

@@ -16,7 +16,7 @@
 //! for garbage), as the classic telnet client does: it only answers.
 
 use crate::ssh_manager::{
-    emit_terminal_batch, page_end, ClientHandler, Outflow, PageDrawn, PtySize, TerminalCommand,
+    emit_terminal_batch, emit_terminal_closed, page_end, ClientHandler, Outflow, PageDrawn, PtySize, TerminalCommand,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -544,7 +544,7 @@ pub async fn run_pump(
     if page.superseded() {
         return;
     }
-    let _ = app.emit(&format!("terminal-closed-{terminal_id}"), serde_json::json!({}));
+    emit_terminal_closed(&app, &terminal_id, serde_json::json!({}));
     if server_ended {
         let reason = if route.iter().any(|h| h.is_closed()) {
             "The connection to the SSH server closed."
