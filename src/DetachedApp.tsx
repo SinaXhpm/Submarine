@@ -21,7 +21,7 @@ import { LANGUAGE_KEY, readLanguageSetting, setLanguageSetting, useT } from "./i
 import { BG_COLOR_KEY, PRIMARY_COLOR_KEY, applyTheme, readBackgroundColor, readPrimaryColor } from "./util/appTheme";
 import { FONT_FAMILY_KEY, FONT_SIZE_REQUEST, readFontFamily } from "./util/terminalFont";
 import { UI_FONT_FAMILY_KEY, applyFonts, readUiFontFamily } from "./util/uiFont";
-import { matchShortcut } from "./util/shortcuts";
+import { TAB_CLICKS, matchClick, matchShortcut, type ShortcutAction } from "./util/shortcuts";
 import { TAB_DOT } from "./util/serverLook";
 import { isFtp } from "./util/serverProtocol";
 import { clearTerminal } from "./util/pasteText";
@@ -70,6 +70,8 @@ async function giveBack(back: Package, to: ReturnTo, thaw: () => Promise<void>) 
 
 // How far the chip moves before it is a drag, as for the main window's tabs.
 const DRAG_START_PX = 6;
+// The keys that work anywhere in this window (see DetachedWindow).
+const WINDOW_SHORTCUTS: readonly ShortcutAction[] = ["detachTab", "closeTab"];
 // Settings saves many keys at once: their views hear of it once.
 const SETTINGS_SETTLE_MS = 50;
 
@@ -301,21 +303,41 @@ function DetachedWindow() {
     return () => { gone = true; off?.(); };
   }, [goBack]);
 
-  // The key that moved it here takes it back (Settings → Keyboard
-  // shortcuts). Left alone as in the main window: keys in a remote desktop,
-  // keys while a dialog is open, and keys Settings is taking.
+  // Its Close tab keys or click (Settings → Keyboard shortcuts), as in the
+  // main window: a server tab asks first while it is connected.
+  const statusRef = useRef(status);
+  statusRef.current = status;
+  const closeHere = useCallback(async () => {
+    if (pkgRef.current && statusRef.current === "connected") {
+      const ok = await confirm({
+        title: t("Close this session?"),
+        message: t("The connection will be dropped."),
+        okLabel: t("Close"),
+        destructive: true,
+      });
+      if (!ok) return;
+    }
+    await endHere();
+  }, [confirm, endHere, t]);
+
+  // The key that moved it here takes it back, and the Close tab keys close
+  // it. Left alone as in the main window: keys in a remote desktop, keys
+  // while a dialog is open, and keys Settings is taking.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (matchShortcut(e, ["detachTab"]) !== "detachTab") return;
+      const action = matchShortcut(e, WINDOW_SHORTCUTS);
+      if (!action) return;
       if ((e.target as HTMLElement | null)?.closest?.("[data-remote-keys], [data-shortcut-recorder]")) return;
       if (document.querySelector('[aria-modal="true"]')) return;
       e.preventDefault();
       e.stopPropagation();
-      if (!e.repeat) void goBack("key");
+      if (e.repeat) return;
+      if (action === "detachTab") void goBack("key");
+      else void closeHere();
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [goBack]);
+  }, [goBack, closeHere]);
 
   // A terminal follows its tab: how it is now (a reconnect, a new name, the
   // window it is in), the tab asking for it back, and the tab's window lost
@@ -597,6 +619,16 @@ function DetachedWindow() {
               onContextMenu={(e) => {
                 e.preventDefault();
                 setMenu({ x: e.clientX, y: e.clientY });
+              }}
+              // A middle click, as on a tab in the main window: it closes
+              // the tab by default, or takes it back. No wheel scrolling.
+              onMouseDown={(e) => { if (e.button === 1) e.preventDefault(); }}
+              onAuxClick={(e) => {
+                const action = matchClick(e.nativeEvent, TAB_CLICKS);
+                if (!action || ended) return;
+                e.preventDefault();
+                if (action === "detachTab") void goBack("menu");
+                else void closeHere();
               }}
               className={`no-drag relative z-10 flex items-center gap-2 h-[33px] pl-3 pr-3 min-w-0 max-w-full rounded-t-lg bg-shade-141417 text-zinc-100 border-x border-t border-white/10 ${dragHint ? "cursor-grabbing opacity-60" : "cursor-grab"}`}
             >
