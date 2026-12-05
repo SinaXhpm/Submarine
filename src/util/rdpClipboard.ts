@@ -77,6 +77,10 @@ function digest(text: string): string {
  *  its mark, or where none can be had, its text's digest (if known). */
 type Seen = { mark: number | null; text: string | null };
 
+/** What a ServerCopyWatch knows, for a tab that moves to another window
+ *  (util/detach): the mark is this device's, the same in every window. */
+export type WatchState = { seen: Seen | null; known: string | null };
+
 /** Whether a paste key needs this device's clipboard. When the user copied
  *  on the server last and nothing was copied here since, the key goes alone
  *  and the server pastes its own copy: an image, cells or files stay what
@@ -89,6 +93,17 @@ export class ServerCopyWatch {
   // This device's text as the tab last put it here or sent it (a digest),
   // for where neither a mark nor a quiet read tells (phones).
   private known: string | null = null;
+
+  constructor(from?: WatchState | null) {
+    if (!from) return;
+    this.seen = Promise.resolve(from.seen);
+    this.known = from.known;
+  }
+
+  /** As it stands now, for the window the tab moves to. */
+  async save(): Promise<WatchState> {
+    return { seen: await this.seen, known: this.known };
+  }
 
   /** The user copied on the server: this device's clipboard as it is now. */
   serverCopied(): void {

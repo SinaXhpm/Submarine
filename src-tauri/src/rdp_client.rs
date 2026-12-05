@@ -345,6 +345,9 @@ pub enum Cmd {
     /// Whether the tab is shown: while it isn't, the server is asked to stop
     /// sending the picture (where it can), and to send all of it again after.
     Shown(bool),
+    /// The tab moved to another window, whose page has nothing yet: the
+    /// desktop's size and the whole picture, as it is here.
+    Redraw,
     Close,
 }
 
@@ -1250,7 +1253,7 @@ fn connector_config(login: &Login) -> connector::Config {
 /// A frame for the page: the desktop's new size.
 fn size_frame(w: u16, h: u16) -> Vec<u8> {
     let mut f = Vec::with_capacity(5);
-    f.push(1u8);
+    f.push(crate::screen_flow::SIZE_FRAME);
     f.extend_from_slice(&w.to_le_bytes());
     f.extend_from_slice(&h.to_le_bytes());
     f
@@ -1905,6 +1908,18 @@ where
                         Vec::new()
                     }
                     Some(Cmd::Shown(_)) => Vec::new(),
+                    // The picture as it is here, not asked of the server: the size, then all of it.
+                    Some(Cmd::Redraw) => {
+                        page_size.anew((image.width(), image.height()));
+                        dirty.clear();
+                        dirty.push(InclusiveRectangle {
+                            left: 0,
+                            top: 0,
+                            right: image.width().saturating_sub(1),
+                            bottom: image.height().saturating_sub(1),
+                        });
+                        Vec::new()
+                    }
                 },
                 // While the page is far behind on what it was sent, what changes
                 // waits here as one rectangle at most (see screen_flow.rs).

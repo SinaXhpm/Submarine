@@ -18,6 +18,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { t, tn } from "../i18n";
 import { localJoin, localRoot } from "../fs/localPath";
+import { markBusy } from "./detach";
 import { IS_WINDOWS } from "./platform";
 import { joinSentences } from "./sentences";
 
@@ -725,6 +726,8 @@ export async function runScript(sid: string, script: RunnableScript): Promise<vo
     return end(run, "failed", t("Not run: fix the lines above first."));
   }
   let unlisten: (() => void) | null = null;
+  // The run goes on in this window's page: the tab can't move meanwhile.
+  const done = markBusy(sid, t("A script is running in this tab."));
   try {
     unlisten = await listen(`session-disconnected-${sid}`, () => {
       run.lost = true;
@@ -758,6 +761,7 @@ export async function runScript(sid: string, script: RunnableScript): Promise<vo
     end(run, "failed", message(e));
   } finally {
     unlisten?.();
+    done();
   }
 }
 

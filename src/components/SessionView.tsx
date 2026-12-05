@@ -1,8 +1,8 @@
 import { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo, memo } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
-import { TerminalSquare, Folder, FolderUp, FolderSync, Network, AlertTriangle, Check, X, Play, Library, Info, Container, Plus, ChevronDown, SplitSquareHorizontal, Columns, Rows, RotateCw, Loader2, CircleSlash, PanelRight, PanelLeft, PanelBottom, PanelTop, Maximize2, Minimize2, UploadCloud, LogIn, Sparkles } from "lucide-react";
+import { emitTo, listen } from "@tauri-apps/api/event";
+import { TerminalSquare, Folder, FolderUp, FolderSync, Network, AlertTriangle, Check, X, Play, Library, Info, Container, Plus, ChevronDown, SplitSquareHorizontal, Columns, Rows, RotateCw, Loader2, CircleSlash, PanelRight, PanelLeft, PanelBottom, PanelTop, Maximize2, Minimize2, UploadCloud, LogIn, Sparkles, AppWindow } from "lucide-react";
 import TerminalView from "./TerminalView";
 import { ANIMATED_ATTEMPTS, AttemptDots, Elapsed, ReconnectBar, ReconnectIcon, StageSteps, connectStage } from "./ReconnectStatus";
 import { AuthPrompts } from "./AuthPrompts";
@@ -15,7 +15,7 @@ import { CmdsPanel } from "./CmdsPanel";
 import { AiPanel } from "./ai/AiPanel";
 import { AiTerminal } from "./ai/AiTerminal";
 import { createFeed, registerFeed, AI_FOCUS_EVENT, takeAiFocus } from "../util/aiEvents";
-import { ai, AI_LEVEL_EVENT, type AiLevelDetail } from "../util/aiApi";
+import { ai, errText, AI_LEVEL_EVENT, type AiLevelDetail } from "../util/aiApi";
 import { clearTerminal, writeToTerminal } from "../util/pasteText";
 import { readTerminal } from "../util/terminalRead";
 import { RenameInput } from "../ui/renameInput";
@@ -32,6 +32,14 @@ import { parseObjectList } from "../util/serverJson";
 import { tk, tn, tx, useT } from "../i18n";
 import NotConnected from "./NotConnected";
 import { useWaitToConnect } from "../hooks/useWaitToConnect";
+import {
+  CAN_DETACH, TAB_RETURNED, TERM_COME_BACK, TERM_ENDED, TERM_NEW_ASKED, TERM_STATE, TERM_STATE_ASKED, WINDOW_LOST,
+  busyWhy, exportSession, freezeTerminals, isLeaving, isTerminalPackage, markLeaving, moveToNewWindow, ownConnOf,
+  setTerminalArrival, takeArrival, terminalBlocked, terminalExporter, thawTerminals, windowLabel,
+  type Returned, type TermEnded, type TermState, type TerminalPackage,
+} from "../util/detach";
+import { useWindowNote } from "./WindowNote";
+import { joinSentences } from "../util/sentences";
 
 // What the shell-config push commands answer (mirror.rs' ShellSync* types).
 type ShellSyncShells = { remote_shell: string; local_shell: string; shell_mismatch: boolean };
@@ -360,6 +368,24 @@ function nextTerminalNumber(terminals: { title: string; baseTitle?: string; cont
   return `${n}`;
 }
 
+// The terminal tab nearest the one at `index` that `ok` takes, the next one
+// first: the one shown when that one closes or leaves.
+function nearestTerminal<T extends { id: string }>(terminals: T[], index: number, ok: (term: T) => boolean): string | undefined {
+  for (let d = 1; d < terminals.length; d++) {
+    const next = terminals[index + d];
+    if (next && ok(next)) return next.id;
+    const prev = terminals[index - d];
+    if (prev && ok(prev)) return prev.id;
+  }
+  return undefined;
+}
+
+// How far below its tab bar a terminal tab is dragged before letting go
+// moves it into a window of its own (px).
+const TERM_OUT_PX = 60;
+// How far the pointer moves before a press on a tab is a drag (px).
+const TAB_DRAG_PX = 6;
+
 // A server's on-connect commands as they are typed: a line each, blank
 // lines left out, each sent with Enter.
 function onConnectText(commands: string): string {
@@ -417,12 +443,68 @@ function writeFollow(on: boolean) {
 // from the server's (DesktopApp's tabNames). `profile`: the unlocked
 // profile's name, for what is kept per server on this device. `sessionShown`:
 // this session is on screen, not behind another one or another view.
+// One of a tab's terminals. `baseTitle`: the title it had before it was
+// renamed, which an empty name brings back. `ownLogin`: it logs in on a
+// connection of its own (TerminalView), not on the tab's. `away`: it is in a
+// window of its own (util/detach), this window's label; its view is there.
+type TerminalTab = { id: string; title: string; baseTitle?: string; container?: { name: string; useSudo: boolean }; ownLogin?: boolean; ai?: boolean; away?: string };
+type ToolId = 'sftp' | 'tunnels' | 'mirrors' | 'cmds' | 'info' | 'ai';
+
+// A terminal in a window of its own goes with its tab here: that window
+// closes, and the terminal's shell and its own login are closed from here
+// (that window's page doesn't get to).
+function dropAway(sessionId: string, term: TerminalTab) {
+  if (!term.away) return;
+  void invoke("detach_close", { labels: [term.away] }).catch(() => {});
+  invoke("close_terminal", { terminalId: term.id }).catch(() => {});
+  if (term.ownLogin) invoke("disconnect_session", { sessionId: ownConnOf(sessionId, term.id) }).catch(() => {});
+}
+
+// What an SSH tab takes along to another window (util/detach). The view
+// there starts from it and takes the tab's connection over, as it is, instead
+// of connecting. `waiting`: it hasn't connected (useWaitToConnect), so it
+// just waits there too. `reconnectAttempt`: above 0, a reconnect was waiting
+// its turn.
+type MovedSsh = {
+  waiting: boolean;
+  status: 'connected' | 'failed' | 'disconnected';
+  everConnected: boolean;
+  disconnectReason: string;
+  isAuthError: boolean;
+  logs: { msg: string; type: string; time?: string }[];
+  terminals: TerminalTab[];
+  activeTab: string;
+  userTab: string;
+  connectionEpoch: number;
+  separateSftp: boolean;
+  separateFwd: boolean;
+  primarySeparate: boolean;
+  sftpConnStatus: 'off' | 'connecting' | 'ready' | 'failed';
+  fwdConnStatus: 'off' | 'connecting' | 'ready' | 'failed';
+  splitTerminals: string[];
+  splitOrientation: 'h' | 'v';
+  splitRatios: number[];
+  activeTool: ToolId | null;
+  sftpView: SftpView;
+  termFolders: [string, ShellFolderState][];
+  oscTitles: [string, string][];
+  reconnectAttempt: number;
+  ranOnConnect: boolean;
+  onConnectAllowed: boolean | null;
+  typedOnConnect: string[];
+  openedTerminals: string[];
+};
+
 const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onStatusChange, chromeless = false, onTerminalsChange, onSessionTitle, isActiveView = false, shown: sessionShown = true, onPromptChange }: any) => {
   const t = useT();
+  // Came from another window (util/detach): the tab's state there. Its
+  // connection is as it was there, and this view takes it over (adopted).
+  const [moved] = useState(() => takeArrival<MovedSsh>(session.id));
+  const adopted = moved && !moved.waiting ? moved : undefined;
   // A tab opened at startup without connecting waits for Connect: the tab
   // shows it as 'idle', and its own status stays 'connecting' until then.
-  const { waiting, connectNow } = useWaitToConnect(session);
-  const [status, setStatus] = useState<'connecting' | 'connected' | 'failed' | 'disconnected'>('connecting');
+  const { waiting, connectNow } = useWaitToConnect(session, !!adopted);
+  const [status, setStatus] = useState<'connecting' | 'connected' | 'failed' | 'disconnected'>(adopted?.status ?? 'connecting');
 
   // Bubble every status change up to the parent so the session-tab strip
   // can draw a coloured dot (green / amber / red) next to the name without
@@ -433,8 +515,8 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
       onStatusChange(session?.id, waiting ? 'idle' : status);
     }
   }, [status, waiting, session?.id, onStatusChange]);
-  const [disconnectReason, setDisconnectReason] = useState<string>("");
-  const [logs, setLogs] = useState<{ msg: string, type: string, time?: string }[]>([]);
+  const [disconnectReason, setDisconnectReason] = useState<string>(adopted?.disconnectReason ?? "");
+  const [logs, setLogs] = useState<{ msg: string, type: string, time?: string }[]>(adopted?.logs ?? []);
   // Cap to keep a chatty session (monitors, mirrors, MOTD spam) from
   // ballooning React state — each render copies the whole array, so an
   // unbounded log makes the UI quadratically slower over time.
@@ -491,7 +573,7 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
     onPromptChange?.(session.id, promptWaiting);
   }, [onPromptChange, session.id, promptWaiting]);
   useEffect(() => () => onPromptChange?.(session.id, false), [onPromptChange, session.id]);
-  const [isAuthError, setIsAuthError] = useState(false);
+  const [isAuthError, setIsAuthError] = useState(adopted?.isAuthError ?? false);
   const [customPassword, setCustomPassword] = useState("");
   // The connect-time log box mirrors the terminal font-size setting, so the
   // user's chosen size applies to the startup logs too — not just the shell.
@@ -532,8 +614,8 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
   // rides the primary. Unexpected drops auto-retry with backoff, and each tab
   // header has a manual reconnect button for the dedicated connection.
   type SecondaryStatus = 'off' | 'connecting' | 'ready' | 'failed';
-  const [separateSftp, setSeparateSftp] = useState(localStorage.getItem('submarine-separate-sftp') === 'true');
-  const [separateFwd, setSeparateFwd] = useState(localStorage.getItem('submarine-separate-fwd') === 'true');
+  const [separateSftp, setSeparateSftp] = useState(adopted?.separateSftp ?? localStorage.getItem('submarine-separate-sftp') === 'true');
+  const [separateFwd, setSeparateFwd] = useState(adopted?.separateFwd ?? localStorage.getItem('submarine-separate-fwd') === 'true');
   const separateSftpRef = useRef(separateSftp);
   const separateFwdRef = useRef(separateFwd);
   useEffect(() => { separateSftpRef.current = separateSftp; }, [separateSftp]);
@@ -541,10 +623,10 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
 
   // Live status of the dedicated connections — drives the tab-header dots and
   // the retry logic only; nothing routes on it (the backend picks transports).
-  const [sftpConnStatus, setSftpConnStatus] = useState<SecondaryStatus>('off');
-  const [fwdConnStatus, setFwdConnStatus] = useState<SecondaryStatus>('off');
-  const sftpConnStatusRef = useRef<SecondaryStatus>('off');
-  const fwdConnStatusRef = useRef<SecondaryStatus>('off');
+  const [sftpConnStatus, setSftpConnStatus] = useState<SecondaryStatus>(adopted?.sftpConnStatus ?? 'off');
+  const [fwdConnStatus, setFwdConnStatus] = useState<SecondaryStatus>(adopted?.fwdConnStatus ?? 'off');
+  const sftpConnStatusRef = useRef<SecondaryStatus>(sftpConnStatus);
+  const fwdConnStatusRef = useRef<SecondaryStatus>(fwdConnStatus);
   useEffect(() => { sftpConnStatusRef.current = sftpConnStatus; }, [sftpConnStatus]);
   useEffect(() => { fwdConnStatusRef.current = fwdConnStatus; }, [fwdConnStatus]);
 
@@ -610,7 +692,7 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
   // toggles fwd OFF during the primary handshake, the primary won't have
   // started the tunnels AND openSecondaryConnections won't open `::fwd`, so
   // they'd start nowhere — the success handler reconciles using this.
-  const primarySeparateRef = useRef(false);
+  const primarySeparateRef = useRef(adopted?.primarySeparate ?? false);
 
   // Schedule an auto-retry for a dropped secondary. Fires only if the toggle
   // is still on and the primary is still connected at fire time; with
@@ -730,18 +812,16 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
   // docker-exec session into a specific container (spawned from the Info
   // panel). Container slots stay otherwise identical — same xterm, same
   // events — they just point the backend at `open_container_terminal`.
-  // `baseTitle`: the title a tab had before it was renamed, which an empty
-  // name brings back. `ownLogin`: the terminal logs in on a connection of
-  // its own (TerminalView), not on the tab's.
-  const [terminals, setTerminals] = useState<{id: string, title: string, baseTitle?: string, container?: { name: string; useSudo: boolean }, ownLogin?: boolean, ai?: boolean}[]>(() => {
-    return [{ id: `${session.id}-term-0`, title: '1' }];
+  // (TerminalTab.)
+  const [terminals, setTerminals] = useState<TerminalTab[]>(() => {
+    return adopted?.terminals ?? [{ id: `${session.id}-term-0`, title: '1' }];
   });
   // Bumped on every successful reconnect. TerminalView watches this prop
   // and re-opens its PTY on change WITHOUT disposing its xterm instance,
   // so the user keeps the scroll-back from before the drop. Without this
   // we used to mint a brand-new terminal_id and remount TerminalView,
   // which dropped the entire visual buffer of their previous session.
-  const [connectionEpoch, setConnectionEpoch] = useState(0);
+  const [connectionEpoch, setConnectionEpoch] = useState(adopted?.connectionEpoch ?? 0);
   const openContainerTerminal = (containerName: string, useSudo: boolean) => {
     const newId = `${session.id}-term-${Date.now()}`;
     setTerminals(prev => [...prev, {
@@ -753,12 +833,12 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
     setActiveTool(null);
   };
 
-  const [activeTab, setActiveTab] = useState<string>(`${session.id}-term-0`);
+  const [activeTab, setActiveTab] = useState<string>(adopted?.activeTab ?? `${session.id}-term-0`);
   // The assistant's terminal is a tab like the others, but no
   // shell runs in it. The user's terminal is the last active tab that isn't
   // it: Insert, Attach and the Library act there, never in the AI one.
   const aiTermId = `${session.id}-ai`;
-  const [userTab, setUserTab] = useState<string>(`${session.id}-term-0`);
+  const [userTab, setUserTab] = useState<string>(adopted?.userTab ?? `${session.id}-term-0`);
   useEffect(() => {
     if (activeTab !== aiTermId) setUserTab(activeTab);
   }, [activeTab, aiTermId]);
@@ -795,7 +875,7 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
     window.addEventListener(FOLLOW_EVENT, sync);
     return () => window.removeEventListener(FOLLOW_EVENT, sync);
   }, []);
-  const termFoldersRef = useRef(new Map<string, ShellFolderState>());
+  const termFoldersRef = useRef(new Map<string, ShellFolderState>(adopted?.termFolders ?? []));
   const [, setFolderTick] = useState(0);
   const onTerminalFolder = useCallback((terminalId: string, path: string, host: string) => {
     const next = nextShellFolder(termFoldersRef.current.get(terminalId), path, host);
@@ -809,7 +889,7 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
   // session tab (via onSessionTitle), so a background terminal's title waits
   // until its tab is selected. An empty title clears the entry: none was set,
   // Settings turned titles off, or the terminal closed.
-  const oscTitlesRef = useRef(new Map<string, string>());
+  const oscTitlesRef = useRef(new Map<string, string>(adopted?.oscTitles ?? []));
   // Bump to re-render the nested tab bar when any terminal's title
   // changes, so every split pane's tab shows its own live title
   // (not just the active terminal's, which reaches the session tab
@@ -836,10 +916,11 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
   // they change so the Wall pinboard and any other App-level consumers
   // don't have to duplicate the per-session terminal book-keeping.
   // Attach-only Wall tiles use these to know which (sessionId, terminalId)
-  // pairs exist and which one is currently the session's own primary.
+  // pairs exist and which one is currently the session's own primary. Not
+  // the ones in windows of their own: a tile would set their size too.
   useEffect(() => {
     if (typeof onTerminalsChange === "function") {
-      onTerminalsChange(session.id, terminals.filter(t => !t.ai), activeTab === aiTermId ? userTab : activeTab);
+      onTerminalsChange(session.id, terminals.filter(t => !t.ai && !t.away), activeTab === aiTermId ? userTab : activeTab);
     }
   }, [session?.id, terminals, activeTab, userTab, aiTermId, onTerminalsChange]);
 
@@ -874,7 +955,7 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [status]);
 
-  const [activeTool, setActiveTool] = useState<'sftp' | 'tunnels' | 'mirrors' | 'cmds' | 'info' | 'ai' | null>(null);
+  const [activeTool, setActiveTool] = useState<ToolId | null>(adopted?.activeTool ?? null);
   // A tool panel closed: its button keeps the focus, or the focus falls to the
   // page when the control went with the panel, and typing lands nowhere (#298).
   // Switching to another tool isn't a close. Nor does its toolbar button give up
@@ -1017,18 +1098,18 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
   // one screen" and a flat layout is trivially resizable, mountable, and
   // reorderable. Add-to-split appends to the end; close-from-split
   // filters that id out.
-  const [splitTerminals, setSplitTerminals] = useState<string[]>([]);
+  const [splitTerminals, setSplitTerminals] = useState<string[]>(adopted?.splitTerminals ?? []);
   // Horizontal (row) vs vertical (column). The trigger button next to
   // "+" hosts the orientation swap; the same right-click on any divider
   // also flips it.
-  const [splitOrientation, setSplitOrientation] = useState<"h" | "v">("h");
+  const [splitOrientation, setSplitOrientation] = useState<"h" | "v">(adopted?.splitOrientation ?? "h");
   // Per-pane ratio, length always equal to `splitTerminals.length`.
   // Sum is arbitrary (only the proportions matter, see splitPanes).
   // Add-to-split appends `1` so the new
   // pane comes in equal-sized with its neighbours; drag between two
   // panes redistributes those two panes' share and leaves the rest
   // alone. Reset (double-click a divider) flattens back to all-equal.
-  const [splitRatios, setSplitRatios] = useState<number[]>([]);
+  const [splitRatios, setSplitRatios] = useState<number[]>(adopted?.splitRatios ?? []);
   const splitRef = useRef(splitTerminals);
   splitRef.current = splitTerminals;
   // A terminal outside the split can't be seen while the split is on, so
@@ -1049,13 +1130,17 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
     }
 
     const closingIndex = terminals.findIndex(term => term.id === terminalId);
+    const closing = terminals[closingIndex];
+    // One in a window of its own closes with that window.
+    if (closing?.away) dropAway(session.id, closing);
 
     const splitReplacement =
       splitTerminals.find(id => id !== terminalId);
 
+    // The nearest one shown here, else one in a window of its own.
     const adjacentReplacement =
-      terminals[closingIndex + 1]?.id ??
-      terminals[closingIndex - 1]?.id;
+      nearestTerminal(terminals, closingIndex, (term) => !term.away) ??
+      nearestTerminal(terminals, closingIndex, () => true);
 
     const nextActiveTab =
       splitReplacement ??
@@ -1087,6 +1172,7 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
       }
     }
   }, [
+    session.id,
     terminals,
     activeTab,
     splitTerminals,
@@ -1204,21 +1290,21 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
   // Anchor of the open "Panel position" menu, if any.
   const [dockMenu, setDockMenu] = useState<{ x: number; y: number } | null>(null);
   // SFTP pane: the file browser or Mirror (the button in its title bar).
-  const [sftpView, setSftpView] = useState<SftpView>("files");
+  const [sftpView, setSftpView] = useState<SftpView>(adopted?.sftpView ?? "files");
   const mainAreaRef = useRef<HTMLDivElement | null>(null);
   const toolPanelRef = useRef<HTMLDivElement | null>(null);
 
   const initiatedRef = useRef(false);
   // Guards the per-node "run on connect" commands to fire exactly once for
   // this session view — first successful connect only, never on reconnect.
-  const ranOnConnectRef = useRef(false);
+  const ranOnConnectRef = useRef(adopted?.ranOnConnect ?? false);
   // Whether this tab may type them: null until that first connect decides
   // (asking first when they are held), then true, or false after "Not now".
-  const onConnectAllowedRef = useRef<boolean | null>(null);
+  const onConnectAllowedRef = useRef<boolean | null>(adopted?.onConnectAllowed ?? null);
   // The terminals they went into: each gets them once. With the server's
   // "each new terminal" (#256) that is every terminal of the tab, the ones
   // with their own login too, but not a container's.
-  const typedOnConnectRef = useRef<Set<string>>(new Set());
+  const typedOnConnectRef = useRef<Set<string>>(new Set(adopted?.typedOnConnect));
   const terminalsRef = useRef(terminals);
   terminalsRef.current = terminals;
   // Asks before typing on-connect commands someone else set in a shared
@@ -1226,7 +1312,7 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
   const confirm = useConfirm();
   const confirmRef = useRef(confirm);
   confirmRef.current = confirm;
-  const insertTarget = terminals.some(t => t.id === userTab && !t.ai) ? userTab : (terminals.find(t => !t.ai)?.id ?? null);
+  const insertTarget = terminals.some(t => t.id === userTab && !t.ai && !t.away) ? userTab : (terminals.find(t => !t.ai && !t.away)?.id ?? null);
   const showAiTerminal = useCallback(() => {
     setTerminals(prev => (prev.some(t => t.id === aiTermId) ? prev : [...prev, { id: aiTermId, title: 'AI', ai: true }]));
     showTab(aiTermId);
@@ -1247,7 +1333,7 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
   // Terminals whose shell is open (TerminalView says so): the on-connect
   // commands wait for the first one. Typed before it was open, they were
   // dropped — opening a terminal can take longer than the delay they had.
-  const openedTerminalsRef = useRef<Set<string>>(new Set());
+  const openedTerminalsRef = useRef<Set<string>>(new Set(adopted?.openedTerminals));
   const stopWaitingForTerminalRef = useRef<(() => void) | null>(null);
   // Types the on-connect commands into a terminal whose shell is open, a
   // moment after so it has printed its prompt — they then land after it
@@ -1299,8 +1385,8 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
   const [nextReconnectAt, setNextReconnectAt] = useState<number | null>(null);
   const reconnectAttemptRef = useRef(0);
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const [everConnected, setEverConnected] = useState(false);
-  const everConnectedRef = useRef(false);
+  const [everConnected, setEverConnected] = useState(adopted?.everConnected ?? false);
+  const everConnectedRef = useRef(everConnected);
 
   const updateAttempt = (n: number) => {
     reconnectAttemptRef.current = n;
@@ -1315,6 +1401,413 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
     updateAttempt(0);
     setNextReconnectAt(null);
   };
+
+  // Taken over from another window: the connection is as it was there. One
+  // that dropped on the way said so to no window: that is asked here, once
+  // this view listens. A reconnect that was waiting its turn goes on.
+  const takeOver = async (from: MovedSsh) => {
+    if (from.status !== 'connected') {
+      if (from.reconnectAttempt > 0 && readAutoReconnect(session.serverUuid)) scheduleReconnect(from.reconnectAttempt);
+      return;
+    }
+    const alive = await invoke<boolean>("detach_session_alive", { sessionId: session.id, terminals: [] }).catch(() => true);
+    if (alive || statusRef.current !== 'connected') return;
+    const reason = t("Connection lost");
+    setStatus('disconnected');
+    setDisconnectReason(reason);
+    resetSecondaryStatus();
+    addLog(t("SSH_DISCONNECTED [{where}]: {message}", { where: session.serverName, message: reason }), "error");
+    if (readAutoReconnect(session.serverUuid)) scheduleReconnect(1);
+  };
+
+  // ── One terminal in a window of its own (util/detach) ──────────────────
+  // A terminal of this tab moves into a new window and back, its shell still
+  // open: from its tab's menu, or dragged off the tab bar. Its tab stays here,
+  // marked (`away`); a click on it brings its window up. This tab stays its
+  // home: the tab's state reaches it (a reconnect opens its shell there
+  // again), and when the tab goes (closed, locked), so does that window.
+  const [termNote, showTermNote] = useWindowNote();
+  // Whether this view is still here (strict mode mounts it twice).
+  const mountedRef = useRef(false);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+  // How the tab is now, for the window of its terminal `terminalId`.
+  const termStateRef = useRef<(terminalId: string) => TermState>(null!);
+  termStateRef.current = (terminalId) => ({
+    sessionId: session.id,
+    terminalId,
+    home: windowLabel(),
+    epoch: connectionEpoch,
+    status,
+    disabled: status !== 'connected',
+    reconnecting: reconnectAttempt > 0 && (status === 'connecting' || nextReconnectAt !== null),
+    serverName: session.serverName,
+    sessionName: displayName ?? session.serverName,
+    title: terminals.find((term) => term.id === terminalId)?.title ?? "",
+  });
+  // Their windows follow it. Not while the tab moves itself: the view it goes
+  // to tells them its own (with the window they go back to).
+  const awayKey = terminals.filter((term) => term.away).map((term) => `${term.id} ${term.away} ${term.title}`).join("\n");
+  useEffect(() => {
+    if (isLeaving(session.id)) return;
+    for (const term of terminalsRef.current) {
+      if (term.away) void emitTo(term.away, TERM_STATE, termStateRef.current(term.id)).catch(() => {});
+    }
+  }, [awayKey, connectionEpoch, status, reconnectAttempt, nextReconnectAt, session.id, session.serverName, displayName]);
+
+  // Which terminals can have a window of their own: not the assistant's, and
+  // not the last one shown here (the tab keeps one).
+  const canDetachTerminal = (id: string) => {
+    if (!CAN_DETACH || chromeless) return false;
+    const term = terminals.find((x) => x.id === id);
+    return !!term && !term.ai && !term.away && terminals.some((x) => x.id !== id && !x.ai && !x.away);
+  };
+  // The terminal `id` went into the window `label`: its tab stays here,
+  // marked and out of the split, and the nearest one here shows instead.
+  const sendAwayRef = useRef<(id: string, label: string) => void>(null!);
+  sendAwayRef.current = (id, label) => {
+    const index = terminals.findIndex((term) => term.id === id);
+    if (index < 0) return;
+    setTerminals((prev) => prev.map((term) => (term.id === id ? { ...term, away: label } : term)));
+    const slot = splitTerminals.indexOf(id);
+    if (slot >= 0) {
+      const rest = splitTerminals.filter((x) => x !== id);
+      setSplitTerminals(rest.length < 2 ? [] : rest);
+      setSplitRatios(rest.length < 2 ? [] : splitRatios.filter((_, i) => i !== slot));
+    }
+    if (activeTab === id) {
+      const next = splitTerminals.find((x) => x !== id)
+        ?? nearestTerminal(terminals, index, (term) => !term.away && !term.ai)
+        ?? nearestTerminal(terminals, index, (term) => !term.away);
+      if (next) setActiveTab(next);
+    }
+  };
+  // A terminal's window was lost (a crash, a reload), and what it showed
+  // with it: its shell goes too, and a new terminal takes its tab here.
+  const freshTermRef = useRef(0);
+  const replaceLostRef = useRef<(id: string) => void>(null!);
+  replaceLostRef.current = (id) => {
+    const term = terminals.find((x) => x.id === id);
+    if (!term) return;
+    invoke("close_terminal", { terminalId: id }).catch(() => {});
+    if (term.ownLogin) invoke("disconnect_session", { sessionId: ownConnOf(session.id, id) }).catch(() => {});
+    oscTitlesRef.current.delete(id);
+    termFoldersRef.current.delete(id);
+    const fresh = `${session.id}-term-${Date.now()}-${++freshTermRef.current}`;
+    setTerminals((prev) => prev.map((x) => (x.id === id ? { ...x, id: fresh, away: undefined } : x)));
+    if (activeTab === id) setActiveTab(fresh);
+    showTermNote(t("A tab's window closed unexpectedly. The tab is back here."));
+  };
+  // A terminal sent back from its window: its view here starts from what it
+  // showed there. It shows at once, unless a split does.
+  const arriveRef = useRef<(id: string, pkg: unknown) => void>(null!);
+  arriveRef.current = (id, pkg) => {
+    const term = terminals.find((x) => x.id === id);
+    if (!term?.away) {
+      // Its tab here closed meanwhile: so does it.
+      invoke("close_terminal", { terminalId: id }).catch(() => {});
+      const own = isTerminalPackage(pkg) ? pkg.snapshot.ownConn : null;
+      if (own) invoke("disconnect_session", { sessionId: own }).catch(() => {});
+      return;
+    }
+    if (!isTerminalPackage(pkg) || pkg.state.sessionId !== session.id || pkg.state.terminalId !== id) {
+      replaceLostRef.current(id);
+      return;
+    }
+    setTerminalArrival(id, pkg.snapshot);
+    const programTitle = typeof pkg.programTitle === "string" ? pkg.programTitle : "";
+    if (programTitle) oscTitlesRef.current.set(id, programTitle);
+    else oscTitlesRef.current.delete(id);
+    setTitlesTick((n) => n + 1);
+    setTerminals((prev) => prev.map((x) => (x.id === id ? { ...x, away: undefined } : x)));
+    if (activeTab === id) onSessionTitle?.(session.id, programTitle);
+    else if (!(splitTerminals.length >= 2 && !isCompact)) setActiveTab(id);
+    void invoke("detach_focus", { label: windowLabel() }).catch(() => {});
+  };
+  // Each package once: the event and the list of the ones waiting (below)
+  // may both tell of it. While this tab moves itself, the view it goes to
+  // takes it.
+  const takenBacksRef = useRef(new Set<string>());
+  const takeBackRef = useRef<(back: Returned) => Promise<void>>(null!);
+  takeBackRef.current = async ({ key, to }) => {
+    const id = to?.terminalId;
+    if (to?.sessionId !== session.id || typeof id !== "string") return;
+    if (isLeaving(session.id) || takenBacksRef.current.has(key)) return;
+    takenBacksRef.current.add(key);
+    const pkg = await invoke<unknown>("detach_take_back", { key }).catch(() => null);
+    // Taken already, or let go after a while.
+    if (pkg === null || !mountedRef.current) return;
+    arriveRef.current(id, pkg);
+  };
+  // The ones sent back while this view didn't listen (it was on its way
+  // here, or its move broke off): they wait in the backend.
+  const takeMissedRef = useRef<() => Promise<void>>(null!);
+  takeMissedRef.current = async () => {
+    const backs = await invoke<Returned[]>("detach_backs").catch(() => [] as Returned[]);
+    for (const back of backs) void takeBackRef.current(back);
+  };
+  // A terminal ended in its window (closed there, or its shell did): its tab
+  // goes here too. Its view there closed the shell.
+  const endAwayRef = useRef<(id: unknown, label: unknown) => void>(null!);
+  endAwayRef.current = (id, label) => {
+    const index = terminals.findIndex((x) => x.id === id);
+    const term = terminals[index];
+    if (!term?.away || term.away !== label) return;
+    oscTitlesRef.current.delete(term.id);
+    termFoldersRef.current.delete(term.id);
+    if (terminals.length <= 1) {
+      onClose();
+      return;
+    }
+    setTerminals((prev) => prev.filter((x) => x.id !== term.id));
+    if (activeTab === term.id) {
+      const next = nearestTerminal(terminals, index, (x) => !x.away) ?? nearestTerminal(terminals, index, () => true);
+      if (next) setActiveTab(next);
+    }
+  };
+  // Brings the window of a terminal there up. One that isn't there any more
+  // is on its way back, or was lost.
+  const showAway = (term: TerminalTab) => {
+    const label = term.away;
+    if (!label) return;
+    void invoke<boolean>("detach_focus", { label }).catch(() => false).then(async (there) => {
+      if (there) return;
+      const backs = await invoke<Returned[]>("detach_backs").catch(() => [] as Returned[]);
+      const back = backs.find((b) => b.from === label);
+      if (back) void takeBackRef.current(back);
+      else if (terminalsRef.current.some((x) => x.id === term.id && x.away === label)) replaceLostRef.current(term.id);
+    });
+  };
+  // Asks the window of a terminal there to send it back.
+  const callBack = (term: TerminalTab) => {
+    if (term.away) void emitTo(term.away, TERM_COME_BACK, { terminalId: term.id }).catch(() => {});
+  };
+  const openNewTerminalRef = useRef(openNewTerminal);
+  openNewTerminalRef.current = openNewTerminal;
+
+  // Moves the terminal `id` into a window of its own (`atPointer`: under the
+  // pointer, dragged off the tab bar). Not while the assistant answers: it
+  // acts in the tab's terminals.
+  const detachingRef = useRef(new Set<string>());
+  // Windows lost while terminals were on their way (they may be theirs).
+  const lostLabelsRef = useRef(new Set<string>());
+  const detachTerminalRef = useRef<(id: string, atPointer: boolean) => Promise<void>>(null!);
+  detachTerminalRef.current = async (id, atPointer) => {
+    if (!canDetachTerminal(id) || detachingRef.current.has(id) || isLeaving(session.id)) return;
+    const term = terminals.find((x) => x.id === id)!;
+    const why = terminalBlocked(id) ?? busyWhy(session.id, "ai");
+    if (why) {
+      showTermNote(why);
+      return;
+    }
+    detachingRef.current.add(id);
+    try {
+      const label = await moveToNewWindow(
+        `${displayName ?? session.serverName} · ${term.title}`,
+        atPointer,
+        async (): Promise<TerminalPackage> => {
+          const snapshots = await freezeTerminals([id]);
+          return {
+            kind: "terminal",
+            state: termStateRef.current(id),
+            programTitle: oscTitlesRef.current.get(id),
+            serverId: session.serverId,
+            serverUuid: session.serverUuid ?? null,
+            container: term.container,
+            ownLogin: term.ownLogin,
+            quickAuth: session.quickAuth,
+            snapshot: snapshots[id],
+          };
+        },
+        () => thawTerminals([id]),
+      );
+      if (!mountedRef.current) {
+        // This view went meanwhile (its tab closed): the terminal goes too.
+        dropAway(session.id, { ...term, away: label });
+        return;
+      }
+      if (lostLabelsRef.current.delete(label)) replaceLostRef.current(id);
+      else sendAwayRef.current(id, label);
+    } catch (e) {
+      showTermNote(joinSentences(t("The tab couldn't move to a new window."), errText(e)));
+    } finally {
+      detachingRef.current.delete(id);
+      if (!detachingRef.current.size) lostLabelsRef.current.clear();
+    }
+  };
+
+  // What the windows of its terminals tell, and terminals sent back.
+  useEffect(() => {
+    if (!CAN_DETACH) return;
+    const offs = [
+      listen<Returned>(TAB_RETURNED, (e) => {
+        if (e.payload?.to?.sessionId === session.id) void takeBackRef.current(e.payload);
+      }),
+      listen<string>(WINDOW_LOST, (e) => {
+        const label = e.payload;
+        if (typeof label !== "string") return;
+        const term = terminalsRef.current.find((x) => x.away === label);
+        if (term) replaceLostRef.current(term.id);
+        else if (detachingRef.current.size) lostLabelsRef.current.add(label);
+      }),
+      listen<TermEnded>(TERM_ENDED, (e) => {
+        const { sessionId, terminalId, label } = e.payload ?? {};
+        if (sessionId === session.id && !isLeaving(session.id)) endAwayRef.current(terminalId, label);
+      }),
+      // A new terminal asked for there opens here, in front.
+      listen<{ sessionId?: unknown }>(TERM_NEW_ASKED, (e) => {
+        if (e.payload?.sessionId !== session.id || isLeaving(session.id)) return;
+        openNewTerminalRef.current();
+        void invoke("detach_focus", { label: windowLabel() }).catch(() => {});
+      }),
+      listen<{ terminalId?: unknown }>(TERM_STATE_ASKED, (e) => {
+        if (isLeaving(session.id)) return;
+        const term = terminalsRef.current.find((x) => x.id === e.payload?.terminalId);
+        if (term?.away) void emitTo(term.away, TERM_STATE, termStateRef.current(term.id)).catch(() => {});
+      }),
+    ];
+    void Promise.all(offs).then(() => takeMissedRef.current()).catch(() => {});
+    return () => {
+      for (const off of offs) void off.then((f) => f()).catch(() => {});
+    };
+  }, [session.id]);
+
+  // Dragging a terminal's tab well below the tab bar, or out of the window,
+  // and letting go there moves it into a window of its own. A drag doesn't
+  // select the tab.
+  const termStripRef = useRef<HTMLDivElement>(null);
+  const termDrag = useRef<{ id: string; x: number; y: number; moved: boolean; out: boolean; bottom: number } | null>(null);
+  const termDragged = useRef(false);
+  // The tab dragged out, while it is.
+  const [termOut, setTermOut] = useState<string | null>(null);
+  const startTermDrag = (e: React.PointerEvent, id: string) => {
+    if (e.button !== 0 || e.pointerType === "touch" || !canDetachTerminal(id)) return;
+    if ((e.target as HTMLElement).closest("[data-term-close]")) return;
+    const bottom = termStripRef.current?.getBoundingClientRect().bottom ?? e.clientY;
+    termDrag.current = { id, x: e.clientX, y: e.clientY, moved: false, out: false, bottom };
+  };
+  useEffect(() => {
+    const move = (e: PointerEvent) => {
+      const d = termDrag.current;
+      if (!d) return;
+      // The button went up where this page didn't hear it: the drag is over.
+      if ((e.buttons & 1) === 0) {
+        finish(false);
+        return;
+      }
+      if (!d.moved) {
+        if (Math.hypot(e.clientX - d.x, e.clientY - d.y) < TAB_DRAG_PX) return;
+        d.moved = true;
+        // The rest of the drag comes here, out of the window too.
+        try { termStripRef.current?.setPointerCapture(e.pointerId); } catch { /* the pointer is up already */ }
+      }
+      const out = e.clientY > d.bottom + TERM_OUT_PX || e.clientY < 0 || e.clientX < 0
+        || e.clientX > window.innerWidth || e.clientY > window.innerHeight;
+      if (out !== d.out) {
+        d.out = out;
+        setTermOut(out ? d.id : null);
+      }
+    };
+    // `dropped`: let go (not cancelled); out there, the terminal moves.
+    const finish = (dropped: boolean) => {
+      const d = termDrag.current;
+      termDrag.current = null;
+      if (!d?.moved) return;
+      setTermOut(null);
+      // The click that ends a drag doesn't select the tab.
+      termDragged.current = true;
+      setTimeout(() => { termDragged.current = false; }, 0);
+      if (dropped && d.out) void detachTerminalRef.current(d.id, true);
+    };
+    const end = (e: PointerEvent) => finish(e.type === "pointerup");
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", end);
+    window.addEventListener("pointercancel", end);
+    return () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", end);
+      window.removeEventListener("pointercancel", end);
+    };
+  }, []);
+
+  // Moving the tab to another window (util/detach): its terminals stop and
+  // hand over their screens, this view its state, and the connection stays.
+  // Not while it connects or a prompt or the assistant waits on the user:
+  // those live in this window.
+  const promptWaitingRef = useRef(promptWaiting);
+  promptWaitingRef.current = promptWaiting;
+  const movedRef = useRef<() => MovedSsh>(null!);
+  movedRef.current = () => {
+    const kept = terminals.filter((term) => !term.ai);
+    return {
+      waiting,
+      status: status === 'connecting' ? 'disconnected' : status,
+      everConnected,
+      disconnectReason,
+      isAuthError,
+      logs,
+      terminals: kept,
+      activeTab: activeTab === aiTermId ? userTab : activeTab,
+      userTab,
+      connectionEpoch,
+      separateSftp,
+      separateFwd,
+      primarySeparate: primarySeparateRef.current,
+      sftpConnStatus,
+      fwdConnStatus,
+      splitTerminals: splitTerminals.filter((id) => kept.some((term) => term.id === id)),
+      splitOrientation,
+      splitRatios: splitTerminals.length === splitRatios.length
+        ? splitRatios.filter((_, i) => kept.some((term) => term.id === splitTerminals[i]))
+        : [],
+      activeTool: activeTool === 'ai' ? null : activeTool,
+      sftpView,
+      termFolders: [...termFoldersRef.current.entries()],
+      oscTitles: [...oscTitlesRef.current.entries()],
+      reconnectAttempt: nextReconnectAt !== null ? reconnectAttemptRef.current : 0,
+      ranOnConnect: ranOnConnectRef.current,
+      onConnectAllowed: onConnectAllowedRef.current,
+      typedOnConnect: [...typedOnConnectRef.current],
+      openedTerminals: [...openedTerminalsRef.current],
+    };
+  };
+  useEffect(() => exportSession(session.id, {
+    blocked: () => {
+      const now = movedRef.current();
+      if (now.waiting) return null;
+      if (statusRef.current === 'connecting' || sftpConnStatusRef.current === 'connecting' || fwdConnStatusRef.current === 'connecting') {
+        return t("This tab is still connecting.");
+      }
+      if (promptWaitingRef.current) return t("Answer the login prompt first.");
+      if (detachingRef.current.size) return t("A terminal of this tab is still moving.");
+      // A terminal in a window of its own stays there: its tab's new window
+      // is its home from then on.
+      for (const term of now.terminals) {
+        if (term.away) continue;
+        const exporter = terminalExporter(term.id);
+        const why = exporter ? exporter.blocked?.() : t("This terminal is still opening.");
+        if (why) return why;
+      }
+      return null;
+    },
+    freeze: async () => {
+      const view = movedRef.current();
+      if (view.waiting) return { view, terminals: {} };
+      const ids = view.terminals.filter((term) => !term.away).map((term) => term.id);
+      const snapshots = await freezeTerminals(ids);
+      markLeaving([session.id], true);
+      return { view, terminals: snapshots };
+    },
+    thaw: async () => {
+      markLeaving([session.id], false);
+      await thawTerminals(terminalsRef.current.filter((term) => !term.away).map((term) => term.id));
+      // A terminal sent back while the tab was on its way waits for it.
+      void takeMissedRef.current();
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }), [session.id]);
 
   // `initiate_connection` refused before any connecting (the server was
   // deleted, say): no failure event follows, so don't sit on "Connecting…".
@@ -1597,7 +2090,9 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
       unlistenSftpOk, unlistenSftpFail, unlistenSftpDown, unlistenFwdOk, unlistenFwdFail, unlistenFwdDown,
       unlistenSuccess, unlistenFailed, unlistenDisconnected,
     ]).then(() =>
-      invoke("initiate_connection", { sessionId: session.id, serverId: session.serverId, customPassword: customPasswordRef.current || null, quickAuth: session.quickAuth || null, sessionRole: "primary", separateSessions: separateFwdRef.current, useSshAgent: readUseSshAgent(), sendKeepalives: readSendKeepalives(session.serverUuid) })
+      adopted
+        ? takeOver(adopted)
+        : invoke("initiate_connection", { sessionId: session.id, serverId: session.serverId, customPassword: customPasswordRef.current || null, quickAuth: session.quickAuth || null, sessionRole: "primary", separateSessions: separateFwdRef.current, useSshAgent: readUseSshAgent(), sendKeepalives: readSendKeepalives(session.serverUuid) })
     ).catch(connectRefused);
 
     return () => {
@@ -1618,6 +2113,13 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
 
       if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
       clearSecondaryRetryTimers();
+      // Gone to another window (util/detach): the connection goes on there.
+      if (isLeaving(session.id)) {
+        markLeaving([session.id], false);
+        return;
+      }
+      // The windows of its terminals close with it.
+      for (const term of terminalsRef.current) dropAway(session.id, term);
       invoke("disconnect_session", { sessionId: session.id })
         .catch(console.error)
         // Full access ended with the session: a server card showing it reads again.
@@ -2050,6 +2552,7 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
       {!chromeless && (
       <div inert={shellSyncOpen ? "" : undefined} className="h-12 border-b border-white/5 bg-shade-141417 flex items-center px-2 sm:px-4 shrink-0 justify-between gap-1">
         <div
+          ref={termStripRef}
           className="flex items-center gap-1 overflow-x-auto no-scrollbar flex-1 mr-1 sm:mr-4 mask-fade-right"
           onWheel={(e) => { e.currentTarget.scrollLeft += e.deltaY; }}
         >
@@ -2061,12 +2564,20 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
           const isSplitPartner = !!(splitTerminals.includes(term.id) && !isFocusedHalf);
           const programTitle = oscTitlesRef.current.get(term.id);
           return (
-          <div key={term.id} className="group relative flex items-center"
+          <div key={term.id} className={`group relative flex items-center ${termOut === term.id ? 'opacity-40' : ''}`}
+            onPointerDown={(e) => startTermDrag(e, term.id)}
             onContextMenu={(e) => { e.preventDefault(); setTermMenu({ x: e.clientX, y: e.clientY, termId: term.id }); }}
             onDoubleClick={(e) => { setTermMenu({ x: e.clientX, y: e.clientY, termId: term.id }); setTermRename(term.id); }}
           >
             <button
               onClick={() => {
+                // The click that ends a drag off the tab bar.
+                if (termDragged.current) return;
+                // In a window of its own: that window comes up.
+                if (term.away) {
+                  showAway(term);
+                  return;
+                }
                 // Clicking a tab NOT participating in the current split
                 // exits split mode entirely — split is scoped to the
                 // panes it was built with; jumping elsewhere means the
@@ -2082,6 +2593,7 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
                 requestTerminalFocus();
               }}
               title={[
+                term.away ? t("This terminal is in a window of its own.") : "",
                 term.container ? t("Container: {name}", { name: term.container.name }) : "",
                 programTitle ?? "",
               ].filter(Boolean).join("\n") || undefined}
@@ -2091,9 +2603,11 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
                   : isSplitPartner
                     ? 'bg-primary/[0.04] text-primary/70 border border-primary/10'
                     : 'text-zinc-300 bg-white/[0.04] border border-white/10 hover:bg-white/[0.08] hover:border-white/20 hover:text-white'
-              } ${term.container ? 'ring-1 ring-sky-400/30' : ''} ${term.ai && aiFull ? 'ring-1 ring-rose-500/60' : ''}`}
+              } ${term.away ? 'border-dashed opacity-75' : ''} ${term.container ? 'ring-1 ring-sky-400/30' : ''} ${term.ai && aiFull ? 'ring-1 ring-rose-500/60' : ''}`}
             >
-              {term.container
+              {term.away
+                ? <AppWindow size={14} />
+                : term.container
                 ? <Container size={14} className="text-sky-300" />
                 : term.ai
                   ? <Sparkles size={14} className={aiFull ? 'text-rose-300' : undefined} />
@@ -2115,6 +2629,7 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
                   e.stopPropagation();
                   closeTerminal(term.id);
                 }}
+                data-term-close=""
                 aria-label={t("Close terminal")}
                 className="absolute right-0 sm:right-1 top-1/2 -translate-y-1/2 w-8 h-10 sm:w-5 sm:h-5 flex items-center justify-center rounded opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:focus-visible:opacity-100 hover:bg-white/5 hover:text-red-400 text-zinc-500 transition-all"
               >
@@ -2285,7 +2800,8 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
                     if (splitTerminals.length >= 2) {
                       setSplitTerminals(prev => [...prev, newId]);
                       setSplitRatios(prev => [...prev, 1]);
-                    } else {
+                    } else if (terminals.some(x => x.id === activeTab && !x.away)) {
+                      // Not with a terminal in a window of its own: the new one shows alone.
                       setSplitTerminals([activeTab, newId]);
                       setSplitRatios([1, 1]);
                     }
@@ -2373,6 +2889,17 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
         document.body
       )}
 
+      {/* A terminal's tab dragged off the tab bar, and what moving one says. */}
+      {termOut && createPortal(
+        <div role="status" className="fixed top-12 left-1/2 -translate-x-1/2 z-[90] pointer-events-none">
+          <span className="block px-3 py-1.5 rounded-md text-[12px] border bg-shade-121a24 border-primary/30 text-zinc-100 shadow-xl">
+            {t("Release to open in a new window")}
+          </span>
+        </div>,
+        document.body
+      )}
+      {termNote && createPortal(termNote, document.body)}
+
       {/* A terminal tab's menu: its name, edited in place. Enter keeps it
           (an empty one brings back the tab's first title), Esc goes back
           to the menu. */}
@@ -2384,7 +2911,7 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
             onContextMenu={(e) => { e.preventDefault(); setTermMenu(null); }}
           />
           <div
-            style={{ left: Math.min(termMenu.x, window.innerWidth - 240), top: Math.min(termMenu.y, window.innerHeight - 80) }}
+            style={{ left: Math.min(termMenu.x, window.innerWidth - 240), top: Math.min(termMenu.y, window.innerHeight - 110) }}
             className="fixed z-[9999] w-[220px] bg-shade-15151a border border-white/10 rounded-lg shadow-2xl py-1 text-[11.5px]"
           >
             {termRename === termMenu.termId ? (
@@ -2396,19 +2923,41 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
               />
             ) : (
               <>
+                {canDetachTerminal(termMenu.termId) && (
+                  <button
+                    onClick={() => { setTermMenu(null); void detachTerminalRef.current(termMenu.termId, false); }}
+                    className="w-full flex items-center gap-2.5 px-3 py-1.5 hover:bg-white/[0.06] text-zinc-200 hover:text-white text-left"
+                  >
+                    <span className="flex-1">{t("Open in new window")}</span>
+                  </button>
+                )}
+                {terminals.some(x => x.id === termMenu.termId && x.away) && (
+                  <button
+                    onClick={() => {
+                      const term = terminals.find(x => x.id === termMenu.termId);
+                      setTermMenu(null);
+                      if (term) callBack(term);
+                    }}
+                    className="w-full flex items-center gap-2.5 px-3 py-1.5 hover:bg-white/[0.06] text-zinc-200 hover:text-white text-left"
+                  >
+                    <span className="flex-1">{t("Back to the server tab")}</span>
+                  </button>
+                )}
                 <button
                   onClick={() => setTermRename(termMenu.termId)}
                   className="w-full flex items-center gap-2.5 px-3 py-1.5 hover:bg-white/[0.06] text-zinc-200 hover:text-white text-left"
                 >
                   <span className="flex-1">{t("Rename tab")}</span>
                 </button>
-                <button
-                  onClick={() => { clearTerminal(termMenu.termId); setTermMenu(null); requestTerminalFocus(); }}
-                  title={t("Clears the display and scrollback in this app (Ctrl+Shift+K, Cmd+Shift+K on a Mac) and keeps the line with the cursor. Sends nothing to the server.")}
-                  className="w-full flex items-center gap-2.5 px-3 py-1.5 hover:bg-white/[0.06] text-zinc-200 hover:text-white text-left"
-                >
-                  <span className="flex-1">{t("Clear terminal")}</span>
-                </button>
+                {!terminals.some(x => x.id === termMenu.termId && x.away) && (
+                  <button
+                    onClick={() => { clearTerminal(termMenu.termId); setTermMenu(null); requestTerminalFocus(); }}
+                    title={t("Clears the display and scrollback in this app (Ctrl+Shift+K, Cmd+Shift+K on a Mac) and keeps the line with the cursor. Sends nothing to the server.")}
+                    className="w-full flex items-center gap-2.5 px-3 py-1.5 hover:bg-white/[0.06] text-zinc-200 hover:text-white text-left"
+                  >
+                    <span className="flex-1">{t("Clear terminal")}</span>
+                  </button>
+                )}
               </>
             )}
           </div>
@@ -2590,6 +3139,8 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
               a pane has its place in the area, the rest wait out of view, at
               the size of all of it. */}
           {terminals.map(term => {
+            // In a window of its own: its view is there.
+            if (term.away) return null;
             const slot = splitOn ? splitTerminals.indexOf(term.id) : -1;
             const inSplit = slot >= 0;
             const isFocused = activeTab === term.id;
@@ -2669,6 +3220,31 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
               </div>
             );
           })}
+          {/* The tab shown is of a terminal in a window of its own. */}
+          {!splitOn && (() => {
+            const term = terminals.find(x => x.id === activeTab && x.away);
+            if (!term) return null;
+            return (
+              <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-3 px-6 text-center">
+                <AppWindow size={28} className="text-zinc-500" aria-hidden="true" />
+                <p className="text-[13px] text-zinc-300">{t("This terminal is in a window of its own.")}</p>
+                <div className="flex flex-wrap justify-center gap-2">
+                  <button
+                    onClick={() => callBack(term)}
+                    className="h-8 px-3 rounded-lg text-xs font-semibold bg-primary/10 text-primary hover:bg-primary/20 transition-colors"
+                  >
+                    {t("Back to the server tab")}
+                  </button>
+                  <button
+                    onClick={openNewTerminal}
+                    className="h-8 px-3 rounded-lg text-xs font-semibold text-zinc-300 bg-white/[0.04] border border-white/10 hover:bg-white/[0.08] hover:text-white transition-colors"
+                  >
+                    {t("New terminal")}
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
           {/* The dividers, a layer of their own over the panes: one on the
               edge between each pane and the next. */}
           {splitOn && (

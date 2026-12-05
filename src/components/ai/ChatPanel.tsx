@@ -14,6 +14,8 @@ import {
 } from "../../util/aiApi";
 import { feedOf, type AiFeed } from "../../util/aiEvents";
 import { IS_MOBILE } from "../../util/platform";
+import { markBusy } from "../../util/detach";
+import { t } from "../../i18n";
 
 // One chat: opening it continues the same history; its provider,
 // model and effort can change between messages. Replies stream in as events
@@ -288,6 +290,13 @@ export const ChatPanel = ({
   busyRef.current = onBusy;
   useEffect(() => { busyRef.current?.(busyHere); }, [busyHere]);
   useEffect(() => () => { busyRef.current?.(false); }, []);
+  // A tab's assistant answering: the tab, or one of its terminals, can't
+  // move to another window meanwhile (util/detach), as its cards wait on
+  // this page and it acts in the terminals here.
+  useEffect(
+    () => (busyHere && !onPage && sessionId ? markBusy(sessionId, t("Wait for the assistant to finish."), "ai") : undefined),
+    [busyHere, onPage, sessionId],
+  );
 
   // A chat that "Continue in a new chat" made opens with the summary in its
   // composer, once.

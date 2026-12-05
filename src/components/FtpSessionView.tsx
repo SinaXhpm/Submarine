@@ -13,6 +13,7 @@ import { readUseSshAgent } from "../util/sshAgent";
 import { tk, useT } from "../i18n";
 import NotConnected from "./NotConnected";
 import { useWaitToConnect } from "../hooks/useWaitToConnect";
+import { exportSession, isLeaving, markLeaving, takeArrival } from "../util/detach";
 
 // An FTP server's tab: FTPS (TLS after connecting, or from the start) or
 // plain FTP. It connects — straight to the server, or through the node's SSH
@@ -30,28 +31,48 @@ type LogLine = { msg: string; type: string; time: string };
 type Status = "connecting" | "connected" | "failed" | "disconnected";
 type Opened = { address?: string; via?: string | null; security?: string; tls?: string | null; home?: string };
 
+// What the tab takes along to another window (util/detach): the session goes
+// on, and the view there starts from this. `waiting`: it was opened without
+// connecting, and waits there too.
+type MovedFtp = {
+  waiting: boolean;
+  status: Status;
+  logs: LogLine[];
+  reason: string;
+  opened: Opened | null;
+  everConnected: boolean;
+  showLog: boolean;
+  view: SftpView;
+  aiOpen: boolean;
+};
+
 const NOT_ENCRYPTED = tk("Plain FTP isn't encrypted: the password and the files cross the network as they are.");
 // What the backend says when the server refused the login (lib.rs ftp_connect).
 const LOGIN_REFUSED = /^The server refused the login/;
 
 export default function FtpSessionView({ session, profile, displayName, onClose, onStatusChange, isActiveView = false, onPromptChange }: any) {
   const t = useT();
+  // Came from another window with its session (util/detach): it starts from
+  // there instead of connecting.
+  const [arrived] = useState(() => takeArrival<MovedFtp>(session.id));
+  const adopted = arrived && !arrived.waiting ? arrived : undefined;
+  const adoptRef = useRef(adopted);
   // A tab opened at startup without connecting waits for Connect: the tab
   // shows it as "idle", and the status here stays "connecting" until then.
-  const { waiting, connectNow } = useWaitToConnect(session);
-  const [status, setStatus] = useState<Status>("connecting");
-  const [logs, setLogs] = useState<LogLine[]>([]);
-  const [reason, setReason] = useState("");
-  const [opened, setOpened] = useState<Opened | null>(null);
+  const { waiting, connectNow } = useWaitToConnect(session, !!adopted);
+  const [status, setStatus] = useState<Status>(() => adopted?.status ?? "connecting");
+  const [logs, setLogs] = useState<LogLine[]>(() => adopted?.logs ?? []);
+  const [reason, setReason] = useState(() => adopted?.reason ?? "");
+  const [opened, setOpened] = useState<Opened | null>(() => adopted?.opened ?? null);
   // The files come with the first connection and stay (greyed) after a drop.
-  const [everConnected, setEverConnected] = useState(false);
-  const [showLog, setShowLog] = useState(false);
+  const [everConnected, setEverConnected] = useState(() => adopted?.everConnected ?? false);
+  const [showLog, setShowLog] = useState(() => adopted?.showLog ?? false);
   // The files, or the folder mirror (a saved server's, as in an SSH tab).
-  const [view, setView] = useState<SftpView>("files");
+  const [view, setView] = useState<SftpView>(() => adopted?.view ?? "files");
   // The AI assistant: shown or not; mounted the first time it shows, then kept
   // (a run goes on while it is hidden). The AI page's "Open the server" opens
   // it on the chat it asks for.
-  const [aiOpen, setAiOpen] = useState(false);
+  const [aiOpen, setAiOpen] = useState(() => adopted?.aiOpen ?? false);
   const [aiMounted, setAiMounted] = useState(false);
   const [aiOpenChat, setAiOpenChat] = useState<{ id: number | null; n: number } | null>(null);
   const [aiPending, setAiPending] = useState(0);
@@ -93,6 +114,31 @@ export default function FtpSessionView({ session, profile, displayName, onClose,
   const kbiNonceRef = useRef<string | null>(null);
   const kbiFirstInputRef = useRef<HTMLInputElement | null>(null);
   const promptWaiting = !!(fingerprintPrompt || kbiPrompt);
+
+  // What a move to another window takes along, as things are now.
+  const nowRef = useRef<() => MovedFtp>(null!);
+  nowRef.current = () => ({ waiting, status, logs, reason, opened, everConnected, showLog, view, aiOpen });
+  const promptRef = useRef(promptWaiting);
+  promptRef.current = promptWaiting;
+  useEffect(() => exportSession(session.id, {
+    blocked: () => {
+      const now = nowRef.current();
+      if (now.waiting) return null;
+      // A refused password is asked for again in a moment (askPassword).
+      if (now.status === "connecting" || askPassword.current) return t("This tab is still connecting.");
+      if (promptRef.current) return t("Answer the login prompt first.");
+      return null;
+    },
+    freeze: async () => {
+      const view = nowRef.current();
+      if (!view.waiting) markLeaving([session.id], true);
+      return { view, terminals: {} };
+    },
+    thaw: async () => {
+      markLeaving([session.id], false);
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }), [session.id]);
 
   useEffect(() => { onStatusChange?.(session.id, waiting ? "idle" : status); }, [onStatusChange, session.id, status, waiting]);
   useEffect(() => { onPromptChange?.(session.id, promptWaiting); }, [onPromptChange, session.id, promptWaiting]);
@@ -182,7 +228,24 @@ export default function FtpSessionView({ session, profile, displayName, onClose,
         setStatus("disconnected");
       }),
     ]);
-    subs.then(() => { if (!cancelled) connect(); });
+    // Came from another window: the session there goes on here, if it's
+    // still up.
+    const takeOver = async (from: MovedFtp) => {
+      if (from.status !== "connected") return;
+      const alive = await invoke<boolean>("detach_session_alive", { sessionId: id, terminals: [] }).catch(() => false);
+      if (cancelled || alive) return;
+      const why = t("The connection closed.");
+      pushLog({ msg: why, type: "error" });
+      setReason(why);
+      setStatus("disconnected");
+    };
+    subs.then(() => {
+      if (cancelled) return;
+      const from = adoptRef.current;
+      adoptRef.current = undefined;
+      if (from) void takeOver(from);
+      else connect();
+    });
     // The tab menu's Reconnect.
     const onReconnect = () => connect();
     window.addEventListener(`session-reconnect-${id}`, onReconnect);
@@ -190,6 +253,11 @@ export default function FtpSessionView({ session, profile, displayName, onClose,
       cancelled = true;
       window.removeEventListener(`session-reconnect-${id}`, onReconnect);
       subs.then((fns) => fns.forEach((f) => f()));
+      // Gone to another window (util/detach): the session goes on there.
+      if (isLeaving(id)) {
+        markLeaving([id], false);
+        return;
+      }
       invoke("disconnect_session", { sessionId: id }).catch(console.error);
     };
   }, [session.id, connect, pushLog, waiting]);

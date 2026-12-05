@@ -345,7 +345,7 @@ impl Hub {
     fn attention(&self) {
         #[cfg(desktop)]
         if let Some(app) = self.app.get() {
-            if let Some(w) = app.webview_windows().values().next() {
+            if let Some(w) = app.get_webview_window(crate::detach::MAIN) {
                 let _ = w.request_user_attention(Some(tauri::UserAttentionType::Informational));
             }
         }

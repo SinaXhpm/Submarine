@@ -59,6 +59,9 @@ pub enum Cmd {
     /// Whether the tab is shown: while it isn't, no update is asked for (the
     /// server sends none unasked); shown again, what changed comes at once.
     Shown(bool),
+    /// The tab moved to another window, whose page has nothing yet: the
+    /// desktop's size and the whole picture, as it is here.
+    Redraw,
     Close,
 }
 
@@ -733,7 +736,7 @@ fn bounds(rects: &[Rect]) -> Rect {
 
 fn size_frame(w: u16, h: u16) -> Vec<u8> {
     let mut f = Vec::with_capacity(5);
-    f.push(1u8);
+    f.push(crate::screen_flow::SIZE_FRAME);
     f.extend_from_slice(&w.to_le_bytes());
     f.extend_from_slice(&h.to_le_bytes());
     f
@@ -878,6 +881,15 @@ where
                         } else {
                             probe.out = None;
                         }
+                    }
+                }
+                // The picture as it is here, not asked of the server: the
+                // size, then all of it. None before the server said its size.
+                Some(Cmd::Redraw) => {
+                    if screen.w > 0 && screen.h > 0 {
+                        page_size.anew((screen.w, screen.h));
+                        screen.dirty = vec![Rect { x: 0, y: 0, width: screen.w, height: screen.h }];
+                        tick.reset_immediately();
                     }
                 }
                 Some(Cmd::Close) | None => {
