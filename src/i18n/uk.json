@@ -2019,6 +2019,7 @@
   "This device has no SSH agent: the password is asked for when connecting.": "На цьому пристрої немає SSH-агента: пароль запитується під час підключення.",
   "This device → server": "Цей пристрій → сервер",
   "This device's clipboard couldn't be read: {error}": "Не вдалося прочитати буфер обміну цього пристрою: {error}",
+  "This device's clipboard holds no text to paste.": "У буфері обміну цього пристрою немає тексту для вставлення.",
   "This file may contain secrets (DB passwords, API keys). View-only — Submarine never edits compose files.": "Цей файл може містити секрети (паролі БД, ключі API). Лише перегляд — Submarine ніколи не змінює файли Compose.",
   "This host is saved as a node in your root directory for reuse. Edit or remove it anytime from the node grid.": "Цей хост буде збережено як сервер на верхньому рівні, щоб ним можна було скористатися знову. Змінити або вилучити його можна будь-коли в розділі «Сервери».",
   "This is a link: these are the settings of the file it points to, and changes apply to that file.": "Це посилання: тут показано налаштування файлу, на який воно вказує, і зміни застосовуються до цього файлу.",

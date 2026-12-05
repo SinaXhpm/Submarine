@@ -2015,6 +2015,7 @@
   "This device has no SSH agent: the password is asked for when connecting.": "To urządzenie nie ma agenta SSH: hasło jest pytane przy łączeniu.",
   "This device → server": "To urządzenie → serwer",
   "This device's clipboard couldn't be read: {error}": "Nie udało się odczytać schowka tego urządzenia: {error}",
+  "This device's clipboard holds no text to paste.": "Schowek tego urządzenia nie zawiera tekstu do wklejenia.",
   "This file may contain secrets (DB passwords, API keys). View-only — Submarine never edits compose files.": "Ten plik może zawierać sekrety (hasła do baz danych, klucze API). Tylko do odczytu — Submarine nigdy nie edytuje plików Compose.",
   "This host is saved as a node in your root directory for reuse. Edit or remove it anytime from the node grid.": "Ten host zostanie zapisany jako serwer na najwyższym poziomie, aby można go było użyć ponownie. W każdej chwili możesz go edytować lub usunąć z listy serwerów.",
   "This is a link: these are the settings of the file it points to, and changes apply to that file.": "To jest dowiązanie: widać tu ustawienia pliku, na który wskazuje, a zmiany dotyczą tego pliku.",

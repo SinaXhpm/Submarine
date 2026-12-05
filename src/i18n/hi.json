@@ -1974,6 +1974,7 @@
   "This device has no SSH agent: the password is asked for when connecting.": "इस डिवाइस पर कोई SSH एजेंट नहीं है: कनेक्ट करते समय पासवर्ड पूछा जाता है।",
   "This device → server": "यह डिवाइस → सर्वर",
   "This device's clipboard couldn't be read: {error}": "इस डिवाइस का क्लिपबोर्ड पढ़ा नहीं जा सका: {error}",
+  "This device's clipboard holds no text to paste.": "इस डिवाइस के क्लिपबोर्ड में पेस्ट करने के लिए कोई टेक्स्ट नहीं है।",
   "This file may contain secrets (DB passwords, API keys). View-only — Submarine never edits compose files.": "इस फ़ाइल में गोपनीय जानकारी (DB पासवर्ड, API कुंजियाँ) हो सकती है। सिर्फ़ देखने के लिए — Submarine कभी Compose फ़ाइलें एडिट नहीं करता।",
   "This host is saved as a node in your root directory for reuse. Edit or remove it anytime from the node grid.": "इस होस्ट को दोबारा इस्तेमाल के लिए सबसे ऊपरी स्तर पर एक सर्वर के रूप में सेव किया जाता है। सर्वर सूची से इसे कभी भी एडिट करें या हटाएँ।",
   "This is a link: these are the settings of the file it points to, and changes apply to that file.": "यह एक लिंक है: ये उस फ़ाइल की सेटिंग्स हैं जिसकी ओर यह इशारा करता है, और बदलाव उसी फ़ाइल पर लागू होते हैं।",

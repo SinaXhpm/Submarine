@@ -1974,6 +1974,7 @@
   "This device has no SSH agent: the password is asked for when connecting.": "此裝置沒有 SSH 代理程式：連線時會詢問密碼。",
   "This device → server": "本裝置 → 伺服器",
   "This device's clipboard couldn't be read: {error}": "無法讀取本裝置的剪貼簿：{error}",
+  "This device's clipboard holds no text to paste.": "本裝置的剪貼簿中沒有可貼上的文字。",
   "This file may contain secrets (DB passwords, API keys). View-only — Submarine never edits compose files.": "此檔案可能包含機密資訊（資料庫密碼、API 金鑰）。僅供檢視：Submarine 從不編輯 Compose 檔案。",
   "This host is saved as a node in your root directory for reuse. Edit or remove it anytime from the node grid.": "此主機會儲存為最上層的伺服器，方便再次使用。可隨時在伺服器清單中編輯或移除。",
   "This is a link: these are the settings of the file it points to, and changes apply to that file.": "這是一個連結：這裡顯示的是它所指向檔案的設定，變更也會套用到該檔案。",

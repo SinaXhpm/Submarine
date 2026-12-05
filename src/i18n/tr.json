@@ -1974,6 +1974,7 @@
   "This device has no SSH agent: the password is asked for when connecting.": "Bu cihazda SSH ajanı yok: parola bağlanırken sorulur.",
   "This device → server": "Bu cihaz → sunucu",
   "This device's clipboard couldn't be read: {error}": "Bu cihazın panosu okunamadı: {error}",
+  "This device's clipboard holds no text to paste.": "Bu cihazın panosunda yapıştırılacak metin yok.",
   "This file may contain secrets (DB passwords, API keys). View-only — Submarine never edits compose files.": "Bu dosya gizli bilgiler (veritabanı parolaları, API anahtarları) içerebilir. Yalnızca görüntüleme: Submarine Compose dosyalarını asla düzenlemez.",
   "This host is saved as a node in your root directory for reuse. Edit or remove it anytime from the node grid.": "Bu sunucu, yeniden kullanmak için en üst düzeye kaydedilir. İstediğiniz zaman Sunucular bölümünden düzenleyebilir veya kaldırabilirsiniz.",
   "This is a link: these are the settings of the file it points to, and changes apply to that file.": "Bu bir bağlantı: bunlar, işaret ettiği dosyanın ayarlarıdır ve değişiklikler o dosyaya uygulanır.",

@@ -1974,6 +1974,7 @@
   "This device has no SSH agent: the password is asked for when connecting.": "このデバイスにはSSHエージェントがありません。パスワードは接続時に入力します。",
   "This device → server": "このデバイス → サーバー",
   "This device's clipboard couldn't be read: {error}": "このデバイスのクリップボードを読み取れませんでした：{error}",
+  "This device's clipboard holds no text to paste.": "このデバイスのクリップボードには貼り付けるテキストがありません。",
   "This file may contain secrets (DB passwords, API keys). View-only — Submarine never edits compose files.": "このファイルには機密情報（DBのパスワード、APIキー）が含まれている可能性があります。表示のみで、SubmarineがComposeファイルを編集することはありません。",
   "This host is saved as a node in your root directory for reuse. Edit or remove it anytime from the node grid.": "このホストは再利用できるよう、最上位にサーバーとして保存されます。サーバー一覧からいつでも編集・削除できます。",
   "This is a link: these are the settings of the file it points to, and changes apply to that file.": "これはリンクです。表示されているのはリンク先のファイルの設定で、変更はそのファイルに適用されます。",
