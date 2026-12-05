@@ -1,7 +1,7 @@
-import { Fragment, useState, useEffect, useRef } from "react";
+import { Fragment, useState, useEffect, useRef, type ReactNode } from "react";
 import { parseCommandScope, scopeMatches, scopeToJson, serverScopeIds } from "../util/commandScope";
 import { invoke } from "@tauri-apps/api/core";
-import { Play, Plus, RefreshCw, Search, X, Terminal, StickyNote, ClipboardCopy, ChevronDown, ChevronRight, Pencil, Check, Server, Lock, Tag } from "lucide-react";
+import { Play, Plus, RefreshCw, Search, X, Terminal, StickyNote, ClipboardCopy, ChevronDown, ChevronRight, Pencil, Check, Server, Lock, Tag, FileCode2 } from "lucide-react";
 import { useConfirm } from "../ui/confirm";
 import { writeToTerminal } from "../util/pasteText";
 import SecretTextarea from "./SecretTextarea";
@@ -9,9 +9,11 @@ import { splitTags, tagKey, tagsProblem } from "../util/commandTags";
 import { serverRowChanged } from "../util/serverJson";
 import { useT } from "../i18n";
 import { copyText } from "../util/clipboard";
+import { ScriptsTab, type ScriptsTabHandle } from "./ScriptsTab";
 
 // Side panel that opens from a terminal session and surfaces *both* the
-// user's saved Quick Commands and their Notes. Two patterns for editing:
+// user's saved Quick Commands and their Notes, and the SFTP scripts that run
+// on this tab (ScriptsTab). Two patterns for editing:
 //
 //   - Notes are edit-by-default: clicking a row expands it directly into an
 //     editable title input + body textarea. No Edit toggle. Save lights up
@@ -33,7 +35,7 @@ import { copyText } from "../util/clipboard";
 // `tags`: comma-separated list, for filtering.
 interface CommandItem { id: number; title: string; content: string; scope?: string | null; is_secret?: boolean; tags?: string | null; }
 interface NoteItem { id: number; title: string; body: string; }
-type Tab = "commands" | "notes" | "node";
+type Tab = "commands" | "notes" | "scripts" | "node";
 
 // Single shared "what's being edited right now" slot. Only one row can be
 // editing at a time (notes expand-to-edit, commands toggle-to-edit), so a
@@ -51,8 +53,9 @@ const cutOnCard = (button: HTMLElement) => {
 };
 
 // `headerActions`: extra title-bar buttons from the session view (full screen),
-// shown just before Close.
-export const CmdsPanel = ({ activeTab, onClose, headerActions, serverId, serverName }: { activeTab: string; onClose: () => void; headerActions?: React.ReactNode; serverId?: number; serverName?: string }) => {
+// shown just before Close. `sessionId`/`connected`: the tab's connection,
+// for the Scripts tab (scripts run on it).
+export const CmdsPanel = ({ activeTab, onClose, headerActions, serverId, serverName, sessionId, connected = false }: { activeTab: string; onClose: () => void; headerActions?: React.ReactNode; serverId?: number; serverName?: string; sessionId?: string; connected?: boolean }) => {
   const t = useT();
   const confirm = useConfirm();
   const [tab, setTab] = useState<Tab>("commands");
@@ -84,6 +87,11 @@ export const CmdsPanel = ({ activeTab, onClose, headerActions, serverId, serverN
   const [nodeSaving, setNodeSaving] = useState(false);
   const nodeDraftRef = useRef<string>("");
   useEffect(() => { nodeDraftRef.current = nodeDraft; }, [nodeDraft]);
+
+  // The Scripts tab keeps its own list and drafts; this counts them for its tab.
+  const hasScripts = !!sessionId;
+  const scriptsRef = useRef<ScriptsTabHandle | null>(null);
+  const [scriptCount, setScriptCount] = useState(0);
 
   const [edit, setEdit] = useState<EditTarget | null>(null);
   const [saving, setSaving] = useState(false);
@@ -134,6 +142,10 @@ export const CmdsPanel = ({ activeTab, onClose, headerActions, serverId, serverN
       // (handful of rows) and avoids a new single-server command.
       // And the folders, for which of the commands are for this server.
       if (hasNode) tasks.push(invoke<any[]>("get_servers"), invoke<any[]>("get_folders"));
+      // The Scripts tab shows its own error when it can't load them.
+      if (hasScripts) {
+        invoke<unknown[]>("get_scripts").then((l) => setScriptCount((l || []).length)).catch((e) => console.error("get_scripts", e));
+      }
       const out = await Promise.all(tasks);
       setCommands((out[0] as CommandItem[]) || []);
       setNotes((out[1] as NoteItem[]) || []);
@@ -208,7 +220,8 @@ export const CmdsPanel = ({ activeTab, onClose, headerActions, serverId, serverN
   // Everything being typed, saved. False when something couldn't be.
   const flushDrafts = async () => {
     const saved = await flushIfDirty(editRef.current);
-    return (await saveNodeNotes()) && saved;
+    const scriptSaved = (await scriptsRef.current?.flush()) ?? true;
+    return (await saveNodeNotes()) && saved && scriptSaved;
   };
 
   // Close, another tool and closing the tab all unmount this panel, and what
@@ -412,7 +425,7 @@ export const CmdsPanel = ({ activeTab, onClose, headerActions, serverId, serverN
     (n) => (n.title || "").toLowerCase().includes(q) || (n.body || "").toLowerCase().includes(q)
   );
 
-  const tabLabel = tab === "commands" ? t("Commands") : tab === "notes" ? t("Notes") : t("Node");
+  const tabLabel = tab === "commands" ? t("Commands") : tab === "notes" ? t("Notes") : tab === "scripts" ? t("Scripts") : t("Node");
   // The command editor, shared by editing a card and adding a new one.
   // `isNew` adds the scope picker (this server vs all servers), starts
   // a secret readable so the user can see what they type, and labels
@@ -578,7 +591,27 @@ export const CmdsPanel = ({ activeTab, onClose, headerActions, serverId, serverN
     </div>
   );
 
-  const TabIcon = tab === "commands" ? Terminal : tab === "notes" ? StickyNote : Server;
+  const TabIcon = tab === "commands" ? Terminal : tab === "notes" ? StickyNote : tab === "scripts" ? FileCode2 : Server;
+  const tabCount = 2 + (hasScripts ? 1 : 0) + (hasNode ? 1 : 0);
+  // Four tabs don't fit the narrowest panel (240 px) with their icons in every
+  // language: then they go without icons, a little smaller, each as wide as
+  // its words. A name that still doesn't fit ends in "…", full on hover.
+  const four = tabCount === 4;
+  const tabButton = (id: Tab, Icon: typeof Terminal, label: string, extra: ReactNode) => (
+    <button
+      onClick={() => setTab(id)}
+      title={four ? label : undefined}
+      className={`h-9 flex items-center justify-center font-semibold transition-all ${four ? "flex-auto min-w-0 px-1 gap-1 text-[11px]" : "gap-1.5 text-[12px]"} ${
+        tab === id
+          ? "text-primary bg-primary/5 border-b border-primary"
+          : "text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.03] border-b border-transparent"
+      }`}
+    >
+      {!four && <Icon size={12} />}
+      <span className={four ? "truncate" : undefined}>{label}</span>
+      {extra}
+    </button>
+  );
 
   return (
     <div className="flex-1 flex flex-col h-full overflow-hidden bg-shade-09090b">
@@ -594,19 +627,24 @@ export const CmdsPanel = ({ activeTab, onClose, headerActions, serverId, serverN
           {/* Add a command (or secret) or a note from this session,
               without going back to the main Library. Saves any open
               draft first. */}
-          {(tab === "commands" || tab === "notes") && (
+          {(tab === "commands" || tab === "notes" || tab === "scripts") && (
             <button
-              onClick={async () => { if (await flushDrafts()) { if (tab === "commands") beginAddCommand(); else beginAddNote(); } }}
+              onClick={async () => {
+                if (!(await flushDrafts())) return;
+                if (tab === "commands") beginAddCommand();
+                else if (tab === "notes") beginAddNote();
+                else await scriptsRef.current?.beginAdd();
+              }}
               disabled={loading}
               className="p-1.5 rounded-lg text-zinc-500 hover:text-white hover:bg-white/5 transition-all disabled:opacity-50"
-              title={tab === "commands" ? t("Add command") : t("Add note")}
-              aria-label={tab === "commands" ? t("Add command") : t("Add note")}
+              title={tab === "commands" ? t("Add command") : tab === "notes" ? t("Add note") : t("Add script")}
+              aria-label={tab === "commands" ? t("Add command") : tab === "notes" ? t("Add note") : t("Add script")}
             >
               <Plus size={14} />
             </button>
           )}
           <button
-            onClick={async () => { await flushDrafts(); fetchAll(); }}
+            onClick={async () => { await flushDrafts(); fetchAll(); if (tab === "scripts") await scriptsRef.current?.refresh(); }}
             disabled={loading}
             className="p-1.5 rounded-lg text-zinc-500 hover:text-white hover:bg-white/5 transition-all disabled:opacity-50"
             title={t("Refresh list")}
@@ -627,45 +665,14 @@ export const CmdsPanel = ({ activeTab, onClose, headerActions, serverId, serverN
         </div>
       </div>
 
-      {/* Tabs — three when a server is in scope (Commands / Notes / Node),
-          two otherwise (the Library is reachable from any context, not just
-          a connected session, so the Node tab is gated on the prop). */}
-      <div className={`grid ${hasNode ? "grid-cols-3" : "grid-cols-2"} shrink-0 border-b border-white/5 bg-black/20`}>
-        <button
-          onClick={() => setTab("commands")}
-          className={`h-9 flex items-center justify-center gap-1.5 text-[12px] font-semibold transition-all ${
-            tab === "commands"
-              ? "text-primary bg-primary/5 border-b border-primary"
-              : "text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.03] border-b border-transparent"
-          }`}
-        >
-          <Terminal size={12} /> {t("Commands")}
-          <span className="text-[9px] opacity-60">{commands.length}</span>
-        </button>
-        <button
-          onClick={() => setTab("notes")}
-          className={`h-9 flex items-center justify-center gap-1.5 text-[12px] font-semibold transition-all ${
-            tab === "notes"
-              ? "text-primary bg-primary/5 border-b border-primary"
-              : "text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.03] border-b border-transparent"
-          }`}
-        >
-          <StickyNote size={12} /> {t("Notes")}
-          <span className="text-[9px] opacity-60">{notes.length}</span>
-        </button>
-        {hasNode && (
-          <button
-            onClick={() => setTab("node")}
-            className={`h-9 flex items-center justify-center gap-1.5 text-[12px] font-semibold transition-all ${
-              tab === "node"
-                ? "text-primary bg-primary/5 border-b border-primary"
-                : "text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.03] border-b border-transparent"
-            }`}
-          >
-            <Server size={12} /> {t("Node")}
-            {isNodeDirty && <span className="text-[9px] text-amber-400">●</span>}
-          </button>
-        )}
+      {/* Tabs — Commands and Notes, Scripts when the panel has a tab's
+          connection to run them on, and Node when a saved server is in
+          scope. */}
+      <div className={`${four ? "flex" : tabCount === 3 ? "grid grid-cols-3" : "grid grid-cols-2"} shrink-0 border-b border-white/5 bg-black/20`}>
+        {tabButton("commands", Terminal, t("Commands"), <span className="shrink-0 text-[9px] opacity-60">{commands.length}</span>)}
+        {tabButton("notes", StickyNote, t("Notes"), <span className="shrink-0 text-[9px] opacity-60">{notes.length}</span>)}
+        {hasScripts && tabButton("scripts", FileCode2, t("Scripts"), <span className="shrink-0 text-[9px] opacity-60">{scriptCount}</span>)}
+        {hasNode && tabButton("node", Server, t("Node"), isNodeDirty && <span className="shrink-0 text-[9px] text-amber-400">●</span>)}
       </div>
 
       {saveError && (
@@ -682,7 +689,7 @@ export const CmdsPanel = ({ activeTab, onClose, headerActions, serverId, serverN
             <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500" />
             <input
               type="text"
-              placeholder={tab === "commands" ? t("Search commands (title, body, tags)...") : t("Search notes (title + body)...")}
+              placeholder={tab === "commands" ? t("Search commands (title, body, tags)...") : tab === "scripts" ? t("Search scripts (title + body)...") : t("Search notes (title + body)...")}
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               className="w-full h-8 pl-9 pr-3 bg-white/5 border border-white/5 rounded-lg text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-primary/50 focus:bg-white/10 transition-all"
@@ -730,7 +737,9 @@ export const CmdsPanel = ({ activeTab, onClose, headerActions, serverId, serverN
 
       {/* List */}
       <div className="flex-1 overflow-y-auto p-3 space-y-2 no-scrollbar">
-        {loading ? (
+        {tab === "scripts" && sessionId ? (
+          <ScriptsTab ref={scriptsRef} sessionId={sessionId} connected={connected} search={searchQuery} onList={(l) => setScriptCount(l.length)} />
+        ) : loading ? (
           <div className="flex flex-col items-center justify-center py-12 text-zinc-500 gap-2">
             <RefreshCw size={24} className="animate-spin text-primary opacity-60" />
             <span className="text-[11px]">{tab === "commands" ? t("Loading commands...") : tab === "notes" ? t("Loading notes...") : t("Loading node...")}</span>

@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { AlertTriangle, FolderOpen, FolderUp, Loader2, Lock, RotateCw, ScrollText, ShieldAlert, Sparkles, X } from "lucide-react";
+import { AlertTriangle, FileCode2, FolderOpen, FolderUp, Loader2, Lock, RotateCw, ScrollText, ShieldAlert, Sparkles, X } from "lucide-react";
 import { AuthPrompts } from "./AuthPrompts";
 import { AiPanel } from "./ai/AiPanel";
+import { ScriptsSidePanel } from "./ScriptsTab";
 import { AI_FOCUS_EVENT, takeAiFocus } from "../util/aiEvents";
 import { IS_MOBILE } from "../util/platform";
 import SftpWorkspace, { type SftpView } from "./SftpWorkspace";
@@ -22,7 +23,8 @@ import { useWaitToConnect } from "../hooks/useWaitToConnect";
 // encrypted, and the tab says so. The backend is ftp_connect in lib.rs.
 //
 // The AI assistant works here too, with its file tools only (FTP runs no
-// commands): its panel sits beside the files, or over them on a phone.
+// commands): its panel sits beside the files, or over them on a phone. So do
+// the profile's SFTP scripts (ScriptsTab), run on this tab's connection.
 
 type LogLine = { msg: string; type: string; time: string };
 type Status = "connecting" | "connected" | "failed" | "disconnected";
@@ -54,6 +56,10 @@ export default function FtpSessionView({ session, profile, displayName, onClose,
   const [aiOpenChat, setAiOpenChat] = useState<{ id: number | null; n: number } | null>(null);
   const [aiPending, setAiPending] = useState(0);
   useEffect(() => { if (aiOpen) setAiMounted(true); }, [aiOpen]);
+  // The Scripts panel takes the same place: one of the two is open. A script
+  // goes on running while its panel is closed.
+  const [scriptsOpen, setScriptsOpen] = useState(false);
+  useEffect(() => { if (aiOpen) setScriptsOpen(false); }, [aiOpen]);
   useEffect(() => {
     const take = () => {
       const chat = takeAiFocus(session.id);
@@ -278,6 +284,17 @@ export default function FtpSessionView({ session, profile, displayName, onClose,
         )}
         {everConnected && (
           <button
+            onClick={() => { if (!scriptsOpen) setAiOpen(false); setScriptsOpen((v) => !v); }}
+            aria-pressed={scriptsOpen}
+            aria-label={t("Scripts")}
+            title={t("Scripts — file commands run on this connection")}
+            className={`h-10 min-w-10 justify-center sm:h-7 sm:min-w-0 px-2 flex items-center gap-1.5 rounded-lg text-xs font-semibold transition-colors ${scriptsOpen ? "bg-primary/15 text-primary" : "bg-white/5 text-zinc-300 hover:bg-white/10"}`}
+          >
+            <FileCode2 size={13} /><span className="hidden sm:inline">{t("Scripts")}</span>
+          </button>
+        )}
+        {everConnected && (
+          <button
             onClick={() => setView((v) => (v === "mirror" ? "files" : "mirror"))}
             disabled={!session.serverId}
             aria-pressed={view === "mirror"}
@@ -322,7 +339,7 @@ export default function FtpSessionView({ session, profile, displayName, onClose,
 
       {everConnected ? (
         <div className="flex-1 min-h-0 relative flex">
-          <div className={`flex-1 min-w-0 min-h-0 relative flex flex-col ${aiOpen && IS_MOBILE ? "hidden" : ""}`}>
+          <div className={`flex-1 min-w-0 min-h-0 relative flex flex-col ${(aiOpen || scriptsOpen) && IS_MOBILE ? "hidden" : ""}`}>
             <SftpWorkspace
               sessionId={session.id}
               disabled={status !== "connected"}
@@ -349,6 +366,15 @@ export default function FtpSessionView({ session, profile, displayName, onClose,
                 onClose={() => setAiOpen(false)}
                 openChat={aiOpenChat}
               />
+            </div>
+          )}
+          {scriptsOpen && (
+            <div
+              data-ftp-scripts=""
+              className={IS_MOBILE ? "flex-1 min-w-0 min-h-0 flex flex-col" : "shrink-0 min-h-0 flex flex-col border-l border-white/10"}
+              style={IS_MOBILE ? undefined : { width: "400px", maxWidth: "50%" }}
+            >
+              <ScriptsSidePanel sessionId={session.id} connected={status === "connected"} onClose={() => setScriptsOpen(false)} />
             </div>
           )}
           {broken && reason && (

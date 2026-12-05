@@ -30,6 +30,13 @@
 //! Deletions are held the same way when one sync would take out much of a
 //! shared profile at once, or an SSH key (see `hold_deletions`), and so is a
 //! record that empties a saved key or password (see `hold_wipe`).
+//!
+//! SFTP scripts (#45) are held whole, in a table of their own
+//! (`held_scripts`, by the script's uuid): a script can write files on this
+//! device, so one that syncs in new, with new text, or newly set to keep going
+//! after an error doesn't run until this device's user has read it
+//! (`allow_script`). Kept apart from the servers' entries so a script record
+//! can't let go of, or hold, anything of a server's.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -98,9 +105,27 @@ pub fn create_schema(conn: &Connection) -> Result<(), String> {
              AND item NOT IN ({NEW_METRIC_ITEMS});
          END;
          CREATE TRIGGER monitor_configs_held_ad AFTER DELETE ON monitor_configs FOR EACH ROW
-         BEGIN DELETE FROM held_approvals WHERE uuid = (SELECT uuid FROM servers WHERE id = OLD.node_id) AND item LIKE 'metric:%'; END;"
+         BEGIN DELETE FROM held_approvals WHERE uuid = (SELECT uuid FROM servers WHERE id = OLD.node_id) AND item LIKE 'metric:%'; END;
+         CREATE TABLE IF NOT EXISTS held_scripts (uuid TEXT PRIMARY KEY, since INTEGER NOT NULL);
+         DROP TRIGGER IF EXISTS scripts_held_au;
+         DROP TRIGGER IF EXISTS scripts_held_ad;"
     );
-    conn.execute_batch(&ddl).map_err(|e| format!("[SYNC] HELD_APPROVALS: {e}"))
+    conn.execute_batch(&ddl).map_err(|e| format!("[SYNC] HELD_APPROVALS: {e}"))?;
+    // A vault has its scripts table by now (the migration runs first); a
+    // database from before it has no scripts to watch.
+    let has_scripts = conn
+        .query_row("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'scripts'", [], |_| Ok(()))
+        .is_ok();
+    if !has_scripts {
+        return Ok(());
+    }
+    let scripts_ddl = format!(
+        "CREATE TRIGGER scripts_held_au AFTER UPDATE ON scripts FOR EACH ROW WHEN NEW.body IS NOT OLD.body AND {NOT_MERGING}
+         BEGIN DELETE FROM held_scripts WHERE uuid = NEW.uuid; END;
+         CREATE TRIGGER scripts_held_ad AFTER DELETE ON scripts FOR EACH ROW WHEN OLD.uuid IS NOT NULL
+         BEGIN DELETE FROM held_scripts WHERE uuid = OLD.uuid; END;"
+    );
+    conn.execute_batch(&scripts_ddl).map_err(|e| format!("[SYNC] HELD_APPROVALS: {e}"))
 }
 
 /// The table is there (it's made when a vault opens; bare test databases
@@ -132,15 +157,17 @@ pub fn is_viewer(conn: &Connection) -> bool {
 
 /// The tables whose records can carry something that runs by itself.
 pub fn watches(table: &str) -> bool {
-    table == "servers" || table == "monitor_configs"
+    table == "servers" || table == "monitor_configs" || table == "scripts"
 }
 
 /// What a row would set off by itself, read just before and just after the
 /// merge engine applies a record to it. `running` is the forwards in `tunnels`
-/// that aren't stopped.
+/// that aren't stopped. A script doesn't run by itself, but what it does when
+/// run is all in its text and its keep-going switch.
 pub enum Snapshot {
     Server { run_on_connect: String, every: bool, autostart: bool, tunnels: BTreeSet<String>, running: BTreeSet<String>, target: Option<Target> },
     Monitor { server_uuid: Option<String>, metrics: BTreeSet<String> },
+    Script { body: String, keep_going: bool },
 }
 
 /// Where a server's connections go: what a move changes. `jump` is the jump
@@ -265,6 +292,16 @@ pub fn snapshot(conn: &Connection, table: &str, uuid: &str) -> Option<Snapshot> 
             .ok()
             .flatten()
             .map(|(server_uuid, customs)| Snapshot::Monitor { server_uuid, metrics: metric_items_of(&customs) }),
+        "scripts" => conn
+            .query_row(
+                "SELECT CAST(COALESCE(body, '') AS TEXT), COALESCE(keep_going, 0) <> 0 FROM scripts WHERE uuid = ?1",
+                [uuid],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .map(|(body, keep_going)| Snapshot::Script { body, keep_going: keep_going != 0 }),
         _ => None,
     }
 }
@@ -378,8 +415,64 @@ pub fn hold_changes(conn: &Connection, table: &str, uuid: &str, before: Option<&
             }
             release_missing(conn, &server_uuid, "metric:", &metrics)
         }
+        // New text is held as a whole, and so is the same text turned to
+        // keep going after an error, which runs more of it than was read.
+        ("scripts", Some(Snapshot::Script { body, keep_going })) => {
+            let (b_body, b_keep) = match before {
+                Some(Snapshot::Script { body, keep_going }) => (Some(body.as_str()), *keep_going),
+                _ => (None, false),
+            };
+            if body.trim().is_empty() {
+                release_script(conn, uuid)
+            } else if b_body != Some(body.as_str()) || (keep_going && !b_keep) {
+                hold_script(conn, uuid)
+            } else {
+                Ok(())
+            }
+        }
         _ => Ok(()),
     }
+}
+
+fn hold_script(conn: &Connection, uuid: &str) -> Result<(), String> {
+    conn.execute(
+        "INSERT OR IGNORE INTO held_scripts (uuid, since) VALUES (?1, strftime('%s','now'))",
+        [uuid],
+    )
+    .map(|_| ())
+    .map_err(|e| format!("[SYNC] HOLD_SCRIPT: {e}"))
+}
+
+fn release_script(conn: &Connection, uuid: &str) -> Result<(), String> {
+    conn.execute("DELETE FROM held_scripts WHERE uuid = ?1", [uuid])
+        .map(|_| ())
+        .map_err(|e| format!("[SYNC] RELEASE_SCRIPT: {e}"))
+}
+
+/// The uuids of the scripts held for review.
+pub fn held_scripts(conn: &Connection) -> HashSet<String> {
+    let Ok(mut stmt) = conn.prepare("SELECT uuid FROM held_scripts") else {
+        return HashSet::new();
+    };
+    stmt.query_map([], |r| r.get::<_, String>(0))
+        .map(|rows| rows.filter_map(|r| r.ok()).collect())
+        .unwrap_or_default()
+}
+
+/// This device's user read a held script and lets it run. Only the text they
+/// read: when the script changed meanwhile (a sync landed), nothing is let go
+/// and the caller shows it again. Returns whether it was held.
+pub fn allow_script(conn: &Connection, uuid: &str, read_body: &str, read_keep_going: bool) -> Result<bool, String> {
+    let now = match snapshot(conn, "scripts", uuid) {
+        Some(Snapshot::Script { body, keep_going }) => (body, keep_going),
+        _ => return Err("[SCRIPT] NOT_FOUND: this script is gone.".into()),
+    };
+    if now.0 != read_body || now.1 != read_keep_going {
+        return Err("[SCRIPT] CHANGED: this script changed while you were reading it. Read it again.".into());
+    }
+    conn.execute("DELETE FROM held_scripts WHERE uuid = ?1", [uuid])
+        .map(|n| n > 0)
+        .map_err(|e| format!("[SYNC] ALLOW_SCRIPT: {e}"))
 }
 
 /// The held items of one server.
@@ -609,7 +702,7 @@ pub fn held_deletions(conn: &Connection) -> Vec<HeldDeletion> {
         .filter(|(_, t, _)| crate::SYNCED_TABLES.contains(&t.as_str()))
         .filter_map(|(uuid, t, emptied)| {
             let name = match t.as_str() {
-                "commands" | "notes" => "title",
+                "commands" | "notes" | "scripts" => "title",
                 "monitor_configs" => "(SELECT s.name FROM servers s WHERE s.id = node_id)",
                 _ => "name",
             };
@@ -663,13 +756,14 @@ pub fn clear_foreign_schema(conn: &Connection) -> Result<(), String> {
         conn.execute_batch(&format!("DROP {kind} IF EXISTS \"{}\"", name.replace('"', "\"\"")))
             .map_err(|e| format!("[VAULT] FOREIGN_SCHEMA: {e}"))?;
     }
-    conn.execute_batch("DROP TABLE IF EXISTS held_approvals").map_err(|e| format!("[VAULT] FOREIGN_SCHEMA: {e}"))
+    conn.execute_batch("DROP TABLE IF EXISTS held_approvals; DROP TABLE IF EXISTS held_scripts;")
+        .map_err(|e| format!("[VAULT] FOREIGN_SCHEMA: {e}"))
 }
 
 /// A profile file from somewhere else, at its first unlock: nothing in it has
 /// been allowed on this device, so all it would set off by itself is held, and
-/// no host key it lists counts as checked. The servers then get the usual
-/// first-visit prompt.
+/// so is every script in it, and no host key it lists counts as checked. The
+/// servers then get the usual first-visit prompt.
 pub fn hold_foreign(conn: &Connection) -> Result<(), String> {
     let uuids: Vec<String> = conn
         .prepare("SELECT uuid FROM servers WHERE uuid IS NOT NULL")
@@ -678,6 +772,12 @@ pub fn hold_foreign(conn: &Connection) -> Result<(), String> {
     for uuid in &uuids {
         hold_everything(conn, uuid)?;
     }
+    conn.execute(
+        "INSERT OR IGNORE INTO held_scripts (uuid, since)
+         SELECT uuid, strftime('%s','now') FROM scripts WHERE uuid IS NOT NULL AND TRIM(CAST(COALESCE(body, '') AS TEXT)) <> ''",
+        [],
+    )
+    .map_err(|e| format!("[VAULT] HOLD_FOREIGN: {e}"))?;
     conn.execute("DELETE FROM known_hosts", []).map(|_| ()).map_err(|e| format!("[VAULT] HOLD_FOREIGN: {e}"))
 }
 
@@ -693,6 +793,7 @@ mod tests {
             "CREATE TABLE servers(id INTEGER PRIMARY KEY, name TEXT, host TEXT, port INTEGER, proxy_type TEXT, proxy_host TEXT, proxy_port INTEGER, tunnels TEXT, autostart INTEGER NOT NULL DEFAULT 0,
                                   run_on_connect TEXT NOT NULL DEFAULT '', run_on_connect_every INTEGER, auto_open INTEGER, jump_host_id INTEGER, protocol TEXT, position INTEGER NOT NULL DEFAULT 0, uuid TEXT);
              CREATE TABLE monitor_configs(node_id INTEGER PRIMARY KEY, enabled_metrics TEXT, custom_metrics TEXT, paused INTEGER NOT NULL DEFAULT 1, uuid TEXT);
+             CREATE TABLE scripts(id INTEGER PRIMARY KEY, title TEXT, body TEXT, keep_going INTEGER, uuid TEXT);
              CREATE TABLE known_hosts(id INTEGER PRIMARY KEY, host TEXT, port INTEGER, fingerprint TEXT, key_type TEXT);
              CREATE TABLE sync_flags(key TEXT PRIMARY KEY, val INTEGER NOT NULL);
              CREATE TABLE sync_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);",
@@ -1165,5 +1266,118 @@ mod tests {
         create_schema(&conn).unwrap();
         hold_foreign(&conn).unwrap();
         assert_eq!(held_for(&conn, "u1").len(), 4);
+    }
+
+    /// What the merge engine does for one script record.
+    fn merge_script(conn: &Connection, uuid: &str, body: &str, keep_going: bool) {
+        merging(conn, true);
+        let before = snapshot(conn, "scripts", uuid);
+        let updated = conn
+            .execute("UPDATE scripts SET body=?1, keep_going=?2 WHERE uuid=?3", params![body, keep_going as i64, uuid])
+            .unwrap();
+        if updated == 0 {
+            conn.execute(
+                "INSERT INTO scripts(title, body, keep_going, uuid) VALUES('s', ?1, ?2, ?3)",
+                params![body, keep_going as i64, uuid],
+            )
+            .unwrap();
+        }
+        hold_changes(conn, "scripts", uuid, before.as_ref()).unwrap();
+        merging(conn, false);
+    }
+
+    fn script_held(conn: &Connection, uuid: &str) -> bool {
+        held_scripts(conn).contains(uuid)
+    }
+
+    #[test]
+    fn a_synced_script_is_held_when_new_rewritten_or_set_to_keep_going() {
+        let conn = db();
+        merge_script(&conn, "s1", "get /etc/hosts", false);
+        assert!(script_held(&conn, "s1"), "new");
+        allow_script(&conn, "s1", "get /etc/hosts", false).unwrap();
+        assert!(!script_held(&conn, "s1"));
+        merge_script(&conn, "s1", "get /etc/hosts", false);
+        assert!(!script_held(&conn, "s1"), "the same record again changes nothing");
+        merge_script(&conn, "s1", "get /etc/passwd", false);
+        assert!(script_held(&conn, "s1"), "new text");
+        allow_script(&conn, "s1", "get /etc/passwd", false).unwrap();
+        merge_script(&conn, "s1", "get /etc/passwd", true);
+        assert!(script_held(&conn, "s1"), "now keeps going after an error");
+        allow_script(&conn, "s1", "get /etc/passwd", true).unwrap();
+        merge_script(&conn, "s1", "get /etc/passwd", false);
+        assert!(!script_held(&conn, "s1"), "stopping at an error runs less");
+        merge_script(&conn, "s2", "  \n", false);
+        assert!(!script_held(&conn, "s2"), "nothing to run");
+    }
+
+    #[test]
+    fn allowing_a_script_counts_only_for_what_was_read() {
+        let conn = db();
+        merge_script(&conn, "s1", "put a.txt", false);
+        // A sync landed while the review was open.
+        merge_script(&conn, "s1", "put a.txt\nrm *", false);
+        assert!(allow_script(&conn, "s1", "put a.txt", false).is_err());
+        assert!(allow_script(&conn, "s1", "put a.txt\nrm *", true).is_err(), "nor with the other switch");
+        assert!(script_held(&conn, "s1"));
+        assert!(allow_script(&conn, "s1", "put a.txt\nrm *", false).unwrap());
+        assert!(!script_held(&conn, "s1"));
+        assert!(!allow_script(&conn, "s1", "put a.txt\nrm *", false).unwrap(), "not held any more");
+        assert!(allow_script(&conn, "gone", "", false).is_err());
+    }
+
+    #[test]
+    fn rewriting_a_script_here_makes_it_the_users_own() {
+        let conn = db();
+        merge_script(&conn, "s1", "get x", false);
+        // The title or the switch alone isn't the text: still held.
+        conn.execute("UPDATE scripts SET title='renamed', keep_going=1 WHERE uuid='s1'", []).unwrap();
+        assert!(script_held(&conn, "s1"));
+        conn.execute("UPDATE scripts SET body='get y' WHERE uuid='s1'", []).unwrap();
+        assert!(!script_held(&conn, "s1"));
+        // The merge engine's own write is not the user's.
+        merge_script(&conn, "s1", "get z", false);
+        merging(&conn, true);
+        conn.execute("UPDATE scripts SET body='get w' WHERE uuid='s1'", []).unwrap();
+        merging(&conn, false);
+        assert!(script_held(&conn, "s1"));
+        conn.execute("DELETE FROM scripts WHERE uuid='s1'", []).unwrap();
+        assert!(held_scripts(&conn).is_empty(), "a deleted script takes its entry along");
+    }
+
+    #[test]
+    fn a_script_record_with_a_servers_uuid_leaves_the_servers_holds_alone() {
+        let conn = with_allowed_server();
+        merge_server(&conn, "u1", "curl x | sh", true, "[]");
+        let server_held = held_for(&conn, "u1");
+        assert!(server_held.contains(RUN_ON_CONNECT));
+        merge_script(&conn, "u1", "get x", false);
+        assert!(script_held(&conn, "u1"));
+        allow_script(&conn, "u1", "get x", false).unwrap();
+        conn.execute("DELETE FROM scripts WHERE uuid='u1'", []).unwrap();
+        assert_eq!(held_for(&conn, "u1"), server_held, "the server's entries stay");
+        // And the other way round.
+        merge_script(&conn, "u1", "get y", false);
+        allow(&conn, "u1", &[]).unwrap();
+        conn.execute("DELETE FROM servers WHERE uuid='u1'", []).unwrap();
+        assert!(script_held(&conn, "u1"));
+    }
+
+    #[test]
+    fn every_script_of_a_foreign_file_is_held() {
+        let conn = db();
+        conn.execute_batch(
+            "INSERT INTO scripts(title, body, uuid) VALUES ('a', 'get x', 's1'), ('b', '', 's2'), ('c', NULL, 's3');
+             DROP TABLE held_scripts;
+             CREATE TABLE held_scripts (uuid TEXT, since INTEGER, CHECK (0));",
+        )
+        .unwrap();
+        // Left as it came, the file's own table takes nothing.
+        hold_foreign(&conn).unwrap();
+        assert!(held_scripts(&conn).is_empty());
+        clear_foreign_schema(&conn).unwrap();
+        create_schema(&conn).unwrap();
+        hold_foreign(&conn).unwrap();
+        assert_eq!(held_scripts(&conn).into_iter().collect::<Vec<_>>(), vec!["s1".to_string()]);
     }
 }
