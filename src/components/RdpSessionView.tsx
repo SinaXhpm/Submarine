@@ -10,7 +10,7 @@ import { readUseSshAgent } from "../util/sshAgent";
 import { IS_MOBILE, IS_WINDOWS } from "../util/platform";
 import { formatBytes, type LinkStats } from "../util/screenLink";
 import {
-  RDP_BUILTIN_EXPERIMENTAL, RDP_NO_NLA_PREFIX, RDP_PRESETS, describeRdpOptions, pinRdpAddress, rdpGraphics, rdpNeedsReconnect, rdpShare, readRdpOptions, writeRdpOptions,
+  RDP_BUILTIN_EXPERIMENTAL, RDP_CARD_IN_TAB_PREFIX, RDP_NO_NLA_PREFIX, RDP_PRESETS, describeRdpOptions, pinRdpAddress, rdpGraphics, rdpNeedsReconnect, rdpShare, readRdpOptions, writeRdpOptions,
   type RdpOptions,
 } from "../util/rdpOptions";
 import { type PasteKeys, ServerCopyWatch, type WatchState, clipboardMark, pasteKeysOf, readLocalClipboard, takeServerCopy } from "../util/rdpClipboard";
@@ -250,7 +250,16 @@ export default function RdpSessionView({ session, displayName, onClose, onStatus
     }
     const options = readRdpOptions(session.serverUuid);
     setUsedOptions(describeRdpOptions(options));
-    invoke("initiate_rdp", { sessionId: session.id, serverId: session.serverId, useSshAgent: readUseSshAgent(), options }).catch(failed);
+    invoke("initiate_rdp", { sessionId: session.id, serverId: session.serverId, useSshAgent: readUseSshAgent(), options }).catch((e) => {
+      // A network card is chosen for the server: the RDP app can't be told
+      // which card to use, so this tab opens it with its own client.
+      if (String(e).startsWith(RDP_CARD_IN_TAB_PREFIX)) {
+        pushLog({ msg: String(e), type: "info" });
+        setBuiltin(true);
+        return;
+      }
+      failed(e);
+    });
   }, [builtin, session.id, session.serverId, session.serverUuid, pushLog, t, watch]);
 
   // Listen first, then connect: a result that comes back at once must find

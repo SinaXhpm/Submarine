@@ -1221,8 +1221,9 @@ fn parse_dos_line(line: &str) -> Option<Entry> {
 // Getting there
 // ---------------------------------------------------------------------------
 
-/// A `Dial` straight to the server.
-pub fn dial_direct(host: &str) -> Dial {
+/// A `Dial` straight to the server, by the network card chosen for it, if
+/// any (netcard.rs): the data connections as well.
+pub fn dial_direct(host: &str, card: Option<crate::netcard::Found>) -> Dial {
     let host = host.trim().to_string();
     // The address the first connection (the control one) reached. The ones
     // after it go there too, not to a new lookup of the name: a name with
@@ -1231,15 +1232,16 @@ pub fn dial_direct(host: &str) -> Dial {
     // point it at a port on the user's own network.
     let reached: Arc<std::sync::Mutex<Option<std::net::IpAddr>>> = Arc::default();
     Arc::new(move |port| {
-        let (host, reached) = (host.clone(), Arc::clone(&reached));
+        let (host, reached, card) = (host.clone(), Arc::clone(&reached), card.clone());
         Box::pin(async move {
             let address = crate::telnet::address(&host, port);
             let known = *reached.lock().unwrap_or_else(|e| e.into_inner());
             let connect = async {
-                match known {
-                    Some(ip) => tokio::net::TcpStream::connect((ip, port)).await,
+                match (known, &card) {
+                    (Some(ip), Some(card)) => crate::netcard::connect(std::net::SocketAddr::new(ip, port), card).await,
+                    (Some(ip), None) => tokio::net::TcpStream::connect((ip, port)).await,
                     // Each of the name's addresses in turn, as SSH and telnet do.
-                    None => crate::dial::connect((host.as_str(), port)).await,
+                    (None, card) => crate::dial::connect_via(&host, port, card.as_ref()).await,
                 }
             };
             let sock = match tokio::time::timeout(CONNECT_TIME, connect).await {
@@ -1339,14 +1341,15 @@ impl ProxyKind {
 }
 
 /// A `Dial` through `proxy`: a connection to it for each connection to the
-/// server, the data connections as well.
-pub fn dial_proxy(proxy: Proxy, host: &str) -> Dial {
+/// server, the data connections as well; by the network card chosen for the
+/// server, if any (netcard.rs).
+pub fn dial_proxy(proxy: Proxy, host: &str, card: Option<crate::netcard::Found>) -> Dial {
     let host = host.trim().to_string();
     Arc::new(move |port| {
-        let (proxy, host) = (proxy.clone(), host.clone());
+        let (proxy, host, card) = (proxy.clone(), host.clone(), card.clone());
         Box::pin(async move {
             let address = crate::telnet::address(&host, port);
-            let sock = match tokio::time::timeout(CONNECT_TIME, through(&proxy, &host, port)).await {
+            let sock = match tokio::time::timeout(CONNECT_TIME, through(&proxy, &host, port, card.as_ref())).await {
                 Ok(Ok(s)) => s,
                 Ok(Err(e)) => return Err(format!("Couldn't reach {address} through {}: {e}", proxy.describe())),
                 Err(_) => return Err(format!("Couldn't reach {address} through {}: no answer within 15 seconds", proxy.describe())),
@@ -1360,9 +1363,9 @@ pub fn dial_proxy(proxy: Proxy, host: &str) -> Dial {
 
 /// A connection to `proxy`, asked to go on to `host:port`. The proxy's name
 /// is looked up as any host's is (not with the blocking lookup of
-/// `Socks5Stream::connect`).
-async fn through(proxy: &Proxy, host: &str, port: u16) -> Result<tokio::net::TcpStream, String> {
-    let mut tcp = tokio::net::TcpStream::connect((proxy.host.as_str(), proxy.port)).await.map_err(|e| e.to_string())?;
+/// `Socks5Stream::connect`), and its addresses tried as `dial` tries them.
+async fn through(proxy: &Proxy, host: &str, port: u16, card: Option<&crate::netcard::Found>) -> Result<tokio::net::TcpStream, String> {
+    let mut tcp = crate::dial::connect_via(&proxy.host, proxy.port, card).await.map_err(|e| e.to_string())?;
     match proxy.kind {
         ProxyKind::Socks5 => tokio_socks::tcp::Socks5Stream::connect_with_socket(tcp, (host, port))
             .await

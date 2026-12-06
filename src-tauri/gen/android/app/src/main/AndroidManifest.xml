@@ -1,6 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
+    <!--
+        ACCESS_NETWORK_STATE: the networks this device has (Wi-Fi, mobile
+        data, a VPN), for a server set to use one of them (SubmarinePlugin
+        "networks"). A normal permission: nothing is asked.
+    -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
     <!--
         Foreground service permissions — required so open connections stay

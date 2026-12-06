@@ -70,9 +70,11 @@ base64 = "0.22"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tokio = { version = "1", features = ["full"] }
-# TCP-level keepalive on the SSH transport sockets (poor-network resilience).
-# Already in the tree transitively via tokio — a direct dep adds no new crates.
-socket2 = "0.6"
+# TCP-level keepalive on the SSH transport sockets (poor-network resilience),
+# and a server's network card (netcard.rs: SO_BINDTODEVICE, IP_BOUND_IF).
+# Already in the tree transitively via tokio, with "all" — a direct dep adds no
+# new crates.
+socket2 = { version = "0.6", features = ["all"] }
 rusqlite = { version = "0.40", features = ["bundled", "backup", "serialize", "functions"] }
 argon2 = "0.6"
 aes-gcm = "0.11"
@@ -222,7 +224,8 @@ gdk = "0.18"
 # gateway's pipe (gateway/ipc.rs): an access list for this user alone, the
 # process on the pipe's other end, its program file and what started it.
 # And the clipboard as a list of files, for the built-in RDP client's file
-# copy (file_clipboard.rs).
+# copy (file_clipboard.rs). And the network adapters, for a server's network
+# card, and IP_UNICAST_IF, which ties a connection to one (netcard.rs).
 # ---------------------------------------------------------------------------
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
@@ -231,6 +234,9 @@ windows = { version = "0.62", features = [
     "Security_Cryptography",
     "Storage_Streams",
     "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
@@ -261,8 +267,10 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSPasteboard"] }
 
 # The room left on a disk, before the server's copied files come over
-# (rdp_files.rs).
-[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+# (rdp_files.rs); the network interfaces, for a server's network card, and on
+# Android the lookup on one network (netcard.rs). Already in the tree through
+# tokio.
+[target.'cfg(any(target_os = "macos", target_os = "linux", target_os = "android", target_os = "ios"))'.dependencies]
 libc = "0.2"
 
 # iOS: winscard (through IronRDP's sspi) turns on flate2's C zlib, and Xcode

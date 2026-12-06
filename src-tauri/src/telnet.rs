@@ -359,12 +359,19 @@ pub fn address(host: &str, port: u16) -> String {
     }
 }
 
-/// Straight to the server, as the telnet client would.
-pub async fn connect_direct(host: &str, port: u16) -> Result<Box<dyn Duplex>, String> {
-    let connect = crate::dial::connect((host.trim(), port));
+/// Straight to the server, as the telnet client would; by the network card
+/// chosen for it, if any (netcard.rs).
+pub async fn connect_direct(host: &str, port: u16, card: Option<&crate::netcard::Found>) -> Result<Box<dyn Duplex>, String> {
+    let connect = crate::dial::connect_via(host.trim(), port, card);
     let sock = match tokio::time::timeout(std::time::Duration::from_secs(15), connect).await {
         Ok(Ok(s)) => s,
-        Ok(Err(e)) => return Err(format!("Couldn't reach {}: {e}", address(host, port))),
+        Ok(Err(e)) => {
+            let reason = format!("Couldn't reach {}: {e}", address(host, port));
+            return Err(match card {
+                Some(c) => format!("{reason} (by the network card {})", c.card.name),
+                None => reason,
+            });
+        }
         Err(_) => return Err(format!("{} didn't answer within 15 seconds", address(host, port))),
     };
     crate::tunnel::apply_tunnel_sockopts(&sock);

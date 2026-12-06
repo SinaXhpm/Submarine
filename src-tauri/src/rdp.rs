@@ -184,6 +184,15 @@ pub fn pins_address(shared_profile: bool, shared_for: &str) -> bool {
     !shared_profile || shared_for.is_empty()
 }
 
+/// Why an RDP server with a network card chosen (netcard.rs) doesn't open
+/// in the RDP app when it's reached straight: the app can't be told which
+/// card to use, so the tab opens it in the built-in client instead
+/// (RdpSessionView knows the refusal by `RDP_CARD_IN_TAB_PREFIX`). Through an
+/// SSH server the RDP app is fine: it connects to the forward here, and the
+/// connection to the SSH server goes by the card.
+pub const CARD_OPENS_IN_TAB: &str =
+    "This server has a network card chosen, and the RDP app can't be told which card to use: it opens in this tab instead.";
+
 /// What the tab's log says when `moved` turned the options off.
 pub fn moved_note(shared_for: &str, target: &str) -> String {
     format!("This server's address changed from {shared_for} to {target}: what this device shared with it (files, clipboard, logging in without NLA) stays off until you allow it for the new address.")
@@ -941,6 +950,16 @@ mod tests {
         assert!(remmina_file("h:1", "", &RdpOptions { drives: true, ..full.clone() }, Some(Path::new(r"\\nas\tom"))).contains(r"sharefolder=\\\\nas\\tom"));
         assert_eq!(freerdp_args("h:1", r"CORP\alice", &full), vec!["/v:h:1", r"/u:CORP\alice", "+f", "/clipboard"]);
         assert_eq!(freerdp_args("h:1", " ", &window), vec!["/v:h:1", "/size:1024x700", "-clipboard", "+drives"], "no /u: without a user");
+    }
+
+    #[test]
+    fn the_tab_knows_a_card_sends_the_server_to_its_own_client() {
+        let ts = include_str!("../../src/util/rdpOptions.ts");
+        let prefix = CARD_OPENS_IN_TAB.split(',').next().unwrap();
+        assert!(
+            ts.contains(&format!("\"{prefix}\"")),
+            "src/util/rdpOptions.ts: RDP_CARD_IN_TAB_PREFIX must be {prefix:?}, the start of CARD_OPENS_IN_TAB"
+        );
     }
 
     #[test]
