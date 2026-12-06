@@ -1,7 +1,7 @@
 //! The app's own Android plugin (gen/android/.../SubmarinePlugin.kt): profile
 //! export through the system's "Save to" picker, the "Block screenshots"
-//! switch, quick unlock, and the keep-alive service while a connection is
-//! open. Only Rust reaches it. The plugin has no permissions in the
+//! switch, quick unlock, the keep-alive service while a connection is open,
+//! and the networks a server's connections may leave by. Only Rust reaches it. The plugin has no permissions in the
 //! capabilities, and Tauri refuses a plugin command without one, so the page
 //! can't call it directly.
 
@@ -19,6 +19,12 @@ pub fn init() -> TauriPlugin<Wry> {
         .setup(|app, api| {
             let handle = api.register_android_plugin("com.submarine.app", "SubmarinePlugin")?;
             app.manage(Bridge(handle));
+            // A server's network card is looked for wherever it connects from.
+            let app = app.clone();
+            crate::netcard::set_android_lister(Box::new(move || {
+                let app = app.clone();
+                Box::pin(async move { networks(&app).await })
+            }));
             Ok(())
         })
         .build()
@@ -175,6 +181,20 @@ pub async fn hardware_keyboard(app: &AppHandle) -> Result<bool, String> {
         .await
         .map(|r| r.attached)
         .map_err(|e| e.to_string())
+}
+
+#[derive(Deserialize)]
+struct Networks {
+    networks: Vec<crate::netcard::AndroidNet>,
+}
+
+/// The networks Android has now, as ConnectivityManager lists them (netcard.rs).
+pub async fn networks(app: &AppHandle) -> Result<Vec<crate::netcard::AndroidNet>, String> {
+    bridge(app)?
+        .run_mobile_plugin_async::<Networks>("networks", ())
+        .await
+        .map(|r| r.networks)
+        .map_err(|e| format!("Couldn't list the networks: {e}"))
 }
 
 /// A call for quick unlock (quick_unlock.rs): the Keystore key behind

@@ -157,6 +157,12 @@ export function rdpPresetOf(o: RdpOptions): RdpPreset | null {
  *  (a Rust test checks it). */
 export const RDP_NO_NLA_PREFIX = "This server doesn't use NLA";
 
+/** How the backend's refusal to hand a server with a network card chosen
+ *  (util/networkCards) to the RDP app starts: the app can't be told which card
+ *  to use, so the tab opens it in the built-in client. Kept equal to the start
+ *  of `rdp::CARD_OPENS_IN_TAB` (a Rust test checks it). */
+export const RDP_CARD_IN_TAB_PREFIX = "This server has a network card chosen";
+
 /** What the tab and the form say about the built-in client. */
 export const RDP_BUILTIN_EXPERIMENTAL =
   tk("Experimental: the built-in RDP client is built from an IronRDP commit, not an official IronRDP release, and may be unstable.");

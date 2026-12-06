@@ -13,6 +13,7 @@ import { DEFAULT_SESSION_KEEP } from "../util/sessionKeep";
 import { SwitchRow } from "./FormRows";
 import { RdpShareFields, RdpSpeedFields } from "./RdpOptionFields";
 import { VncSpeedFields } from "./VncOptionFields";
+import { NetworkCardField } from "./NetworkCardField";
 import { DEFAULT_VNC_OPTIONS, normalizeVncOptions, type VncOptions } from "../util/vncOptions";
 import { IS_MOBILE, IS_WINDOWS } from "../util/platform";
 import { TAG_COLOURS, customTagColour, pickerValue } from "../util/tagColours";
@@ -958,28 +959,49 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
               </select>
             </div>
 
+            {/* The network card its connections leave by: this device's own
+                (util/networkCards), not synced. */}
+            <NetworkCardField
+              open={isOpen}
+              value={newNode.networkCard ?? null}
+              onChange={(networkCard) => setNewNode({ ...newNode, networkCard })}
+              via={!!newNode.jumpHostId}
+            />
+
             {/* RDP options: this device's own (util/rdpOptions), not synced. */}
             {isRdp && (() => {
               const o: RdpOptions = newNode.rdpOptions || DEFAULT_RDP_OPTIONS;
               const set = (patch: Partial<RdpOptions>) => setNewNode({ ...newNode, rdpOptions: { ...o, ...patch } });
               const size = `${o.width}x${o.height}`;
               const known = RDP_WINDOW_SIZES.some(([w, h]) => w === o.width && h === o.height);
-              const builtin = IS_MOBILE || o.app === "builtin";
+              // A network card chosen, straight: the RDP app can't be told which
+              // card to use, so the tab opens it (rdp::CARD_OPENS_IN_TAB). The
+              // device's own choice is kept for when the card goes.
+              const cardTab = !!newNode.networkCard && !newNode.jumpHostId;
+              const builtin = IS_MOBILE || o.app === "builtin" || cardTab;
               return (
                 <div className="space-y-3 pt-1">
                   {/* A phone has only the built-in client (offered in the tab). */}
                   {!IS_MOBILE && (
-                    <div className="flex justify-between items-center gap-3">
-                      <label className="text-[11px] font-bold text-zinc-400 shrink-0">{t("Open in")}</label>
-                      <select
-                        aria-label={t("Open in")}
-                        className="flex-1 min-w-0 h-9 bg-shade-1a1a1e rounded-lg px-3 text-[12px] text-zinc-300 border border-white/10 outline-none focus:border-primary/50 focus:bg-shade-232328 transition-all shadow-inner"
-                        value={o.app}
-                        onChange={(e) => set({ app: e.target.value === "builtin" ? "builtin" : "system" })}
-                      >
-                        <option value="system" className="bg-shade-1a1a1e">{t("This computer's RDP app")}</option>
-                        <option value="builtin" className="bg-shade-1a1a1e">{t("Submarine's tab (experimental)")}</option>
-                      </select>
+                    <div className="space-y-1">
+                      <div className="flex justify-between items-center gap-3">
+                        <label className="text-[11px] font-bold text-zinc-400 shrink-0">{t("Open in")}</label>
+                        <select
+                          aria-label={t("Open in")}
+                          className="flex-1 min-w-0 h-9 bg-shade-1a1a1e rounded-lg px-3 text-[12px] text-zinc-300 border border-white/10 outline-none focus:border-primary/50 focus:bg-shade-232328 transition-all shadow-inner disabled:opacity-60"
+                          value={cardTab ? "builtin" : o.app}
+                          disabled={cardTab}
+                          onChange={(e) => set({ app: e.target.value === "builtin" ? "builtin" : "system" })}
+                        >
+                          <option value="system" className="bg-shade-1a1a1e">{t("This computer's RDP app")}</option>
+                          <option value="builtin" className="bg-shade-1a1a1e">{t("Submarine's tab (experimental)")}</option>
+                        </select>
+                      </div>
+                      {cardTab && (
+                        <p className="text-[10.5px] text-zinc-500 leading-snug ml-1">
+                          {t("With a network card chosen, it opens in Submarine's tab: the RDP app can't be told which card to use.")}
+                        </p>
+                      )}
                     </div>
                   )}
                   {builtin ? (<>

@@ -43,6 +43,7 @@ import { USE_SSH_CONFIG_KEY, readUseSshConfig } from "./util/sshConfig";
 import { UPDATE_BETA_KEY, readUpdateBeta } from "./util/updateChannel";
 import { DEFAULT_RDP_OPTIONS, forgetRdpOptions, readRdpOptions, writeRdpOptions } from "./util/rdpOptions";
 import { DEFAULT_VNC_OPTIONS, forgetVncOptions, readVncOptions, writeVncOptions } from "./util/vncOptions";
+import { readServerNetworkCard, writeServerNetworkCard, type NetworkCardChoice } from "./util/networkCards";
 import { Sidebar } from "./components/Sidebar";
 import { OpenServerMenu } from "./components/OpenServerMenu";
 import { APP_SHORTCUTS, matchShortcut } from "./util/shortcuts";
@@ -468,6 +469,9 @@ function DesktopApp() {
     logChoice: "default",
     // A VNC server's speed and quality on this device (util/vncOptions).
     vncOptions: { ...DEFAULT_VNC_OPTIONS },
+    // The network card its connections leave by on this device; null is
+    // Automatic (util/networkCards).
+    networkCard: null as NetworkCardChoice | null,
     name: "", host: "", port: 22, username: "", password: "",
     // "custom_pass" picked as default because most users adding a new
     // server have a password in hand; the vault option is mainly useful
@@ -1655,6 +1659,7 @@ function DesktopApp() {
       sessionKeep: readSessionKeep(server.uuid),
       logChoice: readServerLogChoice(server.uuid),
       vncOptions: readVncOptions(server.uuid),
+      networkCard: await readServerNetworkCard(server.id).catch(() => null),
       name: server.name || "",
       host: server.host || "",
       port: server.port || 22,
@@ -4192,6 +4197,12 @@ function DesktopApp() {
               await invoke("set_server_run_on_connect", { id: savedId, value: newNode.runOnConnect || "", every: !!newNode.runOnConnectEvery, persist: false });
             } catch (e) {
               addLog(`SAVE_RUN_ON_CONNECT_FAILED: ${e}`, "error");
+            }
+            // The network card on this device (kept apart from the synced row).
+            try {
+              await writeServerNetworkCard(savedId, newNode.networkCard ?? null, false);
+            } catch (e) {
+              addLog(`SAVE_NETWORK_CARD_FAILED: ${e}`, "error");
             }
             // ProxyJump target — same separate-write pattern. Empty string
             // means "no jump host" → store NULL.

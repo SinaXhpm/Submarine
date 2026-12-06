@@ -37,14 +37,33 @@ pub async fn connect<A: ToSocketAddrs>(addr: A) -> io::Result<TcpStream> {
     race(in_turns(found), NEXT_AFTER, TcpStream::connect).await
 }
 
-/// A connection through the SOCKS5 proxy at `proxy` ("host:port"), whose
-/// name is reached as [`connect`] reaches one. (`Socks5Stream::connect` looks
-/// the name up with a blocking call and tries its addresses one by one.)
+/// Connect to `host` on `port` as [`connect`] does, leaving by `card` when
+/// one is given (a server's network card, netcard.rs): only the addresses of
+/// a family the card has are tried, and on Android the name is looked up on
+/// the card's network.
+pub async fn connect_via(host: &str, port: u16, card: Option<&crate::netcard::Found>) -> io::Result<TcpStream> {
+    let Some(card) = card else { return connect((host, port)).await };
+    let found = crate::netcard::lookup(card, host, port).await?;
+    let found = crate::netcard::reachable(card, found)?;
+    let card = card.clone();
+    race(in_turns(found), NEXT_AFTER, move |a| {
+        let card = card.clone();
+        async move { crate::netcard::connect(a, &card).await }
+    })
+    .await
+}
+
+/// A connection through the SOCKS5 proxy at `proxy_host:proxy_port`, whose
+/// name is reached as [`connect_via`] reaches one, by `card` when given.
+/// (`Socks5Stream::connect` looks the name up with a blocking call and tries
+/// its addresses one by one.)
 pub async fn socks5<'t>(
-    proxy: &str,
+    proxy_host: &str,
+    proxy_port: u16,
     target: impl tokio_socks::IntoTargetAddr<'t>,
+    card: Option<&crate::netcard::Found>,
 ) -> Result<tokio_socks::tcp::Socks5Stream<TcpStream>, tokio_socks::Error> {
-    let socket = connect(proxy).await?;
+    let socket = connect_via(proxy_host, proxy_port, card).await?;
     tokio_socks::tcp::Socks5Stream::connect_with_socket(socket, target).await
 }
 
@@ -279,6 +298,22 @@ mod tests {
         assert_eq!(conn.peer_addr().unwrap(), SocketAddr::from(([127, 0, 0, 1], port)));
         let by_text = connect(format!("127.0.0.1:{port}")).await.unwrap();
         assert_eq!(by_text.peer_addr().unwrap().port(), port);
+    }
+
+    /// Through a network card, only the name's addresses of the card's
+    /// families are tried: `localhost` is `::1` and `127.0.0.1`, and a card
+    /// with only an IPv6 address finds no way to an IPv4-only server.
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn through_a_card_only_its_families_are_tried() {
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        let v4 = crate::netcard::test_card(&["127.0.0.2"]);
+        let conn = tokio::time::timeout(Duration::from_secs(10), connect_via("localhost", port, Some(&v4))).await.unwrap().unwrap();
+        assert_eq!(conn.peer_addr().unwrap(), SocketAddr::from(([127, 0, 0, 1], port)));
+        let v6 = crate::netcard::test_card(&["2001:db8::1"]);
+        let e = tokio::time::timeout(Duration::from_secs(10), connect_via("127.0.0.1", port, Some(&v6))).await.unwrap().unwrap_err();
+        assert_eq!(e.to_string(), "the network card Test card has no IPv4 address, and the server has only IPv4 ones");
     }
     /// A pretend HTTP proxy at the other end of a pipe: reads the CONNECT
     /// request, then sends `answer` in one write and hangs up. Gives what
