@@ -31,9 +31,11 @@ export function parseOsc52(data: string): string {
 // lets the page write only after one.
 const writeClipboard = (text: string) => invoke("clipboard_write_text", { text });
 
-// One write at a time, and of what waits only the newest: a program that keeps
-// copying, or a server that sends the sequence in a loop, can't pile up writes
-// to the clipboard.
+// One write at a time, at most one in COPY_GAP_MS, and of what waits only the
+// newest: a program that keeps copying, or a server that sends the sequence in
+// a loop, can't pile up writes or fill the system's clipboard history. A copy
+// goes out at once when none went out just before.
+export const COPY_GAP_MS = 250;
 let writing = false;
 let waiting: string | null = null;
 
@@ -45,14 +47,17 @@ export function copyFromServer(text: string, write: (text: string) => Promise<un
     return;
   }
   writing = true;
+  const started = Date.now();
   Promise.resolve()
     .then(() => write(text))
     .catch(() => {})
     .finally(() => {
-      writing = false;
-      const next = waiting;
-      waiting = null;
-      if (next !== null) copyFromServer(next, write);
+      setTimeout(() => {
+        writing = false;
+        const next = waiting;
+        waiting = null;
+        if (next !== null) copyFromServer(next, write);
+      }, Math.max(0, COPY_GAP_MS - (Date.now() - started)));
     });
 }
 
