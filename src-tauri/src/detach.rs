@@ -248,6 +248,8 @@ pub async fn detach_focus(app: AppHandle, label: String) -> Result<bool, String>
     let Some(window) = app.get_webview_window(&label) else {
         return Ok(false);
     };
+    // A phone or tablet has no minimized windows (nor `unminimize`).
+    #[cfg(desktop)]
     if window.is_minimized().unwrap_or(false) {
         let _ = window.unminimize();
     }
