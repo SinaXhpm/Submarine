@@ -34,6 +34,7 @@ import { parseOsc1337, parseOsc7, type ShellFolder } from '../util/shellFolder';
 import { titleReporter, type TitleReporter } from '../util/terminalTitle';
 import { tn, useT } from '../i18n';
 import { readClipboardText, copyText } from '../util/clipboard';
+import { parseOsc52 } from '../util/osc52';
 import { exportTerminal, holdTerminalOutput, isLeaving, markLeaving, releaseTerminalOutput, takeArrival, type TermSnapshot } from '../util/detach';
 
 // Does the recent remote OUTPUT look like a no-echo password / passphrase
@@ -1182,6 +1183,13 @@ const TerminalView = ({
     };
     term.parser.registerOscHandler(7, (data) => { folder(parseOsc7(data)); return true; });
     term.parser.registerOscHandler(1337, (data) => folder(parseOsc1337(data)));
+    // Text a program copied (OSC 52), taken only from the terminal in use: one
+    // out of sight doesn't change the clipboard.
+    term.parser.registerOscHandler(52, (data) => {
+      const text = parseOsc52(data);
+      if (text && document.hasFocus() && document.activeElement === term.textarea) invoke('clipboard_write_text', { text }).catch(() => {});
+      return true;
+    });
     // The title a program sets itself (OSC 0/2, #391): xterm reads the
     // sequence; the parent shows the title on the tabs.
     const titles = titleReporter((title) => onTitleRef.current?.(terminalId, title));
