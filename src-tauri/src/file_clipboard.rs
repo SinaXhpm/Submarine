@@ -14,7 +14,9 @@ pub async fn read_text() -> Result<String, String> {
     tokio::task::spawn_blocking(win::read_text).await.map_err(|e| e.to_string())?
 }
 
-/// Puts `text` on this device's clipboard.
+/// Puts `text` on this device's clipboard. (Android writes its own through
+/// the app's plugin: lib.rs `clipboard_write_text`.)
+#[cfg(not(target_os = "android"))]
 pub async fn write_text(app: &tauri::AppHandle, text: String) -> Result<(), String> {
     #[cfg(windows)]
     {
