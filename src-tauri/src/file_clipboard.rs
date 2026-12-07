@@ -3,7 +3,8 @@
 //! server, and the server's files once they are here, for the user to paste.
 //! Windows (CF_HDROP), macOS (file URLs) and Linux (GTK: `text/uri-list` and
 //! GNOME's copied files). A phone has none.
-//! On Windows also its text, for a paste (lib.rs `clipboard_read_text`).
+//! On Windows also its text, for a paste (lib.rs `clipboard_read_text`), and
+//! on all three the text a program on the server copied (`clipboard_write_text`).
 
 use std::path::PathBuf;
 
@@ -11,6 +12,24 @@ use std::path::PathBuf;
 #[cfg(windows)]
 pub async fn read_text() -> Result<String, String> {
     tokio::task::spawn_blocking(win::read_text).await.map_err(|e| e.to_string())?
+}
+
+/// Puts `text` on this device's clipboard.
+pub async fn write_text(app: &tauri::AppHandle, text: String) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let _ = app;
+        tokio::task::spawn_blocking(move || win::write_text(&text)).await.map_err(|e| e.to_string())?
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        on_main_thread(app, platform::write_text(text)).await
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (app, text);
+        Err("Text can't be put on the clipboard here.".into())
+    }
 }
 
 /// The files on this device's clipboard; none when it holds something else.
@@ -134,6 +153,13 @@ mod platform {
             let _ = tx.send(if set { Ok(()) } else { Err("The clipboard didn't take the files.".into()) });
         }
     }
+
+    pub fn write_text(text: String) -> impl FnOnce(Sender<Result<(), String>>) + Send + 'static {
+        move |tx| {
+            gtk::Clipboard::get(&gdk::SELECTION_CLIPBOARD).set_text(&text);
+            let _ = tx.send(Ok(()));
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -142,7 +168,7 @@ mod platform {
     use objc2::rc::Retained;
     use objc2::runtime::ProtocolObject;
     use objc2::ClassType;
-    use objc2_app_kit::{NSPasteboard, NSPasteboardWriting};
+    use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString, NSPasteboardWriting};
     use objc2_foundation::{NSArray, NSString, NSURL};
     use tokio::sync::oneshot::Sender;
 
@@ -176,6 +202,16 @@ mod platform {
             board.clearContents();
             let written = board.writeObjects(&NSArray::from_slice(&objects));
             let _ = tx.send(if written { Ok(()) } else { Err("The clipboard didn't take the files.".into()) });
+        }
+    }
+
+    pub fn write_text(text: String) -> impl FnOnce(Sender<Result<(), String>>) + Send + 'static {
+        move |tx| {
+            let board = NSPasteboard::generalPasteboard();
+            board.clearContents();
+            // SAFETY: a constant of AppKit's.
+            let written = board.setString_forType(&NSString::from_str(&text), unsafe { NSPasteboardTypeString });
+            let _ = tx.send(if written { Ok(()) } else { Err("The clipboard didn't take the text.".into()) });
         }
     }
 }
@@ -270,6 +306,13 @@ mod win {
             set(preferred, &DROPEFFECT_COPY.to_le_bytes())?;
         }
         Ok(())
+    }
+
+    pub fn write_text(text: &str) -> Result<(), String> {
+        let _open = Open::new()?;
+        // SAFETY: the clipboard is open (`_open`).
+        unsafe { EmptyClipboard() }.map_err(|e| format!("The clipboard couldn't be emptied: {e}"))?;
+        set(CF_UNICODETEXT, &super::unicode_text(text))
     }
 
     /// `data` onto the open clipboard as `format`.
@@ -388,6 +431,13 @@ fn parse_unicode_text(data: &[u8]) -> String {
     String::from_utf16_lossy(&units[..end])
 }
 
+/// CF_UNICODETEXT's data for `text`: its UTF-16 with Windows' line breaks, as
+/// the webview's own copy has them, then a NUL.
+#[cfg(any(windows, test))]
+fn unicode_text(text: &str) -> Vec<u8> {
+    text.replace("\r\n", "\n").replace('\n', "\r\n").encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -412,6 +462,12 @@ mod tests {
         assert_eq!(parse_unicode_text(&open), "ab");
         assert_eq!(parse_unicode_text(&[]), "");
         assert_eq!(parse_unicode_text(&[0, 0, b'a', 0]), "");
+    }
+
+    #[test]
+    fn clipboard_text_reads_back_with_windows_line_breaks() {
+        assert_eq!(parse_unicode_text(&unicode_text("héllo ✓ 世界 🦀\nline 2\r\nline 3")), "héllo ✓ 世界 🦀\r\nline 2\r\nline 3");
+        assert_eq!(parse_unicode_text(&unicode_text("")), "");
     }
 
     #[test]
