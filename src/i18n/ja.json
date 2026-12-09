@@ -235,6 +235,7 @@
   "A picture codec of Windows servers. Used only if the server has it; if the picture looks wrong, turn it off.": "Windowsサーバーの画像コーデックです。サーバーが対応している場合にのみ使われます。画面がおかしい場合はオフにしてください。",
   "A program in this terminal links to:\n\n{link}\n\nIt opens in your browser, at {host}.": "このターミナル内のプログラムが次のリンクを示しています：\n\n{link}\n\nブラウザーで{host}が開きます。",
   "A program on the server can give its terminal a title, such as the folder you're in or the file you're editing. Tabs show it after their name. Off, they show only the name.": "サーバー上のプログラムは、ターミナルにタイトルを付けることができます（今いるフォルダーや編集中のファイルなど）。タブでは名前の後に表示されます。オフにすると、名前だけが表示されます。",
+  "A program on the server tried to copy to the clipboard. You can allow it in Settings, under Terminal configuration.": "サーバー上のプログラムがクリップボードにコピーしようとしました。設定の「ターミナル設定」で許可できます。",
   "A row at the bottom of the Servers page with the last 10 servers you connected to. The list is kept on this device only. Off, the list is deleted and no new one is kept.": "「サーバー」ページの下部に、最近接続した10台のサーバーを1行で表示します。一覧はこのデバイスにのみ保存されます。オフにすると、一覧は削除され、新しい一覧も保存されません。",
   "A quote isn't closed.": "引用符が閉じられていません。",
   "A script is running in this tab.": "このタブでスクリプトを実行中です。",

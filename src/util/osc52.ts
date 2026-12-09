@@ -15,11 +15,37 @@ export function readServerCopy(): boolean {
   }
 }
 
-/** The text in an OSC 52 sequence's data ("" for none). */
-export function parseOsc52(data: string): string {
+// Shown once on this device, the first time a program copies while Settings
+// doesn't let it, so someone who expects tmux or Vim to copy finds the switch.
+export const SERVER_COPY_HINT_KEY = "submarine-terminal-server-copy-hint";
+
+/** True the first time only, then never again on this device. */
+export function takeServerCopyHint(): boolean {
+  try {
+    if (localStorage.getItem(SERVER_COPY_HINT_KEY) !== null) return false;
+    localStorage.setItem(SERVER_COPY_HINT_KEY, "shown");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// The base64 part of an OSC 52 sequence's data ("" for none or a read).
+function osc52Base64(data: string): string {
   const at = data.indexOf(";");
   const base64 = at < 0 ? "" : data.slice(at + 1);
-  if (!base64 || base64 === "?") return "";
+  return base64 === "?" ? "" : base64;
+}
+
+/** Whether a program wants to copy something (a read doesn't), not decoded. */
+export function osc52Copies(data: string): boolean {
+  return osc52Base64(data) !== "";
+}
+
+/** The text in an OSC 52 sequence's data ("" for none). */
+export function parseOsc52(data: string): string {
+  const base64 = osc52Base64(data);
+  if (!base64) return "";
   try {
     return new TextDecoder().decode(Uint8Array.from(atob(base64), (c) => c.charCodeAt(0)));
   } catch {

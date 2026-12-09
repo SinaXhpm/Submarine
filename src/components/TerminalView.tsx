@@ -34,7 +34,7 @@ import { parseOsc1337, parseOsc7, type ShellFolder } from '../util/shellFolder';
 import { titleReporter, type TitleReporter } from '../util/terminalTitle';
 import { tn, useT } from '../i18n';
 import { readClipboardText, copyText } from '../util/clipboard';
-import { copyFromServer, parseOsc52, readServerCopy } from '../util/osc52';
+import { copyFromServer, osc52Copies, parseOsc52, readServerCopy, takeServerCopyHint } from '../util/osc52';
 import { exportTerminal, holdTerminalOutput, isLeaving, markLeaving, releaseTerminalOutput, takeArrival, type TermSnapshot } from '../util/detach';
 
 // Does the recent remote OUTPUT look like a no-echo password / passphrase
@@ -170,6 +170,8 @@ const PTY_SIZE_SETTLE_MS = 150;
 // output comes in. The backend hands it no more than it draws (Outflow in
 // ssh_manager.rs), so a flood waits there, bounded, not in this page.
 const DRAWN_REPORT_MS = 50;
+// How long a hint toast stays: long enough to read a sentence.
+const HINT_TOAST_MS = 8000;
 // The end of the output that the password-prompt check looks at.
 const PROMPT_TAIL = 2048;
 // xterm parses a write in one go and only looks at the clock (12 ms, then the
@@ -987,12 +989,13 @@ const TerminalView = ({
   // keeps the component self-contained without a global toast provider.
   // The colour scheme's background also fills the padding around xterm.
   const [termBg, setTermBg] = useState(() => readScheme().theme.background ?? '#09090b');
-  const [toast, setToast] = useState<{ msg: string; tone: "ok" | "err" } | null>(null);
+  // A toast given its own time (a hint to read) wraps instead of being cut.
+  const [toast, setToast] = useState<{ msg: string; tone: "ok" | "err" | "info"; long: boolean } | null>(null);
   const toastTimerRef = useRef<number | null>(null);
-  const notify = (msg: string, tone: "ok" | "err" = "ok") => {
-    setToast({ msg, tone });
+  const notify = (msg: string, tone: "ok" | "err" | "info" = "ok", ms?: number) => {
+    setToast({ msg, tone, long: ms !== undefined });
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => setToast(null), 1400);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), ms ?? 1400);
   };
 
   // A long press on a touch screen (see longPress): on text it selects the
@@ -1185,9 +1188,15 @@ const TerminalView = ({
     term.parser.registerOscHandler(1337, (data) => folder(parseOsc1337(data)));
     // Text a program copied (OSC 52), when Settings lets programs copy (off
     // unless turned on), and only from the terminal in use: one out of sight
-    // doesn't change the clipboard. A read gets no answer.
+    // doesn't change the clipboard. A read gets no answer. While Settings
+    // doesn't let programs copy, the first copy on this device says where to
+    // allow it (not on an iPhone or iPad, which have no such setting).
     term.parser.registerOscHandler(52, (data) => {
-      if (readServerCopy() && document.hasFocus() && document.activeElement === term.textarea) copyFromServer(parseOsc52(data));
+      if (!document.hasFocus() || document.activeElement !== term.textarea) return true;
+      if (readServerCopy()) copyFromServer(parseOsc52(data));
+      else if (!IS_IOS && osc52Copies(data) && takeServerCopyHint()) {
+        notify(t("A program on the server tried to copy to the clipboard. You can allow it in Settings, under Terminal configuration."), 'info', HINT_TOAST_MS);
+      }
       return true;
     });
     // The title a program sets itself (OSC 0/2, #391): xterm reads the
@@ -2977,12 +2986,15 @@ const TerminalView = ({
           Pointer-events off so a stray hover never blocks selection /
           right-click. */}
       {toast && (
-        <div className="absolute bottom-3 right-3 z-20 max-w-[calc(100%-1.5rem)] pointer-events-none">
+        <div className={`absolute bottom-3 right-3 z-20 pointer-events-none ${toast.long ? 'max-w-[min(28rem,calc(100%-1.5rem))]' : 'max-w-[calc(100%-1.5rem)]'}`}>
           <span
-            className={`block truncate px-2.5 py-1 rounded text-[11.5px] font-mono border ${
+            role={toast.long ? 'status' : undefined}
+            className={`block ${toast.long ? 'whitespace-normal leading-snug' : 'truncate'} px-2.5 py-1 rounded text-[11.5px] font-mono border ${
               toast.tone === 'err'
                 ? 'bg-rose-500/15 border-rose-500/30 text-rose-300'
-                : 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
+                : toast.tone === 'info'
+                  ? 'bg-zinc-900/95 border-white/10 text-zinc-200'
+                  : 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
             }`}
           >
             {toast.msg}

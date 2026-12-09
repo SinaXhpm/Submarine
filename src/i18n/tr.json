@@ -235,6 +235,7 @@
   "A picture codec of Windows servers. Used only if the server has it; if the picture looks wrong, turn it off.": "Windows sunucularına özgü bir görüntü kodeki. Yalnızca sunucuda varsa kullanılır; görüntü bozuk görünürse kapatın.",
   "A program in this terminal links to:\n\n{link}\n\nIt opens in your browser, at {host}.": "Bu terminaldeki bir program şuraya bağlantı veriyor:\n\n{link}\n\nTarayıcınızda, {host} adresinde açılır.",
   "A program on the server can give its terminal a title, such as the folder you're in or the file you're editing. Tabs show it after their name. Off, they show only the name.": "Sunucudaki bir program, terminaline bir başlık verebilir; örneğin bulunduğunuz klasör ya da düzenlediğiniz dosya. Sekmeler bunu adlarından sonra gösterir. Kapalıyken yalnızca adı gösterirler.",
+  "A program on the server tried to copy to the clipboard. You can allow it in Settings, under Terminal configuration.": "Sunucudaki bir program panoya kopyalamaya çalıştı. Buna Ayarlar'da, Terminal yapılandırması bölümünden izin verebilirsiniz.",
   "A row at the bottom of the Servers page with the last 10 servers you connected to. The list is kept on this device only. Off, the list is deleted and no new one is kept.": "Sunucular sayfasının altında, en son bağlandığınız 10 sunucuyu gösteren bir satır. Liste yalnızca bu cihazda tutulur. Kapalıyken liste silinir ve yenisi tutulmaz.",
   "A quote isn't closed.": "Bir tırnak işareti kapatılmamış.",
   "A script is running in this tab.": "Bu sekmede bir betik çalışıyor.",

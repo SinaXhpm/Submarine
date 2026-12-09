@@ -235,6 +235,7 @@
   "A picture codec of Windows servers. Used only if the server has it; if the picture looks wrong, turn it off.": "Windows 서버의 화면 코덱입니다. 서버가 지원할 때만 사용되며, 화면이 이상하면 끄세요.",
   "A program in this terminal links to:\n\n{link}\n\nIt opens in your browser, at {host}.": "이 터미널의 프로그램이 다음 링크를 표시했습니다:\n\n{link}\n\n브라우저에서 {host} 사이트가 열립니다.",
   "A program on the server can give its terminal a title, such as the folder you're in or the file you're editing. Tabs show it after their name. Off, they show only the name.": "서버의 프로그램은 터미널에 제목을 붙일 수 있습니다(지금 있는 폴더나 편집 중인 파일 등). 탭은 이름 뒤에 이 제목을 표시합니다. 끄면 이름만 표시합니다.",
+  "A program on the server tried to copy to the clipboard. You can allow it in Settings, under Terminal configuration.": "서버의 프로그램이 클립보드에 복사하려고 했습니다. 설정의 터미널 설정에서 허용할 수 있습니다.",
   "A row at the bottom of the Servers page with the last 10 servers you connected to. The list is kept on this device only. Off, the list is deleted and no new one is kept.": "서버 페이지 하단에 마지막으로 연결한 서버 10개를 한 줄로 표시합니다. 목록은 이 기기에만 저장됩니다. 끄면 목록이 삭제되고 새 목록도 저장되지 않습니다.",
   "A quote isn't closed.": "닫히지 않은 따옴표가 있습니다.",
   "A script is running in this tab.": "이 탭에서 스크립트가 실행 중입니다.",
