@@ -10,7 +10,11 @@
     <img alt="platforms" src="https://img.shields.io/badge/platform-windows%20%7C%20macos%20%7C%20linux%20%7C%20android%20%7C%20ios-blue" />
     <img alt="license" src="https://img.shields.io/badge/license-MIT-green" />
   </p>
-  <p><a href="https://submarine.sinaxhpm.com/">Website</a> · <a href="https://submarine.sinaxhpm.com/security/">How your data is protected</a> · <a href="https://submarine.sinaxhpm.com/privacy/">Privacy</a> · <a href="https://github.com/sinaxhpm/submarine/releases">Download</a> · <a href="https://apps.apple.com/app/id6825098521">App Store (iPhone, iPad)</a></p>
+  <p>
+    <a href="https://apps.apple.com/app/id6825098521"><img alt="Download on the App Store" src="docs/badges/app-store.svg" height="40" /></a>
+    <a href="https://apps.apple.com/app/id6825098521?platform=mac"><img alt="Download on the Mac App Store" src="docs/badges/mac-app-store.svg" height="40" /></a>
+  </p>
+  <p><a href="https://submarine.sinaxhpm.com/">Website</a> · <a href="https://submarine.sinaxhpm.com/security/">How your data is protected</a> · <a href="https://submarine.sinaxhpm.com/privacy/">Privacy</a> · <a href="https://github.com/sinaxhpm/submarine/releases">Download</a> · <a href="https://apps.apple.com/app/id6825098521">App Store (iPhone, iPad, Mac)</a></p>
 </div>
 
 ---
@@ -30,7 +34,7 @@
 - **Access for AI agents** — an agent on your computer, such as Claude Code, can work on your servers through Submarine over MCP: you approve each access, and it never gets a password, a key or the server's address
 - **Watch many servers at once** — split view for two sessions, a **Wall** pinboard for any terminals across hosts, and **broadcast input** to several sessions at once
 - **Works with your existing SSH setup** — reads `~/.ssh/config` (Include, Match, ProxyJump, ProxyCommand, IdentityFile, certificates), logs in with keys from **ssh-agent / Pageant / the Windows OpenSSH agent**, trusts your `known_hosts`
-- **Native and cross-platform** — Windows, macOS (one app for Apple Silicon and Intel), Linux (`.deb` / `.rpm` / Arch / AppImage) and Android, plus iPhone and iPad from the [App Store](https://apps.apple.com/app/id6825098521), and the same encrypted vault on all of them
+- **Native and cross-platform** — Windows, macOS (one app for Apple Silicon and Intel, also on the [Mac App Store](https://apps.apple.com/app/id6825098521?platform=mac)), Linux (`.deb` / `.rpm` / Arch / AppImage) and Android, plus iPhone and iPad from the [App Store](https://apps.apple.com/app/id6825098521), and the same encrypted vault on all of them
 - **Encrypted profiles** — Argon2id + AES-256-GCM on your device; open a profile with **Windows Hello** or an **Android fingerprint** if you turn that on
 - **Optional cloud sync** — records are encrypted before upload; use the hosted server, or [point Submarine at your own](#cloud-sync-optional)
 - **Import from anywhere** — PuTTY `.reg`, MobaXterm `.mxtsessions`, OpenSSH config and Submarine JSON exports
@@ -152,7 +156,7 @@ Most SSH clients feel like they were built a decade ago and never updated. Subma
 - **Fits the setup you already have.** Your `~/.ssh/config`, your agent, your `known_hosts`, your Teleport or OpenSSH certificates and ProxyJump / ProxyCommand hosts all work.
 - **Secure by default.** Saved servers are encrypted on disk. Cloud sync is optional and encrypts record contents before upload. Unencrypted protocols are labelled as such. See [Security and privacy](#security-and-privacy) for exactly what is and isn't protected.
 - **An AI assistant that asks first.** It is off until you add a provider, works at the permission level you choose for each server, shows every command it runs, and every file change it makes can be undone.
-- **Truly cross-platform.** Windows, macOS (Apple Silicon and Intel) and every major Linux distribution — `.deb`, `.rpm`, Arch package and AppImage — plus Android, and iPhone and iPad through the App Store.
+- **Truly cross-platform.** Windows, macOS (Apple Silicon and Intel) and every major Linux distribution — `.deb`, `.rpm`, Arch package and AppImage — plus Android, and iPhone, iPad and Mac through the App Store.
 
 ## Key Features
 
@@ -305,13 +309,14 @@ Pick a binary from the [latest release](https://github.com/sinaxhpm/submarine/re
 | Any Linux | `.AppImage` — `chmod +x` and double-click; a Flatpak can be built from `packaging/flatpak` |
 | Android 7.0+ | `.apk` — sideload, no Play Store required |
 | iPhone / iPad (iOS 15+) | the [App Store](https://apps.apple.com/app/id6825098521) (free) |
-| macOS signed by Apple, and iPhone / iPad betas | the beta on [TestFlight](https://testflight.apple.com/join/TmefAPrY) — install Apple's TestFlight app, then open the link; the Mac App Store version is with Apple's review |
+| macOS, signed by Apple | the [Mac App Store](https://apps.apple.com/app/id6825098521?platform=mac) (free) |
+| iPhone, iPad and Mac betas | the beta on [TestFlight](https://testflight.apple.com/join/TmefAPrY) — install Apple's TestFlight app, then open the link |
 
 The Windows `.exe` installs for the current user and needs no administrator rights; `/S` installs silently and `/D=<folder>` (last on the line) picks the folder. The `.msi` installs for all users.
 
 The profile list says when a newer version is out. To hear about betas too, turn on **Tell me about beta versions** in Settings → Updates.
 
-> The Windows build is **not code-signed**. Windows SmartScreen will prompt — click "More info → Run anyway". The macOS download isn't signed by Apple yet: macOS says the app is damaged until you move it to Applications and run `xattr -dr com.apple.quarantine /Applications/Submarine.app`, or take the TestFlight version, which Apple signs. The Android APK **is signed** with the author's key: `apksigner verify --print-certs` should show the certificate SHA-256 `e9e350dc9f8628bee461be3424c0c2b2180f00685cc380de80c86808ae669f1c`. Android sideloading needs "Install unknown apps" enabled for the installer source. Releases from v0.4.0-beta.1 on carry a `SHA256SUMS` file to check a download against.
+> The Windows build is **not code-signed**. Windows SmartScreen will prompt — click "More info → Run anyway". The macOS download here isn't signed by Apple: macOS says the app is damaged until you move it to Applications and run `xattr -dr com.apple.quarantine /Applications/Submarine.app`. The [Mac App Store](https://apps.apple.com/app/id6825098521?platform=mac) version is signed by Apple and opens without that step. The Android APK **is signed** with the author's key: `apksigner verify --print-certs` should show the certificate SHA-256 `e9e350dc9f8628bee461be3424c0c2b2180f00685cc380de80c86808ae669f1c`. Android sideloading needs "Install unknown apps" enabled for the installer source. Releases from v0.4.0-beta.1 on carry a `SHA256SUMS` file to check a download against.
 
 ### Portable mode (Windows)
 
