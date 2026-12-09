@@ -84,6 +84,10 @@ export interface ConfirmOptions {
   /** Hidden text the user can reveal inside the dialog (a secret command
    *  about to run): the message stays hidden until they ask to see it. */
   revealableText?: string;
+  /** Seconds the OK button stays off once the question shows, counted down
+   *  in its label: time to read before saying yes. Cancel works at once.
+   *  Use it with `safeDefault`: an off button can't take the focus. */
+  okDelaySeconds?: number;
 }
 
 type Resolver = (value: boolean) => void;
@@ -166,7 +170,7 @@ const UNSAVED_POINTER_GRACE_MS = 300;
 const sameConfirm = (a: ConfirmOptions, b: ConfirmOptions) =>
   a.title === b.title && a.message === b.message && a.okLabel === b.okLabel &&
   a.cancelLabel === b.cancelLabel && !!a.destructive === !!b.destructive &&
-  a.revealableText === b.revealableText;
+  a.revealableText === b.revealableText && a.okDelaySeconds === b.okDelaySeconds;
 
 // A dialog comes up under the pointer of the click that asked for it, so the
 // second click of a double-click lands on the dialog: beside it, or on one of
@@ -283,7 +287,28 @@ export const ConfirmProvider = ({ children }: { children: React.ReactNode }) => 
     return true;
   };
 
+  // The OK button's countdown (`okDelaySeconds`), from when the question
+  // shows: it may wait in line behind another one first. The time it ends
+  // is a ref, so the Enter handler below reads it fresh.
+  const okReadyAtRef = useRef(0);
+  const [okWait, setOkWait] = useState(0);
+  useLayoutEffect(() => {
+    const delay = state?.opts.okDelaySeconds ?? 0;
+    okReadyAtRef.current = performance.now() + delay * 1000;
+    setOkWait(delay);
+    if (delay <= 0) return;
+    const tick = window.setInterval(() => {
+      const left = Math.max(0, Math.ceil((okReadyAtRef.current - performance.now()) / 1000));
+      setOkWait(left);
+      if (left === 0) window.clearInterval(tick);
+    }, 250);
+    return () => window.clearInterval(tick);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [state?.id]);
+
   const close = (value: boolean) => {
+    // No yes while the OK button still counts down, from Enter either.
+    if (value && performance.now() < okReadyAtRef.current) return;
     if (state && advance(state)) state.resolve(value);
   };
   const closeOverwrite = (choice: OverwriteChoice) => {
@@ -523,12 +548,14 @@ export const ConfirmProvider = ({ children }: { children: React.ReactNode }) => 
               </button>
               <button onClick={() => close(true)} ref={confirmOkRef}
                       data-default-focus={state.opts.safeDefault ? undefined : true}
-                      className={`px-3 h-10 sm:h-8 rounded text-[12px] font-semibold border ${
+                      disabled={okWait > 0}
+                      className={`px-3 h-10 sm:h-8 rounded text-[12px] font-semibold border tabular-nums disabled:opacity-50 disabled:cursor-not-allowed ${
                         state.opts.destructive
-                          ? "bg-rose-500/15 border-rose-500/40 text-rose-300 hover:bg-rose-500/25"
-                          : "bg-primary/15 border-primary/40 text-primary hover:bg-primary/25"
+                          ? "bg-rose-500/15 border-rose-500/40 text-rose-300 enabled:hover:bg-rose-500/25"
+                          : "bg-primary/15 border-primary/40 text-primary enabled:hover:bg-primary/25"
                       }`}>
                 {state.opts.okLabel || (state.opts.destructive ? t("Delete") : t("OK"))}
+                {okWait > 0 && ` (${okWait})`}
               </button>
             </div>
           </div>
