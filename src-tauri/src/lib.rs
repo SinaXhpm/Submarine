@@ -27995,7 +27995,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             ai::ai_store_notice, ai::ai_providers_list, ai::ai_provider_save, ai::ai_provider_delete,
             ai::ai_consent, ai::ai_consent_withdraw, ai::ai_provider_test, ai::ai_models, ai::ai_effort_levels,
-            ai::ai_chats_list, ai::ai_chat_create, ai::ai_chat_load, ai::ai_chat_settings, ai::ai_chat_rename,
+            ai::ai_chats_list, ai::ai_chat_create, ai::ai_chat_servers, ai::ai_chat_load, ai::ai_chat_settings, ai::ai_chat_rename,
             ai::ai_chat_delete, ai::ai_chats_delete_all, ai::ai_send, ai::ai_retry, ai::ai_stop, ai::ai_stop_session,
             ai::ai_last_chat, ai::ai_decide, ai::ai_level_get, ai::ai_level_set, ai::ai_always_list,
             ai::ai_always_remove, ai::ai_activity, ai::ai_terminal_replay, ai::ai_undo,

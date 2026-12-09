@@ -29,6 +29,8 @@ export interface LiveCall {
   started: number | null;
   /** The final record, once it is answered. */
   record: CallRecord | null;
+  /** In a chat with several servers: the server it is for (its uuid). */
+  server: string | null;
 }
 
 /** What the page keeps of a running command's output. */
@@ -49,6 +51,7 @@ export const fromRecord = (r: CallRecord): LiveCall => ({
   err: r.err ?? "",
   started: null,
   record: r,
+  server: r.server ?? null,
 });
 
 const HOW: Record<string, string> = {
@@ -92,9 +95,18 @@ interface Props {
   onUndo?: (actionId: number, path: string) => void;
   /** This change was undone: it can't be undone again. */
   undone?: boolean;
+  /** In a chat with several servers: the name of the server it is for. */
+  serverName?: string | null;
 }
 
-export const ToolCard = ({ call, live, canAlways, onDecide, onStop, onUndo, undone }: Props) => {
+/** Which server a call is for, in a chat with several. */
+const ServerMark = ({ name }: { name: string }) => (
+  <span title={`On ${name}`} className="shrink-0 max-w-[10rem] truncate text-[10.5px] px-1.5 py-0.5 rounded-full border border-sky-500/30 bg-sky-500/10 text-sky-200" dir="auto">
+    {name}
+  </span>
+);
+
+export const ToolCard = ({ call, live, canAlways, onDecide, onStop, onUndo, undone, serverName }: Props) => {
   const waiting = live && call.needs === "approval" && !call.how && !call.record;
   const running = live && !!call.how && !call.record;
   const r = call.record;
@@ -149,6 +161,7 @@ export const ToolCard = ({ call, live, canAlways, onDecide, onStop, onUndo, undo
       <div className="rounded-lg border border-white/5 bg-white/[0.02] text-[12px]">
         <button type="button" onClick={() => setOpen((o) => !o)} className="w-full flex items-center gap-2 px-2.5 py-3 sm:py-1.5 text-left text-zinc-400 hover:text-zinc-200">
           <Icon size={13} className="shrink-0" />
+          {serverName && <ServerMark name={serverName} />}
           <span className="truncate font-mono text-[11.5px]" dir="ltr"><ExactSegments segs={segments(r.summary || path)} /></span>
           {stateText && <span className="text-rose-300 shrink-0">· {stateText}</span>}
           <ChevronDown size={12} className={`ml-auto shrink-0 transition-transform ${open ? "" : "-rotate-90"}`} />
@@ -166,6 +179,7 @@ export const ToolCard = ({ call, live, canAlways, onDecide, onStop, onUndo, undo
       <div className="flex items-center gap-2 px-3 py-2 border-b border-white/5">
         <Icon size={14} className={red ? "text-rose-300" : "text-zinc-400"} />
         <span className="font-semibold text-zinc-200">{label}</span>
+        {serverName && <ServerMark name={serverName} />}
         {call.how && <span className="text-[10.5px] px-1.5 py-0.5 rounded bg-white/5 text-zinc-400">{HOW[call.how] ?? call.how}</span>}
         {stateText && <span className="text-[10.5px] px-1.5 py-0.5 rounded bg-rose-500/10 text-rose-300">{stateText}</span>}
         {isCommand && <span className="ml-auto text-[10.5px] text-zinc-500">timeout {Number(call.input.timeout_seconds ?? 60)} s</span>}

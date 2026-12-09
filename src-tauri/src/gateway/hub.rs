@@ -570,6 +570,7 @@ impl Hub {
                 red,
                 path: record.path.clone(),
                 preview: record.preview.clone(),
+                server: None,
             },
         );
         self.bump();

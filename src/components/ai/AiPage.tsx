@@ -23,8 +23,19 @@ const ago = (unix: number) => {
 /** The servers that `chats` belong to, as [uuid, name] pairs. */
 const serversOf = (chats: ChatSummary[]): [string, string][] => {
   const m = new Map<string, string>();
-  for (const c of chats) if (c.server_uuid) m.set(c.server_uuid, c.server_label ?? "Server");
+  for (const c of chats) {
+    if (c.server_uuid) m.set(c.server_uuid, c.server_label ?? "Server");
+    for (const s of c.servers ?? []) m.set(s.uuid, s.label);
+  }
   return [...m.entries()];
+};
+
+/** The servers a chat works with, for its line in the list. */
+const serverLine = (c: ChatSummary): string | null => {
+  if (c.server_label) return c.server_label;
+  const names = (c.servers ?? []).map((s) => s.label);
+  if (names.length === 0) return null;
+  return names.length <= 2 ? names.join(", ") : `${names.slice(0, 2).join(", ")} +${names.length - 2}`;
 };
 
 interface Props {
@@ -129,6 +140,8 @@ export const AiPage = ({ active, openSessions, serverNames }: Props) => {
       return;
     }
     try {
+      // A plain chat: servers picked in it make it one with several (free
+      // while it has no messages: nothing is read again).
       const c = await ai.createChat(null, null);
       switchTo(c.id);
       await reloadChats();
@@ -274,7 +287,7 @@ export const AiPage = ({ active, openSessions, serverNames }: Props) => {
                   <span className="text-[12.5px] text-zinc-100 truncate" dir="auto">{c.title}</span>
                 </div>
                 <div className="text-[10.5px] text-zinc-500 truncate flex items-center gap-1">
-                  {c.server_label ? <><Server size={10} /> {c.server_label} ·</> : null}
+                  {serverLine(c) ? <><Server size={10} className="shrink-0" /> <span className="truncate shrink-0 max-w-[60%]" dir="auto">{serverLine(c)}</span> ·</> : null}
                   {c.provider_name ?? "no provider"} · {c.model} · {ago(c.last_activity)}
                 </div>
               </button>

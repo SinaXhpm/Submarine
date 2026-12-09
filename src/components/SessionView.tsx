@@ -844,7 +844,7 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
   }, [activeTab, aiTermId]);
   const activeTabRef = useRef(activeTab);
   activeTabRef.current = activeTab;
-  const aiFeed = useMemo(() => createFeed(), []);
+  const aiFeed = useMemo(() => createFeed(session.serverUuid ?? null), [session.serverUuid]);
   // Known by session: a run of this server's chat on the AI page shows here too.
   useEffect(() => registerFeed(session.id, aiFeed), [session.id, aiFeed]);
   const [aiPending, setAiPending] = useState(0);

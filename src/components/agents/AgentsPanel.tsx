@@ -90,7 +90,7 @@ export const AgentsPanel = ({ active, servers, openSessions, serverNames, onOpen
             connection: c.connection,
             serverUuid: c.server_uuid,
             live: true,
-            call: { id: c.call_id, tool: c.tool, input: c.input, needs: "approval", reason: c.reason, red: c.red, path: c.path, preview: c.preview, how: null, command: null, out: "", err: "", started: null, record: null },
+            call: { id: c.call_id, tool: c.tool, input: c.input, needs: "approval", reason: c.reason, red: c.red, path: c.path, preview: c.preview, how: null, command: null, out: "", err: "", started: null, record: null, server: null },
           });
         }
         return next;
@@ -228,7 +228,7 @@ function applyCall(prev: Map<string, CallItem>, e: GatewayCallEvent): Map<string
     connection: e.connection,
     serverUuid: e.server_uuid,
     live: true,
-    call: { id: ev.call_id, tool: "", input: {}, needs: "none", reason: null, red: null, path: null, preview: null, how: null, command: null, out: "", err: "", started: null, record: null },
+    call: { id: ev.call_id, tool: "", input: {}, needs: "none", reason: null, red: null, path: null, preview: null, how: null, command: null, out: "", err: "", started: null, record: null, server: null },
   };
   let call = base.call;
   switch (ev.type) {
