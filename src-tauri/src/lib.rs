@@ -61,6 +61,7 @@ mod folder_copy;
 mod folder_access;
 mod ai;
 mod gateway;
+mod termius;
 #[cfg(target_os = "android")]
 mod android_bridge;
 #[cfg(test)]
@@ -8266,6 +8267,21 @@ fn small_text_file(path: &std::path::Path, max: u64) -> Option<String> {
     fs::read_to_string(path).ok()
 }
 
+/// The public half of a private key, from the key alone: an OpenSSH key
+/// carries it in cleartext even when encrypted, and an unencrypted PEM /
+/// PKCS#8 key yields it once decoded.
+fn public_key_of(private_key: &str, encrypted: bool) -> Option<String> {
+    let normalized = Zeroizing::new(private_key.replace("\r\n", "\n"));
+    let readable = ssh_key::PrivateKey::from_openssh(normalized.trim()).ok().or_else(|| {
+        if encrypted {
+            None
+        } else {
+            russh::keys::decode_secret_key(&normalized, None).ok()
+        }
+    });
+    readable.and_then(|p| p.public_key().to_openssh().ok())
+}
+
 /// Read and validate a private key file. Shared by the browse flow and the
 /// SSH-config import.
 fn load_key_from_disk(path: &std::path::Path) -> Result<LoadedSshKey, String> {
@@ -8291,16 +8307,6 @@ fn load_key_from_disk(path: &std::path::Path) -> Result<LoadedSshKey, String> {
     validate_ssh_private_key(&private_key)?;
 
     let encrypted = private_key_is_encrypted(&private_key);
-    // The public half: an OpenSSH key carries it in cleartext even when
-    // encrypted, and an unencrypted PEM / PKCS#8 key yields it once decoded.
-    let normalized = private_key.replace("\r\n", "\n");
-    let readable = ssh_key::PrivateKey::from_openssh(normalized.trim()).ok().or_else(|| {
-        if encrypted {
-            None
-        } else {
-            russh::keys::decode_secret_key(&normalized, None).ok()
-        }
-    });
     // `with_extension` would turn `key.pem` into `key.pub`; the convention is
     // to append, so `id_ed25519` → `id_ed25519.pub` and `key.pem` → `key.pem.pub`.
     let sibling_pub = {
@@ -8308,9 +8314,7 @@ fn load_key_from_disk(path: &std::path::Path) -> Result<LoadedSshKey, String> {
         s.push(".pub");
         PathBuf::from(s)
     };
-    let public_key = readable
-        .as_ref()
-        .and_then(|p| p.public_key().to_openssh().ok())
+    let public_key = public_key_of(&private_key, encrypted)
         .or_else(|| small_text_file(&sibling_pub, 16 * 1024))
         .unwrap_or_default()
         .trim()
@@ -8394,41 +8398,126 @@ struct ImportedSshKey {
 /// Re-importing the same file is idempotent: identity is the private key's
 /// own bytes, so a second run over an unchanged `~/.ssh/config` attaches the
 /// keys already in the vault instead of piling up copies of them.
+///
+/// `passphrase`: the key's, when the import has it (a Termius CSV from the
+/// export tools). `persist: false` leaves the save to the batch's
+/// `persist_vault`.
 #[tauri::command]
 async fn import_ssh_key_file(
     state: tauri::State<'_, DbState>,
     path: String,
     name: Option<String>,
+    passphrase: Option<String>,
+    persist: Option<bool>,
 ) -> Result<ImportedSshKey, String> {
     // A blocking read, so not on an async worker (see read_ssh_key_file).
     let loaded = tokio::task::spawn_blocking(move || load_key_from_disk(&expand_home(&path)))
         .await
         .map_err(|e| format!("[SSH] KEY_FILE_READ: {e}"))??;
-    let encrypted = loaded.encrypted;
     // The key content only ever lives in this function, so keep it wiped on
     // the way out rather than leaving it in a heap block for the allocator to
     // hand to something else.
     let private_key = Zeroizing::new(loaded.private_key);
+    let passphrase = passphrase.map(Zeroizing::new);
     let requested = name
         .map(|n| n.trim().to_string())
         .filter(|n| !n.is_empty())
         .unwrap_or(loaded.suggested_name);
+    let stored = {
+        let conn_guard = state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
+        let conn = conn_guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
+        store_ssh_key(conn, &requested, &loaded.public_key, &private_key, passphrase.as_deref().map(String::as_str))?
+    };
+    if stored.changed {
+        save_unless_batched(&state, persist)?;
+    }
+    Ok(ImportedSshKey { id: stored.id, name: stored.name, reused: stored.reused, encrypted: loaded.encrypted && !stored.has_passphrase })
+}
 
-    let conn_guard = state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
-    let conn = conn_guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
+/// A key that came as text with an imported host (Termius keeps its keys in
+/// its own data, not in files): validated like a key file, then into the
+/// vault, or found there already, as `import_ssh_key_file` does.
+#[tauri::command]
+async fn import_ssh_key_text(
+    state: tauri::State<'_, DbState>,
+    name: String,
+    private_key: String,
+    public_key: Option<String>,
+    passphrase: Option<String>,
+    persist: Option<bool>,
+) -> Result<ImportedSshKey, String> {
+    let private_key = Zeroizing::new(private_key);
+    let passphrase = passphrase.map(Zeroizing::new);
+    if private_key.len() as u64 > SSH_KEY_MAX_BYTES {
+        return Err("[SSH] KEY_TOO_LARGE: that isn't a private key.".into());
+    }
+    validate_ssh_private_key(&private_key)?;
+    let encrypted = private_key_is_encrypted(&private_key);
+    let public_key = public_key
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty() && !p.contains(['\r', '\n']))
+        .or_else(|| public_key_of(&private_key, encrypted))
+        .unwrap_or_default();
+    let name = name.trim();
+    let stored = {
+        let conn_guard = state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
+        let conn = conn_guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
+        store_ssh_key(
+            conn,
+            if name.is_empty() { "Imported key" } else { name },
+            &public_key,
+            &private_key,
+            passphrase.as_deref().map(String::as_str),
+        )?
+    };
+    if stored.changed {
+        save_unless_batched(&state, persist)?;
+    }
+    Ok(ImportedSshKey { id: stored.id, name: stored.name, reused: stored.reused, encrypted: encrypted && !stored.has_passphrase })
+}
 
-    if let Ok((id, existing_name)) = conn.query_row(
-        "SELECT id, name FROM ssh_keys WHERE private_key = ?1 LIMIT 1",
-        rusqlite::params![private_key.as_str()],
-        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+/// What `store_ssh_key` did.
+struct StoredSshKey {
+    id: i64,
+    name: String,
+    /// The key was in the vault already.
+    reused: bool,
+    /// The vault changed (a new key, or a passphrase added to one).
+    changed: bool,
+    /// The vault has the key's passphrase.
+    has_passphrase: bool,
+}
+
+/// Puts a private key in the vault, or finds it there already: identity is
+/// the key's own text, so importing it again attaches the same row. A key
+/// found without a passphrase gets the one given; one it has is kept.
+fn store_ssh_key(
+    conn: &Connection,
+    requested: &str,
+    public_key: &str,
+    private_key: &str,
+    passphrase: Option<&str>,
+) -> Result<StoredSshKey, String> {
+    let passphrase = passphrase.filter(|p| !p.is_empty());
+    // Whether the row has a passphrase, not the passphrase itself.
+    if let Ok((id, existing_name, had)) = conn.query_row(
+        "SELECT id, name, COALESCE(passphrase, '') != '' FROM ssh_keys WHERE private_key = ?1 LIMIT 1",
+        rusqlite::params![private_key],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, bool>(2)?)),
     ) {
-        return Ok(ImportedSshKey { id, name: existing_name, reused: true, encrypted });
+        let mut changed = false;
+        if let (false, Some(p)) = (had, passphrase) {
+            conn.execute("UPDATE ssh_keys SET passphrase = ?1 WHERE id = ?2", rusqlite::params![p, id])
+                .map_err(|e| format!("[DATABASE] KEY_UPDATE_FAILED: {}", e))?;
+            changed = true;
+        }
+        return Ok(StoredSshKey { id, name: existing_name, reused: true, changed, has_passphrase: had || changed });
     }
 
     // Names aren't unique in the schema, but two rows called `id_ed25519` are
     // indistinguishable in the key dropdown, so suffix a fresh import whose
     // name some other key already holds.
-    let mut final_name = requested.clone();
+    let mut final_name = requested.to_string();
     for suffix in 2..100 {
         let taken: bool = conn
             .query_row(
@@ -8444,15 +8533,17 @@ async fn import_ssh_key_file(
     }
 
     conn.execute(
-        "INSERT INTO ssh_keys (name, public_key, private_key) VALUES (?1, ?2, ?3)",
-        rusqlite::params![final_name, loaded.public_key, private_key.as_str()],
+        "INSERT INTO ssh_keys (name, public_key, private_key, passphrase) VALUES (?1, ?2, ?3, ?4)",
+        rusqlite::params![final_name, public_key, private_key, passphrase],
     )
     .map_err(|e| format!("[DATABASE] KEY_INSERT_FAILED: {}", e))?;
-    let id = conn.last_insert_rowid();
-
-    drop(conn_guard);
-    save_vault_internal(&state)?;
-    Ok(ImportedSshKey { id, name: final_name, reused: false, encrypted })
+    Ok(StoredSshKey {
+        id: conn.last_insert_rowid(),
+        name: final_name,
+        reused: false,
+        changed: true,
+        has_passphrase: passphrase.is_some(),
+    })
 }
 
 /// Canonicalize a node row's identity fields based on the chosen auth_type.
@@ -9526,6 +9617,55 @@ async fn add_folder(state: tauri::State<'_, DbState>, name: String, parent_id: O
     drop(conn_guard);
     save_vault_internal(&state)?;
     Ok(())
+}
+
+/// The folder at a path of names, outermost first (an imported host's
+/// group, Termius's "Clients" then "Acme"): each one found by its name under
+/// the one before, or made. Its id. `persist: false` leaves the save to the
+/// import's `persist_vault`.
+#[tauri::command]
+async fn ensure_folder_path(state: tauri::State<'_, DbState>, path: Vec<String>, persist: Option<bool>) -> Result<i32, String> {
+    let names: Vec<&str> = path.iter().map(|n| n.trim()).filter(|n| !n.is_empty()).collect();
+    if names.is_empty() {
+        return Err("[VALIDATION] FOLDER_NAME_EMPTY".into());
+    }
+    if names.len() > 32 || names.iter().any(|n| n.chars().count() > 200 || n.chars().any(char::is_control)) {
+        return Err("[VALIDATION] FOLDER_PATH_INVALID".into());
+    }
+    let (id, made) = {
+        let conn_guard = state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
+        let conn = conn_guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
+        folder_at_path(conn, &names)?
+    };
+    if made {
+        save_unless_batched(&state, persist)?;
+    }
+    Ok(id)
+}
+
+/// See `ensure_folder_path`: the folder's id, and whether any was made.
+fn folder_at_path(conn: &rusqlite::Connection, names: &[&str]) -> Result<(i32, bool), String> {
+    let mut parent: Option<i32> = None;
+    let mut made = false;
+    for name in names {
+        let found = conn.query_row(
+            "SELECT id FROM folders WHERE name = ?1 AND parent_id IS ?2 AND COALESCE(deleted, 0) = 0 ORDER BY id LIMIT 1",
+            rusqlite::params![name, parent],
+            |r| r.get::<_, i32>(0),
+        );
+        let id = match found {
+            Ok(id) => id,
+            Err(rusqlite::Error::QueryReturnedNoRows) => {
+                conn.execute("INSERT INTO folders (name, parent_id) VALUES (?1, ?2)", rusqlite::params![name, parent])
+                    .map_err(|e| format!("[DATABASE] FOLDER_INSERT_FAILED: {}", e))?;
+                made = true;
+                i32::try_from(conn.last_insert_rowid()).map_err(|_| "[DATABASE] FOLDER_INSERT_FAILED: id out of range")?
+            }
+            Err(e) => return Err(format!("[DATABASE] FOLDER_QUERY_FAILED: {}", e)),
+        };
+        parent = Some(id);
+    }
+    parent.map(|id| (id, made)).ok_or_else(|| "[VALIDATION] FOLDER_NAME_EMPTY".into())
 }
 
 fn require_folder(conn: &rusqlite::Connection, id: i32) -> Result<(), String> {
@@ -25315,6 +25455,46 @@ struct ImportedHost {
     /// server, after the page asks when the profile is shared.
     #[serde(skip_serializing_if = "Option::is_none")]
     password: Option<String>,
+    /// The passphrase of the `identity_file` key, when the list has it (a
+    /// Termius CSV from the export tools). Saved with the key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    identity_passphrase: Option<String>,
+    /// The folder the source kept the host in, outermost first (Termius's
+    /// groups). The import finds or makes it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    folder: Option<Vec<String>>,
+    /// A key the source keeps itself rather than in a file (Termius): it
+    /// goes into the vault with the host, after the page asks when the
+    /// profile is shared.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key: Option<ImportedKey>,
+    /// The proxy the host is reached through.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proxy: Option<ImportedProxy>,
+    /// A proxy of a kind Submarine has none of (SOCKS4, say): the page says
+    /// it was left out, as the host would now connect without it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proxy_left_out: Option<String>,
+}
+
+/// A private key that came with an imported host (see `ImportedHost::key`).
+/// Wiped from memory once sent.
+#[derive(serde::Serialize, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
+struct ImportedKey {
+    /// The key's name in the source, its name in the vault.
+    name: String,
+    private_key: String,
+    public_key: String,
+    passphrase: Option<String>,
+}
+
+/// A SOCKS5 or HTTP proxy, as a server's proxy setting has them.
+#[derive(serde::Serialize, Debug, PartialEq)]
+struct ImportedProxy {
+    /// "socks5" or "http".
+    kind: String,
+    host: String,
+    port: u16,
 }
 
 /// Read the user's OpenSSH client config (default `~/.ssh/config`) and
@@ -25499,6 +25679,10 @@ async fn parse_ssh_config(path: Option<String>) -> Result<Vec<ImportedHost>, Str
 ///     line under `[Bookmarks]`, `[Bookmarks_1]`, … sections (see
 ///     `parse_mobaxterm_sessions`). SSH sessions only.
 ///
+///   • A CSV with a header row: Termius's import template (Groups, Label,
+///     Tags, Hostname/IP, Protocol, Port, Username, Password) and the like
+///     (termius/csv.rs). SSH and telnet hosts.
+///
 /// Anything the parser can't recognise is a soft-fail: the returned
 /// `Vec` is what we DID find, the message describes what got skipped.
 /// The command is desktop+Android — no filesystem access, just text.
@@ -25584,7 +25768,22 @@ fn parse_client_import(text: String) -> Result<Vec<ImportedHost>, String> {
         return parse_putty_reg(trimmed);
     }
 
-    Err("Unrecognised format — paste a JSON array, a PuTTY .reg export, a MobaXterm .mxtsessions block, or FileZilla's site list.".into())
+    // ── A CSV with a header row (a Termius CSV and the like).
+    if let Some(hosts) = termius::parse_csv(trimmed) {
+        return hosts;
+    }
+
+    Err("Unrecognised format — paste a JSON array, a PuTTY .reg export, a MobaXterm .mxtsessions block, FileZilla's site list, or a CSV such as Termius's.".into())
+}
+
+/// Termius's hosts on this computer, read from Termius's own data
+/// (termius/mod.rs). Off the async workers: it reads files, and on macOS
+/// reading Termius's key waits for the keychain's question to be answered.
+#[tauri::command]
+async fn read_termius_hosts() -> Result<termius::TermiusHosts, String> {
+    tokio::task::spawn_blocking(termius::read_installed)
+        .await
+        .map_err(|e| format!("Termius's data couldn't be read: {e}"))?
 }
 
 /// Parse `regedit /e` output of PuTTY's session key. The format is
@@ -26153,6 +26352,46 @@ mod client_import_tests {
         assert_eq!(putty_unescape("%4"), "%4");
         assert_eq!(putty_unescape("%zz"), "%zz");
         assert_eq!(putty_unescape(""), "");
+    }
+
+    #[test]
+    fn a_termius_csv_is_recognised_after_the_other_formats() {
+        let text = "Groups,Label,Tags,Hostname/IP,Protocol,Port,Username,Password\nLab/Edge,router,,10.1.1.1,ssh,2222,admin,pw\n";
+        let hosts = parse_client_import(text.to_string()).unwrap();
+        assert_eq!((hosts[0].host_alias.as_str(), hosts[0].port, hosts[0].password.as_deref()), ("router", 2222, Some("pw")));
+        assert_eq!(hosts[0].folder.as_deref(), Some(&["Lab".to_string(), "Edge".to_string()][..]));
+        let err = parse_client_import("some, words\nnot, hosts\n".into()).err().unwrap();
+        assert!(err.contains("Termius"), "{err}");
+    }
+
+    /// Keys and folders an import adds: found again rather than added twice.
+    #[test]
+    fn imported_keys_and_folders_are_found_again() {
+        use super::{folder_at_path, store_ssh_key};
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE folders(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, parent_id INTEGER, color TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
+             CREATE TABLE ssh_keys(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, public_key TEXT, private_key TEXT, passphrase TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
+             INSERT INTO folders (name) VALUES ('Clients');
+             INSERT INTO ssh_keys (name, private_key) VALUES ('deploy', 'other key');",
+        )
+        .unwrap();
+        let (acme, made) = folder_at_path(&conn, &["Clients", "Acme"]).unwrap();
+        assert!(made);
+        let parent: i32 = conn.query_row("SELECT parent_id FROM folders WHERE id = ?1", [acme], |r| r.get(0)).unwrap();
+        assert_eq!(parent, 1, "inside the Clients folder that was there");
+        assert_eq!(folder_at_path(&conn, &["Clients", "Acme"]).unwrap(), (acme, false));
+        let (top, _) = folder_at_path(&conn, &["Acme"]).unwrap();
+        assert_ne!(top, acme, "Acme at the top is another folder");
+
+        let first = store_ssh_key(&conn, "deploy", "", "KEY", None).unwrap();
+        assert_eq!((first.name.as_str(), first.reused, first.has_passphrase), ("deploy (2)", false, false));
+        let again = store_ssh_key(&conn, "deploy", "", "KEY", Some("pp")).unwrap();
+        assert_eq!((again.id, again.reused, again.changed, again.has_passphrase), (first.id, true, true, true));
+        let kept = store_ssh_key(&conn, "x", "", "KEY", Some("other")).unwrap();
+        assert!(!kept.changed, "a passphrase the key has is kept");
+        let pp: String = conn.query_row("SELECT passphrase FROM ssh_keys WHERE id = ?1", [first.id], |r| r.get(0)).unwrap();
+        assert_eq!(pp, "pp");
     }
 
     #[test]
@@ -28030,7 +28269,7 @@ pub fn run() {
             shell_sync_probe, shell_sync_preview, shell_sync_push,
             add_credential, edit_credential, delete_credential,
             add_ssh_key, edit_ssh_key, delete_ssh_key,
-            pick_ssh_key_file, read_ssh_key_file, import_ssh_key_file,
+            pick_ssh_key_file, read_ssh_key_file, import_ssh_key_file, import_ssh_key_text, ensure_folder_path,
             initiate_connection, verify_fingerprint_response, submit_kbi_response, kbi_save_choice, disconnect_session, set_use_ssh_config, set_use_ssh_agent,
             initiate_rdp, rdp_open_again, rdp_builtin_open, rdp_builtin_input, rdp_builtin_paste, rdp_builtin_paste_key, rdp_builtin_paste_files, rdp_builtin_fetch_files, rdp_builtin_stop_files, rdp_builtin_files_mark,
             rdp_builtin_files_to_clipboard, rdp_builtin_resize, rdp_builtin_shown, rdp_builtin_close, rdp_share_drives,
@@ -28067,6 +28306,7 @@ pub fn run() {
             parse_ssh_config,
             parse_client_import,
             read_filezilla_sites,
+            read_termius_hosts,
             sftp_list_dir, sftp_create_dir, sftp_remove_file, sftp_remove_dir,
             sftp_rename, sftp_set_permissions, sftp_set_owner, sftp_stat,
             sftp_download_file, sftp_download_dir, sftp_upload_file, sftp_upload_dir, sftp_cancel_transfer, sftp_batch_limits, sftp_open_remote_file,

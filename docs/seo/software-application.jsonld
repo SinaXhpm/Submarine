@@ -43,7 +43,7 @@
     "ssh-agent, Pageant and Windows OpenSSH agent keys; OpenSSH and Teleport certificates",
     "TOFU host-key pinning with changed-key warnings",
     "Nested, colour-tagged server folders with drag and drop",
-    "Import from PuTTY, MobaXterm, OpenSSH config and JSON",
+    "Import from Termius, PuTTY, MobaXterm, FileZilla, OpenSSH config and JSON",
     "Per-server notes and quick commands",
     "Server info panel and Docker manager",
     "Monitoring with CPU, memory, disk, load and network graphs and custom metrics",
