@@ -1542,6 +1542,16 @@ const TerminalView = ({
     // they're broadcast and recorded exactly like typed input.
     inputRef.current = handleData;
     const onDataDisposable = term.onData(handleData);
+    // Mouse reports in the old form (a program that turned on 9 or 1000
+    // without 1006) come from xterm here, not through onData: one character
+    // per byte, past 127 from column 96 on. They go out as those bytes, not
+    // as UTF-8. Like the other reports they're for this program alone: no
+    // broadcast, no history, and none while the old program's modes are
+    // still on after a reconnect.
+    const onBinaryDisposable = term.onBinary((data) => {
+      if (disabledRef.current || staleModesRef.current) return;
+      writeTerminal(terminalId, Array.from(data, (c) => c.charCodeAt(0) & 0xff));
+    });
 
     // With a modifier on, the first letter of a composition is the key it
     // combines with, so it doesn't wait for the word to end.
@@ -2712,6 +2722,7 @@ const TerminalView = ({
       window.removeEventListener('submarine-settings-changed', handleSettingsChange);
       resizeObserver.disconnect();
       onDataDisposable.dispose();
+      onBinaryDisposable.dispose();
       titleDisposable.dispose();
       titlesRef.current = null;
       if (titles.dispose()) onTitleRef.current?.(terminalId, "");
