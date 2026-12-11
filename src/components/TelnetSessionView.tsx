@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { AlertTriangle, Loader2, RotateCw, ScrollText, ShieldAlert, TerminalSquare, X } from "lucide-react";
+import { AlertTriangle, Loader2, RotateCw, ScrollText, ShieldAlert, TerminalSquare, Usb, X, Zap } from "lucide-react";
 import { AuthPrompts } from "./AuthPrompts";
 import TerminalView from "./TerminalView";
 import { readUseSshAgent } from "../util/sshAgent";
@@ -16,6 +16,11 @@ import { exportSession, freezeTerminals, isLeaving, markLeaving, takeArrival, te
 // encrypted, and the tab says so. The server asks for the login itself, in
 // the terminal; a saved password can be typed there with the terminal's
 // password button, as at a sudo prompt.
+//
+// A serial port of this computer (#451) opens in the same tab: the terminal
+// on the port instead of a connection (serial_connect), with Send break in
+// its bar. Nothing crosses a network, so there are no SSH prompts and no
+// warning about encryption.
 
 type LogLine = { msg: string; type: string; time: string };
 type Status = "connecting" | "connected" | "failed" | "disconnected";
@@ -29,6 +34,8 @@ type MovedTelnet = {
   logs: LogLine[];
   reason: string;
   via: string | null;
+  // A serial port's name and settings, as connected.
+  address?: string;
   epoch: number;
   showLog: boolean;
 };
@@ -54,6 +61,11 @@ export default function TelnetSessionView({ session, displayName, onClose, onSta
   const [epoch, setEpoch] = useState(() => adopted?.epoch ?? -1);
   const [showLog, setShowLog] = useState(() => adopted?.showLog ?? false);
   const [focusTick, setFocusTick] = useState(0);
+  // A serial port rather than a telnet server.
+  const serial = session.protocol === "serial";
+  // Where it is connected: the port and its settings, for the bar.
+  const [address, setAddress] = useState(() => adopted?.address ?? "");
+  const [breakNote, setBreakNote] = useState("");
   // Its id starts with the session's, so a Disconnect ends it with the rest.
   const terminalId = `${session.id}-term-telnet`;
 
@@ -67,7 +79,7 @@ export default function TelnetSessionView({ session, displayName, onClose, onSta
 
   // What a move to another window takes along, as things are now.
   const nowRef = useRef<() => MovedTelnet>(null!);
-  nowRef.current = () => ({ waiting, status, logs, reason, via, epoch, showLog });
+  nowRef.current = () => ({ waiting, status, logs, reason, via, address, epoch, showLog });
   const promptRef = useRef(promptWaiting);
   promptRef.current = promptWaiting;
   useEffect(() => exportSession(session.id, {
@@ -111,14 +123,34 @@ export default function TelnetSessionView({ session, displayName, onClose, onSta
   const connect = useCallback(() => {
     setStatus("connecting");
     setReason("");
-    pushLog({ msg: t(NOT_ENCRYPTED), type: "warning" });
-    invoke("telnet_connect", { sessionId: session.id, serverId: session.serverId, useSshAgent: readUseSshAgent() }).catch((e) => {
+    setBreakNote("");
+    let opening: Promise<unknown>;
+    if (serial) {
+      opening = invoke("serial_connect", { sessionId: session.id, serverId: session.serverId });
+    } else {
+      pushLog({ msg: t(NOT_ENCRYPTED), type: "warning" });
+      opening = invoke("telnet_connect", { sessionId: session.id, serverId: session.serverId, useSshAgent: readUseSshAgent() });
+    }
+    opening.catch((e) => {
       const why = String(e);
       pushLog({ msg: why, type: "error" });
       setReason(why);
       setStatus("failed");
     });
-  }, [session.id, session.serverId, pushLog]);
+  }, [session.id, session.serverId, pushLog, serial]);
+
+  // A break on the port (Cisco password recovery, a console's attention key).
+  const sendBreak = useCallback(() => {
+    invoke("serial_send_break", { sessionId: session.id }).then(
+      () => setBreakNote(t("Break sent.")),
+      (e) => setBreakNote(String(e)),
+    );
+  }, [session.id]);
+  useEffect(() => {
+    if (!breakNote) return;
+    const id = window.setTimeout(() => setBreakNote(""), 3000);
+    return () => window.clearTimeout(id);
+  }, [breakNote]);
 
   // Listen first, then connect: a result that comes back at once must find
   // its listener (see #167).
@@ -154,6 +186,7 @@ export default function TelnetSessionView({ session, displayName, onClose, onSta
       }),
       listen(`connection-success-${id}`, (e: any) => {
         setVia(e.payload?.via ?? null);
+        setAddress(String(e.payload?.address ?? ""));
         setStatus("connected");
         setEpoch((n) => n + 1);
         setFocusTick((t) => t + 1);
@@ -232,9 +265,11 @@ export default function TelnetSessionView({ session, displayName, onClose, onSta
       ? t("Connection failed")
       : status === "disconnected"
         ? t("Disconnected")
-        : via
-          ? t("Telnet · through {via}", { via })
-          : "Telnet";
+        : serial
+          ? (address || t("Serial port"))
+          : via
+            ? t("Telnet · through {via}", { via })
+            : "Telnet";
 
   const logList = (
     <div
@@ -254,20 +289,33 @@ export default function TelnetSessionView({ session, displayName, onClose, onSta
   );
 
   return (
-    <div className="relative flex-1 flex flex-col min-h-0 bg-shade-0a0a0c text-white overflow-hidden" data-telnet-status={status}>
+    <div className="relative flex-1 flex flex-col min-h-0 bg-shade-0a0a0c text-white overflow-hidden" data-telnet-status={status} data-serial={serial || undefined}>
       <div className="h-10 shrink-0 flex items-center gap-2 px-3 border-b border-white/5 bg-shade-141417">
         <span className={`shrink-0 ${broken ? "text-red-400" : "text-primary"}`} aria-hidden="true">
-          {working ? <Loader2 size={14} className="animate-spin-brief" /> : broken ? <AlertTriangle size={14} /> : <TerminalSquare size={14} />}
+          {working ? <Loader2 size={14} className="animate-spin-brief" /> : broken ? <AlertTriangle size={14} /> : serial ? <Usb size={14} /> : <TerminalSquare size={14} />}
         </span>
         <span className="text-[12px] font-semibold text-zinc-100 truncate" title={session.serverName}>{name}</span>
-        <span
-          className="shrink-0 inline-flex items-center gap-1 h-5 px-1.5 rounded border border-amber-500/30 bg-amber-500/10 text-amber-300 text-[10px] font-bold uppercase tracking-wider"
-          title={t(NOT_ENCRYPTED)}
-        >
-          <ShieldAlert size={10} aria-hidden="true" />
-          <span className="hidden sm:inline">{t("Not encrypted")}</span>
-        </span>
-        <span className={`min-w-0 flex-1 truncate text-[11px] ${broken ? "text-red-400/90" : "text-zinc-500"}`}>{statusText}</span>
+        {!serial && (
+          <span
+            className="shrink-0 inline-flex items-center gap-1 h-5 px-1.5 rounded border border-amber-500/30 bg-amber-500/10 text-amber-300 text-[10px] font-bold uppercase tracking-wider"
+            title={t(NOT_ENCRYPTED)}
+          >
+            <ShieldAlert size={10} aria-hidden="true" />
+            <span className="hidden sm:inline">{t("Not encrypted")}</span>
+          </span>
+        )}
+        <span className={`min-w-0 flex-1 truncate text-[11px] ${broken ? "text-red-400/90" : "text-zinc-500"}`}>{breakNote || statusText}</span>
+        {serial && status === "connected" && (
+          <button
+            onClick={sendBreak}
+            title={t("Send a break: the line held for half a second. A Cisco device stops booting on it (password recovery).")}
+            aria-label={t("Send break")}
+            data-serial-break
+            className="h-7 px-2 flex items-center gap-1.5 rounded-lg bg-white/5 text-zinc-300 hover:bg-white/10 text-xs font-semibold transition-colors"
+          >
+            <Zap size={13} /><span className="hidden sm:inline">{t("Send break")}</span>
+          </button>
+        )}
         {epoch >= 0 && (
           <button
             onClick={() => setShowLog((v) => !v)}

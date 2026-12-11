@@ -570,7 +570,7 @@ function DetachedWindow() {
         shown
         onPromptChange={onPromptChange}
       />
-    ) : session.protocol === "telnet" ? (
+    ) : session.protocol === "telnet" || session.protocol === "serial" ? (
       <TelnetSessionView
         session={session}
         displayName={name}

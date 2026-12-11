@@ -12,7 +12,9 @@ finish-args:
   - --socket=wayland
   - --socket=fallback-x11
   - --share=ipc
-  - --device=dri
+  # The GPU, and serial ports (/dev/ttyUSB0, /dev/ttyACM0: a console cable,
+  # #451): Flatpak has no narrower device permission for them.
+  - --device=all
   # SSH, SFTP, tunnels, RDP, VNC, cloud sync.
   - --share=network
   # Logins through the user's SSH agent.

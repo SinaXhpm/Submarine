@@ -206,6 +206,12 @@ open = "5.1"
 # OS font folders ourselves. Pure Rust: it only parses font name tables. Not
 # on Android, which lists no installed fonts (see fonts.rs).
 fontdb = "0.24"
+# Serial ports (#451, serial.rs): open one with its line settings, send a
+# break, list this computer's ports. NEW to the build (with nix 0.26, mach2,
+# io-kit-sys and unescaper), on the user's word: tried on adapters on all
+# three systems, macOS included. Without its libudev feature, so Linux needs
+# no libudev: ports are listed from /sys/class/tty.
+serialport = { version = "4.10", default-features = false }
 
 # ---------------------------------------------------------------------------
 # Linux-only. GTK's own crates, already in the build through Tauri (same

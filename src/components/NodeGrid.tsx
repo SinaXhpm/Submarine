@@ -9,6 +9,7 @@ import { tn, useT } from "../i18n";
 import { ai, AI_LEVEL_EVENT, type Level } from "../util/aiApi";
 import { LevelMenu } from "./ai/LevelPicker";
 import { PROTOCOL_ICON, USUAL_PORT, TAB_DOT, avatarStyle, protocolOf } from "../util/serverLook";
+import { serialOf, serialSummary } from "../util/serialSettings";
 import { IS_IOS } from "../util/platform";
 import { localShellLabel, type LocalShell } from "../util/localShells";
 import { RowMenu, type MenuPlace } from "../ui/rowMenu";
@@ -58,14 +59,17 @@ export const NodeGrid = ({ servers, folders, credentials, serverTabs, recentServ
     const port = Number(s.port);
     return port > 0 && port !== USUAL_PORT[protocolOf(s)] ? port : null;
   };
+  // A serial port (#451): its name and line settings ("COM3 · 9600 8N1").
+  const serialLine = (s: any): string | null => (protocolOf(s) === "serial" ? serialSummary(serialOf(s.serial)) : null);
   const address = (s: any) => {
     const user = loginOf(s);
     const port = otherPort(s);
+    const line = serialLine(s);
     return (
       <>
         {user && <span className="text-zinc-500">{user}@</span>}
         {s.host}
-        {port !== null && <span className="text-zinc-500">:{port}</span>}
+        {line !== null ? <span className="text-zinc-500"> · {line}</span> : port !== null && <span className="text-zinc-500">:{port}</span>}
       </>
     );
   };
@@ -73,7 +77,8 @@ export const NodeGrid = ({ servers, folders, credentials, serverTabs, recentServ
   const addressText = (s: any): string => {
     const user = loginOf(s);
     const port = otherPort(s);
-    return `${user ? `${user}@` : ""}${s.host}${port !== null ? `:${port}` : ""}`;
+    const line = serialLine(s);
+    return `${user ? `${user}@` : ""}${s.host}${line !== null ? ` · ${line}` : port !== null ? `:${port}` : ""}`;
   };
   const tabTitle = (st: string): string =>
     st === "waiting" ? t("Waiting for you — open this tab to answer") :
@@ -88,6 +93,7 @@ export const NodeGrid = ({ servers, folders, credentials, serverTabs, recentServ
       p === "rdp" ? ["RDP", t("RDP server"), "text-sky-300 bg-sky-500/10 border-sky-500/20"] :
       p === "telnet" ? ["TELNET", t("Telnet server (not encrypted)"), "text-amber-300 bg-amber-500/10 border-amber-500/20"] :
       p === "vnc" ? ["VNC", t("VNC server"), "text-violet-300 bg-violet-500/10 border-violet-500/20"] :
+      p === "serial" ? ["SERIAL", t("Serial port of this computer"), "text-lime-300 bg-lime-500/10 border-lime-500/20"] :
       p === "ftp" ? ["FTP", t("FTP server (not encrypted)"), "text-amber-300 bg-amber-500/10 border-amber-500/20"] :
       p === "ftps" || p === "ftps-implicit" ? ["FTPS", t("FTPS server (FTP over TLS)"), "text-teal-300 bg-teal-500/10 border-teal-500/20"] :
       ["SSH", t("SSH server"), "text-zinc-300 bg-white/[0.06] border-white/15"];
@@ -602,7 +608,7 @@ export const NodeGrid = ({ servers, folders, credentials, serverTabs, recentServ
     const aiLevel: Level | undefined = s.uuid ? aiLevels.get(s.uuid) : undefined;
     // The assistant works in SSH sessions. A server with a level set keeps
     // the item, so the level can still be changed back.
-    const aiOffered = !!s.uuid && (!['rdp', 'telnet', 'vnc'].includes(s.protocol) || aiLevel !== undefined);
+    const aiOffered = !!s.uuid && (!['rdp', 'telnet', 'vnc', 'serial'].includes(s.protocol) || aiLevel !== undefined);
     const aiMenuOpen = !!aiMenu && aiMenu.uuid === s.uuid;
     const Icon = PROTOCOL_ICON[protocolOf(s)];
     const tab: string | undefined = serverTabs?.[s.id];
