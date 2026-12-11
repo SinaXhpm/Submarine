@@ -34,7 +34,10 @@ pub const MAX_IMAGE: usize = 64 * 1024 * 1024;
 const NEAR_FULL: usize = 48 * 1024 * 1024;
 
 /// The `meta` keys kept per chat, each followed by the chat's id.
-const CHAT_META: [&str; 5] = ["level_told:", "strip_thinking:", "context:", "draft:", "note_tag:"];
+const CHAT_META: [&str; 6] = ["level_told:", "strip_thinking:", "context:", "draft:", "note_tag:", "servers_told:"];
+
+/// The most servers one chat works with.
+pub const MAX_CHAT_SERVERS: usize = 12;
 
 /// How long the activity log keeps a row, in seconds: 90 days.
 const ACTIONS_KEPT: i64 = 90 * 86_400;
@@ -133,6 +136,10 @@ CREATE TABLE IF NOT EXISTS actions (id INTEGER PRIMARY KEY AUTOINCREMENT, chat_i
 CREATE TABLE IF NOT EXISTS agent_events (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, kind TEXT NOT NULL,
   agent TEXT NOT NULL, connection INTEGER NOT NULL, grant_id TEXT, server_uuid TEXT, detail TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS chat_servers (chat_id INTEGER NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+  server_uuid TEXT NOT NULL, handle TEXT NOT NULL, label TEXT NOT NULL, facts TEXT,
+  ftp INTEGER NOT NULL DEFAULT 0, pos INTEGER NOT NULL, removed INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (chat_id, server_uuid));
 INSERT OR IGNORE INTO meta(key, value) VALUES ('schema', '1');
 "#;
 
@@ -210,6 +217,9 @@ impl Store {
         // The agent gateway's: which agent a call came from, under which grant.
         add_column(&conn, "actions", "agent", "TEXT")?;
         add_column(&conn, "actions", "grant_id", "TEXT")?;
+        // A chat with several servers (`chat_servers`): its tools name the
+        // server each call is for.
+        add_column(&conn, "chats", "multi", "INTEGER NOT NULL DEFAULT 0")?;
         let pruned = conn.execute("DELETE FROM actions WHERE at < ?1", [now() - ACTIONS_KEPT]).map_err(db_err)?
             + conn.execute("DELETE FROM agent_events WHERE at < ?1", [now() - ACTIONS_KEPT]).map_err(db_err)?;
         // Rebuilt without what the prune removed. A store from before that may
@@ -439,7 +449,7 @@ impl Store {
     pub fn chat(&self, id: i64) -> Result<ChatRow, String> {
         self.conn
             .query_row(
-                "SELECT id, title, server_uuid, server_label, system_prompt, tools_json, settings FROM chats WHERE id = ?1",
+                "SELECT id, title, server_uuid, server_label, system_prompt, tools_json, settings, multi FROM chats WHERE id = ?1",
                 [id],
                 |r| {
                     Ok(ChatRow {
@@ -450,6 +460,7 @@ impl Store {
                         system_prompt: r.get(4)?,
                         tools: serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or(Value::Null),
                         settings: serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or_default(),
+                        multi: r.get::<_, i64>(7)? != 0,
                     })
                 },
             )
@@ -458,26 +469,137 @@ impl Store {
             .ok_or_else(|| "[AI] NO_CHAT: that chat no longer exists".to_string())
     }
 
+    // --- a chat's servers (a chat with several) ------------------------------
+
+    /// Every server the chat has had, removed ones too (their handles stay
+    /// theirs: the history's calls name them), in the order they came.
+    pub fn members(&self, chat_id: i64) -> Result<Vec<Member>, String> {
+        let mut st = self
+            .conn
+            .prepare("SELECT server_uuid, handle, label, facts, ftp, removed FROM chat_servers WHERE chat_id = ?1 ORDER BY pos")
+            .map_err(db_err)?;
+        let rows = st
+            .query_map([chat_id], |r| {
+                Ok(Member {
+                    uuid: r.get(0)?,
+                    handle: r.get(1)?,
+                    label: r.get(2)?,
+                    facts: r.get::<_, Option<String>>(3)?.and_then(|f| serde_json::from_str(&f).ok()),
+                    ftp: r.get::<_, i64>(4)? != 0,
+                    removed: r.get::<_, i64>(5)? != 0,
+                })
+            })
+            .map_err(db_err)?;
+        rows.collect::<Result<_, _>>().map_err(db_err)
+    }
+
+    /// Adds a server to the chat. One it had before comes back with its old
+    /// handle; a new one gets the next (s1, s2, …), never one used before.
+    pub fn add_member(&mut self, chat_id: i64, uuid: &str, label: &str, ftp: bool, facts_json: Option<&str>) -> Result<(), String> {
+        let had: Option<i64> = self
+            .conn
+            .query_row("SELECT removed FROM chat_servers WHERE chat_id = ?1 AND server_uuid = ?2", params![chat_id, uuid], |r| r.get(0))
+            .optional()
+            .map_err(db_err)?;
+        if had.is_some() {
+            self.conn
+                .execute(
+                    "UPDATE chat_servers SET removed = 0, label = ?3, ftp = ?4, facts = COALESCE(?5, facts) WHERE chat_id = ?1 AND server_uuid = ?2",
+                    params![chat_id, uuid, label, ftp as i64, facts_json],
+                )
+                .map_err(db_err)?;
+            return Ok(());
+        }
+        let (count, pos): (i64, i64) = self
+            .conn
+            .query_row("SELECT COUNT(*), COALESCE(MAX(pos), 0) FROM chat_servers WHERE chat_id = ?1", [chat_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(db_err)?;
+        self.conn
+            .execute(
+                "INSERT INTO chat_servers (chat_id, server_uuid, handle, label, facts, ftp, pos) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![chat_id, uuid, format!("s{}", count + 1), label, facts_json, ftp as i64, pos + 1],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Takes a server out of the chat: its calls are refused from now on. Its
+    /// row stays, so its handle is never given to another server.
+    pub fn remove_member(&mut self, chat_id: i64, uuid: &str) -> Result<(), String> {
+        self.conn.execute("UPDATE chat_servers SET removed = 1 WHERE chat_id = ?1 AND server_uuid = ?2", params![chat_id, uuid]).map_err(db_err)?;
+        Ok(())
+    }
+
+    pub fn set_member_facts(&mut self, chat_id: i64, uuid: &str, facts_json: &str) -> Result<(), String> {
+        self.conn.execute("UPDATE chat_servers SET facts = ?3 WHERE chat_id = ?1 AND server_uuid = ?2", params![chat_id, uuid, facts_json]).map_err(db_err)?;
+        Ok(())
+    }
+
+    pub fn set_member_label(&mut self, chat_id: i64, uuid: &str, label: &str) -> Result<(), String> {
+        self.conn.execute("UPDATE chat_servers SET label = ?3 WHERE chat_id = ?1 AND server_uuid = ?2", params![chat_id, uuid, label]).map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Makes a chat one with several servers: its system prompt and tools are
+    /// those of such a chat from now on. A chat about one server takes its
+    /// server along as the first of them (`add_member`, by the caller), and the
+    /// files it read or wrote become that server's.
+    pub fn make_multi(&mut self, chat_id: i64, system_prompt: &str, tools: &Value) -> Result<(), String> {
+        if let Some(uuid) = self.chat(chat_id)?.server_uuid {
+            // A path never holds a line break (tools::check_path), so the
+            // server's uuid and a line break before it can't pass for a path.
+            self.conn
+                .execute("UPDATE file_state SET path = ?2 || char(10) || path WHERE chat_id = ?1 AND instr(path, char(10)) = 0", params![chat_id, uuid])
+                .map_err(db_err)?;
+        }
+        self.conn
+            .execute(
+                "UPDATE chats SET multi = 1, system_prompt = ?2, tools_json = ?3, server_uuid = NULL, server_label = NULL, facts = NULL, updated_at = ?4 WHERE id = ?1",
+                params![chat_id, system_prompt, tools.to_string(), now()],
+            )
+            .map_err(db_err)?;
+        self.conn.execute("DELETE FROM meta WHERE key = ?1", [format!("level_told:{chat_id}")]).map_err(db_err)?;
+        Ok(())
+    }
+
+    /// The servers each chat has now, by chat: for the chat list.
+    fn member_tags(&self) -> Result<HashMap<i64, Vec<ServerTag>>, String> {
+        let mut st = self.conn.prepare("SELECT chat_id, server_uuid, label FROM chat_servers WHERE removed = 0 ORDER BY chat_id, pos").map_err(db_err)?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))).map_err(db_err)?;
+        let mut out: HashMap<i64, Vec<ServerTag>> = HashMap::new();
+        for row in rows {
+            let (chat, uuid, label) = row.map_err(db_err)?;
+            out.entry(chat).or_default().push(ServerTag { uuid, label });
+        }
+        Ok(out)
+    }
+
     pub fn chats(&self, filter: &ChatFilter, search: &str) -> Result<Vec<ChatSummary>, String> {
         let names: std::collections::HashMap<i64, String> = self
             .providers()?
             .into_iter()
             .map(|p| (p.id, p.name))
             .collect();
+        let mut tags = self.member_tags()?;
         let (clause, arg): (&str, Option<&str>) = match filter {
             ChatFilter::All => ("1=1", None),
-            ChatFilter::Plain => ("c.server_uuid IS NULL", None),
-            ChatFilter::Server { server_uuid } => ("c.server_uuid = ?1", Some(server_uuid.as_str())),
+            ChatFilter::Plain => ("c.server_uuid IS NULL AND NOT EXISTS (SELECT 1 FROM chat_servers m WHERE m.chat_id = c.id AND m.removed = 0)", None),
+            ChatFilter::Server { server_uuid } => (
+                "(c.server_uuid = ?1 OR EXISTS (SELECT 1 FROM chat_servers m WHERE m.chat_id = c.id AND m.server_uuid = ?1 AND m.removed = 0))",
+                Some(server_uuid.as_str()),
+            ),
         };
         let sql = format!(
             "SELECT c.id, c.title, c.server_uuid, c.server_label, c.settings, c.last_activity,
                     (SELECT COUNT(*) FROM turns t WHERE t.chat_id = c.id),
-                    (SELECT t.role || '|' || t.ui FROM turns t WHERE t.chat_id = c.id ORDER BY t.seq DESC LIMIT 1)
+                    (SELECT t.role || '|' || t.ui FROM turns t WHERE t.chat_id = c.id ORDER BY t.seq DESC LIMIT 1),
+                    c.multi
              FROM chats c WHERE {clause} ORDER BY c.last_activity DESC, c.id DESC"
         );
         let mut st = self.conn.prepare(&sql).map_err(db_err)?;
-        let map = |r: &rusqlite::Row| -> rusqlite::Result<(i64, String, Option<String>, Option<String>, String, i64, i64, Option<String>)> {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
+        type Row = (i64, String, Option<String>, Option<String>, String, i64, i64, Option<String>, bool);
+        let map = |r: &rusqlite::Row| -> rusqlite::Result<Row> {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get::<_, i64>(8)? != 0))
         };
         let rows: Vec<_> = match arg {
             Some(a) => st.query_map([a], map).map_err(db_err)?.collect::<Result<_, _>>().map_err(db_err)?,
@@ -487,7 +609,7 @@ impl Store {
         Ok(rows
             .into_iter()
             .filter(|r| needle.is_empty() || r.1.to_lowercase().contains(&needle))
-            .map(|(id, title, server_uuid, server_label, settings, last_activity, turns, last)| {
+            .map(|(id, title, server_uuid, server_label, settings, last_activity, turns, last, multi)| {
                 let settings: ChatSettings = serde_json::from_str(&settings).unwrap_or_default();
                 let failed = last.as_deref().is_some_and(|l| l.starts_with("user|") && l.contains("\"failed\""));
                 ChatSummary {
@@ -495,6 +617,8 @@ impl Store {
                     title,
                     server_uuid,
                     server_label,
+                    multi,
+                    servers: tags.remove(&id).unwrap_or_default(),
                     provider_name: settings.provider_id.and_then(|p| names.get(&p).cloned()),
                     model: settings.settings.model,
                     last_activity,
@@ -657,11 +781,18 @@ impl Store {
         let draft = self.meta(&format!("draft:{id}"))?;
         let mut st = self.conn.prepare("SELECT id FROM actions WHERE chat_id = ?1 AND undone = 1").map_err(db_err)?;
         let undone = st.query_map([id], |r| r.get(0)).map_err(db_err)?.collect::<Result<Vec<i64>, _>>().map_err(db_err)?;
+        let servers = self
+            .members(id)?
+            .into_iter()
+            .map(|m| MemberView { uuid: m.uuid, handle: m.handle, label: m.label, ftp: m.ftp, facts: m.facts.map(|f| f.text), removed: m.removed })
+            .collect();
         Ok(ChatView {
             id: chat.id,
             title: chat.title,
             server_uuid: chat.server_uuid,
             server_label: chat.server_label,
+            multi: chat.multi,
+            servers,
             settings: chat.settings,
             facts,
             facts_sent,
@@ -1234,12 +1365,50 @@ pub enum ChatFilter {
     Server { server_uuid: String },
 }
 
+/// A server of a chat with several, as the chat list shows it.
+#[derive(Clone, Debug, Serialize)]
+pub struct ServerTag {
+    pub uuid: String,
+    pub label: String,
+}
+
+/// A server of a chat with several.
+#[derive(Clone, Debug)]
+pub struct Member {
+    pub uuid: String,
+    /// The chat's name for it in tool calls and notes: s1, s2, …
+    pub handle: String,
+    /// Its name when it was added, or when the chat last ran.
+    pub label: String,
+    pub facts: Option<Facts>,
+    /// An FTP server: files only.
+    pub ftp: bool,
+    /// Taken out of the chat: its calls are refused.
+    pub removed: bool,
+}
+
+/// A server of a chat with several, as the chat shows it.
+#[derive(Clone, Debug, Serialize)]
+pub struct MemberView {
+    pub uuid: String,
+    pub handle: String,
+    pub label: String,
+    pub ftp: bool,
+    /// What the facts probe found out about it.
+    pub facts: Option<String>,
+    /// Taken out of the chat: kept for the names on its earlier cards.
+    pub removed: bool,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct ChatSummary {
     pub id: i64,
     pub title: String,
     pub server_uuid: Option<String>,
     pub server_label: Option<String>,
+    /// A chat with several servers (`servers`), not one (`server_uuid`).
+    pub multi: bool,
+    pub servers: Vec<ServerTag>,
     pub provider_name: Option<String>,
     pub model: String,
     pub last_activity: i64,
@@ -1256,6 +1425,8 @@ pub struct ChatRow {
     pub system_prompt: String,
     pub tools: Value,
     pub settings: ChatSettings,
+    /// A chat with several servers: they are in `members`.
+    pub multi: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1264,6 +1435,10 @@ pub struct ChatView {
     pub title: String,
     pub server_uuid: Option<String>,
     pub server_label: Option<String>,
+    pub multi: bool,
+    /// A chat with several servers: every one it has had (`removed` marks
+    /// those taken out).
+    pub servers: Vec<MemberView>,
     pub settings: ChatSettings,
     /// What the facts probe found out about the server.
     pub facts: Option<String>,
@@ -1663,6 +1838,86 @@ mod tests {
         input.base_url = "https://localhost:8000/v1".into();
         s.save_provider(&input).unwrap();
         assert!(s.provider(id).unwrap().view.has_key);
+    }
+
+    #[test]
+    fn a_chats_servers_keep_their_handles_and_a_removed_ones_is_never_reused() {
+        let mut s = Store::for_tests();
+        let c = s.create_chat("c", None, "sys", &Value::Null, &ChatSettings::default()).unwrap();
+        s.make_multi(c, "multi", &json!([])).unwrap();
+        s.add_member(c, "u1", "web", false, None).unwrap();
+        s.add_member(c, "u2", "db", true, Some(r#"{"posix":false,"user":"f","home":"/","text":"kind: ftp","files_only":true}"#)).unwrap();
+        s.remove_member(c, "u1").unwrap();
+        s.add_member(c, "u3", "cache", false, None).unwrap();
+        let m = s.members(c).unwrap();
+        let handles: Vec<(&str, &str, bool)> = m.iter().map(|m| (m.uuid.as_str(), m.handle.as_str(), m.removed)).collect();
+        assert_eq!(handles, [("u1", "s1", true), ("u2", "s2", false), ("u3", "s3", false)], "s1 stays u1's");
+        assert!(m[1].ftp && m[1].facts.as_ref().is_some_and(|f| f.files_only));
+        // Back again: its own handle, under its new name.
+        s.add_member(c, "u1", "web-2", false, None).unwrap();
+        let m = s.members(c).unwrap();
+        assert_eq!((m[0].handle.as_str(), m[0].label.as_str(), m[0].removed), ("s1", "web-2", false));
+        let chat = s.chat(c).unwrap();
+        assert!(chat.multi && chat.server_uuid.is_none());
+        let view = s.chat_view(c).unwrap();
+        assert_eq!(view.servers.len(), 3);
+    }
+
+    #[test]
+    fn the_chat_list_finds_a_chat_by_any_of_its_servers() {
+        let mut s = Store::for_tests();
+        let one = s.create_chat("one", Some(("u1", "web")), "sys", &Value::Null, &ChatSettings::default()).unwrap();
+        let many = s.create_chat("many", None, "sys", &Value::Null, &ChatSettings::default()).unwrap();
+        s.make_multi(many, "multi", &json!([])).unwrap();
+        s.add_member(many, "u1", "web", false, None).unwrap();
+        s.add_member(many, "u2", "db", false, None).unwrap();
+        let empty = s.create_chat("empty", None, "sys", &Value::Null, &ChatSettings::default()).unwrap();
+        s.make_multi(empty, "multi", &json!([])).unwrap();
+        let ids = |s: &Store, f: ChatFilter| s.chats(&f, "").unwrap().into_iter().map(|c| c.id).collect::<Vec<_>>();
+        let mut on_u1 = ids(&s, ChatFilter::Server { server_uuid: "u1".into() });
+        on_u1.sort();
+        assert_eq!(on_u1, [one, many]);
+        assert_eq!(ids(&s, ChatFilter::Server { server_uuid: "u2".into() }), [many]);
+        assert_eq!(ids(&s, ChatFilter::Plain), [empty], "no servers: plain");
+        s.remove_member(many, "u2").unwrap();
+        assert!(ids(&s, ChatFilter::Server { server_uuid: "u2".into() }).is_empty(), "taken out: not listed under it");
+        let listed = s.summary(many).unwrap();
+        assert!(listed.multi);
+        assert_eq!(listed.servers.iter().map(|t| t.label.as_str()).collect::<Vec<_>>(), ["web"]);
+    }
+
+    #[test]
+    fn a_chat_about_one_server_takes_its_files_along_when_it_gets_more() {
+        let mut s = Store::for_tests();
+        let c = s.create_chat("c", Some(("u1", "web")), "sys", &Value::Null, &ChatSettings::default()).unwrap();
+        let other = s.create_chat("o", Some(("u1", "web")), "sys", &Value::Null, &ChatSettings::default()).unwrap();
+        let seen = Stamp { size: 3, mtime: Some(10), sha256: Some("h".into()) };
+        s.set_file_state(c, "/etc/app.conf", &seen, true).unwrap();
+        s.set_file_state(other, "/etc/app.conf", &seen, true).unwrap();
+        s.set_meta(&format!("level_told:{c}"), "ask").unwrap();
+        s.make_multi(c, "multi", &json!([{"name": "run_command"}])).unwrap();
+        let (stamps, written) = s.file_states(c).unwrap();
+        assert_eq!(written, ["u1\n/etc/app.conf"]);
+        assert_eq!(stamps["u1\n/etc/app.conf"], seen);
+        assert!(s.file_states(other).unwrap().0.contains_key("/etc/app.conf"), "another chat's stay as they were");
+        // Done twice, the paths aren't scoped twice.
+        s.make_multi(c, "multi", &json!([])).unwrap();
+        assert!(s.file_states(c).unwrap().0.contains_key("u1\n/etc/app.conf"));
+        let chat = s.chat(c).unwrap();
+        assert_eq!((chat.multi, chat.server_uuid, chat.system_prompt.as_str()), (true, None, "multi"));
+        assert!(s.meta(&format!("level_told:{c}")).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_deleted_chat_takes_its_servers_and_their_note_with_it() {
+        let mut s = Store::for_tests();
+        let c = s.create_chat("c", None, "sys", &Value::Null, &ChatSettings::default()).unwrap();
+        s.make_multi(c, "multi", &json!([])).unwrap();
+        s.add_member(c, "u1", "web", false, None).unwrap();
+        s.set_meta(&format!("servers_told:{c}"), "x").unwrap();
+        s.delete_chat(c, false).unwrap();
+        assert!(s.members(c).unwrap().is_empty());
+        assert!(s.meta(&format!("servers_told:{c}")).unwrap().is_none());
     }
 
     #[test]

@@ -68,11 +68,20 @@ export interface ChatSettings {
   fallback: boolean;
 }
 
+/** A server of a chat with several, as the chat list shows it. */
+export interface ServerTag {
+  uuid: string;
+  label: string;
+}
+
 export interface ChatSummary {
   id: number;
   title: string;
   server_uuid: string | null;
   server_label: string | null;
+  /** A chat with several servers (`servers`), not one (`server_uuid`). */
+  multi: boolean;
+  servers: ServerTag[];
   provider_name: string | null;
   model: string;
   last_activity: number;
@@ -175,6 +184,8 @@ export interface CallRecord {
   preview?: Preview;
   red?: string;
   level?: string;
+  /** In a chat with several servers: the server the call was for (its uuid). */
+  server?: string;
 }
 
 /** The user's answer to a card that waits. */
@@ -200,11 +211,28 @@ export interface ChatItem {
   note?: string;
 }
 
+/** A server of a chat with several. */
+export interface MemberView {
+  uuid: string;
+  /** The chat's name for it in tool calls: s1, s2, … */
+  handle: string;
+  label: string;
+  /** An FTP server: files only. */
+  ftp: boolean;
+  /** What the facts probe found out about it. */
+  facts: string | null;
+  /** Taken out of the chat: kept for the names on its earlier cards. */
+  removed: boolean;
+}
+
 export interface ChatView {
   id: number;
   title: string;
   server_uuid: string | null;
   server_label: string | null;
+  /** A chat with several servers: every one it has had (`removed` marks those taken out). */
+  multi: boolean;
+  servers: MemberView[];
   settings: ChatSettings;
   /** What the facts probe found out about the server. */
   facts: string | null;
@@ -244,7 +272,7 @@ export type AiEvent =
   | { type: "notice"; kind: string; text: string }
   | { type: "usage"; usage: Usage }
   | { type: "context"; used: number; limit: number | null }
-  | { type: "tool_call"; call_id: string; tool: string; input: Record<string, unknown>; needs: "none" | "approval"; reason: string | null; red: string | null; path: string | null; preview: Preview | null }
+  | { type: "tool_call"; call_id: string; tool: string; input: Record<string, unknown>; needs: "none" | "approval"; reason: string | null; red: string | null; path: string | null; preview: Preview | null; server?: string }
   | { type: "tool_running"; call_id: string; how: string; command: string | null }
   | { type: "tool_output"; call_id: string; stream: "out" | "err"; text: string }
   | { type: "tool_result"; call_id: string; record: CallRecord }
@@ -345,6 +373,14 @@ export const consentNote = (p: ProviderView): string | null => {
   return null;
 };
 
+/** A server for a chat with several, and its open session when it has one. */
+export interface ServerPick {
+  serverUuid: string;
+  sessionId: string | null;
+}
+
+const pick = (p: ServerPick) => ({ server_uuid: p.serverUuid, session_id: p.sessionId });
+
 /** An error from a command, without its `[AI] CODE:` tag. */
 export const errText = (e: unknown): string => {
   const s = typeof e === "string" ? e : e instanceof Error ? e.message : String(e);
@@ -386,6 +422,11 @@ export const ai = {
     invoke<ChatSummary[]>("ai_chats_list", { filter, search }),
   createChat: (providerId: number | null, model: string | null, server?: { serverUuid: string; sessionId: string | null }) =>
     invoke<ChatSummary>("ai_chat_create", { input: { provider_id: providerId, model, server_uuid: server?.serverUuid ?? null, session_id: server?.sessionId ?? null } }),
+  /**
+   * Sets a chat's servers: `servers` is the whole list. A chat about one
+   * server, or a plain one, becomes a chat with several.
+   */
+  setChatServers: (chatId: number, servers: ServerPick[]) => invoke<ChatView>("ai_chat_servers", { chatId, servers: servers.map(pick) }),
   lastChat: (serverUuid: string) => invoke<number | null>("ai_last_chat", { serverUuid }),
   loadChat: (chatId: number) => invoke<ChatView>("ai_chat_load", { chatId }),
   setChatSettings: (chatId: number, settings: ChatSettings) => invoke<ChatSettings>("ai_chat_settings", { chatId, settings }),
@@ -399,16 +440,17 @@ export const ai = {
     await invoke<void>("ai_chats_delete_all", { clearActivity });
     window.dispatchEvent(new CustomEvent<AiChatsDeletedDetail>(AI_CHATS_DELETED_EVENT, { detail: { all: true } }));
   },
-  /** `sessionId`: the open session of the chat's server, for its tools. */
-  send: (chatId: number, text: string, onEvent: (e: AiEvent) => void, sessionId: string | null = null) => {
+  /** `sessionId`: the open session of the chat's server, for its tools.
+   *  `sessions`: in a chat with several, each server's open session by uuid. */
+  send: (chatId: number, text: string, onEvent: (e: AiEvent) => void, sessionId: string | null = null, sessions: Record<string, string> | null = null) => {
     const channel = new Channel<AiEvent>();
     channel.onmessage = onEvent;
-    return invoke<number>("ai_send", { input: { chat_id: chatId, text, session_id: sessionId }, onEvent: channel });
+    return invoke<number>("ai_send", { input: { chat_id: chatId, text, session_id: sessionId, sessions }, onEvent: channel });
   },
-  retry: (chatId: number, onEvent: (e: AiEvent) => void, sessionId: string | null = null) => {
+  retry: (chatId: number, onEvent: (e: AiEvent) => void, sessionId: string | null = null, sessions: Record<string, string> | null = null) => {
     const channel = new Channel<AiEvent>();
     channel.onmessage = onEvent;
-    return invoke<number>("ai_retry", { chatId, sessionId, onEvent: channel });
+    return invoke<number>("ai_retry", { chatId, sessionId, sessions, onEvent: channel });
   },
   stop: (runId: number) => invoke<void>("ai_stop", { runId }),
   /** Stops every run that acts through this session, from the AI tab or the AI page: the AI terminal's Ctrl+C. */
@@ -446,8 +488,8 @@ export const ai = {
    * the chat; a new chat on the same server and settings gets it as a draft.
    * The old chat stays.
    */
-  continueChat: (chatId: number, sessionId: string | null) =>
-    invoke<{ chat: ChatSummary; draft: string }>("ai_chat_continue", { chatId, sessionId }),
+  continueChat: (chatId: number, sessionId: string | null, sessions: Record<string, string> | null = null) =>
+    invoke<{ chat: ChatSummary; draft: string }>("ai_chat_continue", { chatId, sessionId, sessions }),
   /** Stops whatever runs for this chat (the summary of continueChat included). */
   stopChat: (chatId: number) => invoke<void>("ai_chat_stop", { chatId }),
   /** Saves the open profile's assistant data now, for Lock to ask when it can't. */

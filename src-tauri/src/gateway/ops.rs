@@ -347,7 +347,7 @@ pub async fn facts(hub: &Hub, connection: u64, access: &str, stop: watch::Receiv
             return unrun(hub, &grant, record, "refused", &why).await;
         }
     } else {
-        hub.call_event(&grant, AiEvent::ToolCall { call_id: record.id.clone(), tool: record.tool.clone(), input: record.input.clone(), needs: "none".into(), reason: None, red: None, path: None, preview: None });
+        hub.call_event(&grant, AiEvent::ToolCall { call_id: record.id.clone(), tool: record.tool.clone(), input: record.input.clone(), needs: "none".into(), reason: None, red: None, path: None, preview: None, server: None });
         record.how = Some("read_only".into());
     }
     hub.call_event(&grant, AiEvent::ToolRunning { call_id: record.id.clone(), how: record.how.clone().unwrap_or_default(), command: None });
@@ -431,7 +431,7 @@ pub async fn run(hub: &Hub, connection: u64, access: &str, command: String, time
     let how = match decision {
         Decision::Refuse(why) => return unrun(hub, &grant, record, "refused", &why).await,
         Decision::Allow(how) => {
-            hub.call_event(&grant, AiEvent::ToolCall { call_id: record.id.clone(), tool: record.tool.clone(), input: record.input.clone(), needs: "none".into(), reason: None, red: None, path: None, preview: None });
+            hub.call_event(&grant, AiEvent::ToolCall { call_id: record.id.clone(), tool: record.tool.clone(), input: record.input.clone(), needs: "none".into(), reason: None, red: None, path: None, preview: None, server: None });
             how_name(how).to_string()
         }
         Decision::Ask { reason, red } => {
@@ -651,7 +651,7 @@ pub async fn file(hub: &Hub, connection: u64, access: &str, tool: FileTool, stop
     let how = match decision {
         Decision::Refuse(why) => return unrun(hub, &grant, record, "refused", &why).await,
         Decision::Allow(how) => {
-            hub.call_event(&grant, AiEvent::ToolCall { call_id: record.id.clone(), tool: record.tool.clone(), input: record.input.clone(), needs: "none".into(), reason: None, red: None, path: record.path.clone(), preview: record.preview.clone() });
+            hub.call_event(&grant, AiEvent::ToolCall { call_id: record.id.clone(), tool: record.tool.clone(), input: record.input.clone(), needs: "none".into(), reason: None, red: None, path: record.path.clone(), preview: record.preview.clone(), server: None });
             how_name(how).to_string()
         }
         Decision::Ask { reason, red } => {

@@ -270,7 +270,11 @@ export const AiTerminal = ({ feed, active, onStop }: Props) => {
       if (gone || feed.chatId() !== chatId) return;
       const current = feed.current();
       const inRun = new Set(current.flatMap((e) => (e.type === "tool_call" || e.type === "tool_result" ? [e.call_id] : [])));
-      const earlier = records.filter((r) => !inRun.has(r.id));
+      // A chat with several servers: this session's server's commands only (a
+      // call that named no server of the chat ran nowhere).
+      const own = feed.server();
+      const mine = (r: CallRecord) => (r.server ? r.server === own : r.input?.server === undefined);
+      const earlier = records.filter((r) => !inRun.has(r.id) && mine(r));
       if (earlier.length) {
         term.write(`${DIM("── earlier in this chat ──")}\r\n`);
         earlier.forEach(writeRecord);

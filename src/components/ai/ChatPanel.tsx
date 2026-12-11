@@ -1,18 +1,21 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Send, Square, RotateCcw, Flag, ChevronDown, ChevronUp, MoreHorizontal, Pencil, Trash2, Loader2, ArrowLeft, Paperclip, SlidersHorizontal, MessageSquarePlus } from "lucide-react";
+import { Send, Square, RotateCcw, Flag, ChevronDown, ChevronUp, MoreHorizontal, Pencil, Trash2, Loader2, ArrowLeft, Paperclip, SlidersHorizontal, MessageSquarePlus, Copy, Check, ArrowDown, ServerCog } from "lucide-react";
 import { useConfirm, useTextPrompt } from "../../ui/confirm";
 import { openFeedback } from "../Feedback";
 import { Markdown } from "./Markdown";
 import { ToolCard, fromRecord, LIVE_CAP, type LiveCall } from "./ToolCard";
 import { effortChoices, effortLabel } from "./AiSettings";
 import { FullAccessBanner } from "./LevelPicker";
+import { ServerBar, ServerPicker, CONVERT_NOTE, type ChatServer } from "./ServerBar";
 import {
   ai, consentNeeded, consentNote, errText, undoChangedQuestion, CONTEXT_WARN, AI_CHATS_DELETED_EVENT, AI_LEVEL_EVENT,
-  type AiChatsDeletedDetail, type AiEvent, type AiLevelDetail, type Answer, type ChatItem, type ChatSettings, type ChatView, type ContextUse, type Level, type LevelInfo,
+  type AiChatsDeletedDetail, type AiEvent, type AiLevelDetail, type Answer, type CallRecord, type ChatItem, type ChatSettings, type ChatView, type ContextUse, type Level, type LevelInfo,
   type ProviderView, type Usage,
 } from "../../util/aiApi";
 import { feedOf, type AiFeed } from "../../util/aiEvents";
+import { useAiServers, sessionsOf, connectServer } from "../../util/aiServers";
+import { copyText } from "../../util/clipboard";
 import { IS_MOBILE } from "../../util/platform";
 import { markBusy } from "../../util/detach";
 import { t } from "../../i18n";
@@ -69,8 +72,11 @@ interface Props {
   sessionId?: string | null;
   /** The server's level, for what the cards offer. */
   level?: Level | null;
-  /** Every event of a run, for the AI terminal. */
-  onRunEvent?: (e: AiEvent) => void;
+  /** Every event of a run, for the AI terminal. `routed`: a chat with
+   *  several servers sent it to each server's AI terminal itself. */
+  onRunEvent?: (e: AiEvent, routed: boolean) => void;
+  /** In a session's AI tab: the tab's server (its uuid). */
+  tabServer?: string | null;
   attach?: Attach;
   /** The AI tab's own controls: what takes the title's place (its chat
    *  picker), what ends the bar, what the options drawer adds, and the notes
@@ -149,7 +155,7 @@ const reduce = (l: Live, e: AiEvent): Live => {
     case "usage": return { ...l, usage: e.usage };
     case "context": return { ...l, context: { used: e.used, limit: e.limit } };
     case "tool_call":
-      return addCard(l, e.call_id, { id: e.call_id, tool: e.tool, input: e.input, needs: e.needs, reason: e.reason, red: e.red, path: e.path, preview: e.preview, how: null, command: null, out: "", err: "", started: null, record: null });
+      return addCard(l, e.call_id, { id: e.call_id, tool: e.tool, input: e.input, needs: e.needs, reason: e.reason, red: e.red, path: e.path, preview: e.preview, how: null, command: null, out: "", err: "", started: null, record: null, server: e.server ?? null });
     case "tool_running": {
       const key = l.cards[e.call_id];
       const c = l.calls[key];
@@ -175,9 +181,83 @@ const reduce = (l: Live, e: AiEvent): Live => {
   }
 };
 
+/** A button that copies `text`, and says so for a moment. */
+const CopyButton = ({ text, label, className }: { text: () => string; label: string; className: string }) => {
+  const [done, setDone] = useState(false);
+  useEffect(() => {
+    if (!done) return;
+    const t = window.setTimeout(() => setDone(false), 1500);
+    return () => window.clearTimeout(t);
+  }, [done]);
+  return (
+    <button
+      type="button"
+      aria-label={done ? "Copied" : label}
+      title={done ? "Copied" : label}
+      onClick={() => void copyText(text()).then(() => setDone(true)).catch(() => {})}
+      className={className}
+    >
+      {done ? <Check size={11} className="text-emerald-400" /> : <Copy size={11} />}
+    </button>
+  );
+};
+
+/** The menu's "Copy chat": the whole chat as Markdown. */
+const CopyChatItem = ({ text, onDone }: { text: () => string; onDone: () => void }) => {
+  const [state, setState] = useState<"idle" | "done" | "failed">("idle");
+  // The latest: a reply streaming in renders the menu again every few ms.
+  const doneRef = useRef(onDone);
+  doneRef.current = onDone;
+  useEffect(() => {
+    if (state === "idle") return;
+    const t = window.setTimeout(() => { setState("idle"); if (state === "done") doneRef.current(); }, 700);
+    return () => window.clearTimeout(t);
+  }, [state]);
+  return (
+    <button type="button" className="w-full text-left px-3 py-3 sm:py-2 rounded-lg hover:bg-white/5 text-zinc-200 flex items-center gap-2"
+      title="The whole chat as Markdown: messages, commands and notes"
+      onClick={() => void copyText(text()).then(() => setState("done")).catch(() => setState("failed"))}>
+      {state === "done" ? <Check size={12} className="text-emerald-400" /> : <Copy size={12} />}
+      {state === "done" ? "Copied" : state === "failed" ? "Couldn't copy" : "Copy chat"}
+    </button>
+  );
+};
+
+/** A fence longer than any run of backticks in `text`, so the block holds it whole. */
+const fenceFor = (text: string) => "`".repeat(Math.max(3, ...Array.from(text.matchAll(/`+/g), (m) => m[0].length + 1)));
+
+/** What one call did, for the chat's copy as Markdown. */
+const callMarkdown = (c: CallRecord, where: string): string => {
+  const on = where ? ` on ${where}` : "";
+  const end = c.summary || c.state;
+  if (c.tool === "run_command") {
+    const cmd = c.command || String(c.input.command ?? "");
+    const f = fenceFor(cmd);
+    return `Command${on} (${end}):\n\n${f}sh\n${cmd}\n${f}`;
+  }
+  const verb: Record<string, string> = { list_directory: "Listed", read_file: "Read", write_file: "Wrote", edit_file: "Edited" };
+  return `${verb[c.tool] ?? c.tool}${on}: \`${c.path || String(c.input.path ?? "")}\` (${end})`;
+};
+
+/** The whole chat as Markdown: the messages, the calls, and the chat's notes. */
+const chatMarkdown = (v: ChatView, nameOf: (uuid: string | undefined) => string | null): string => {
+  const out = [`# ${v.title}`];
+  for (const i of v.items) {
+    if (i.kind === "note") {
+      if (i.text) out.push(`*${i.text}*`);
+    } else if (i.kind === "user") {
+      if (!i.results && i.text) out.push(`**You:**\n\n${i.text}`);
+    } else {
+      if (i.text) out.push(`**Assistant:**\n\n${i.text}`);
+      for (const c of i.calls ?? []) out.push(callMarkdown(c, nameOf(c.server) ?? ""));
+    }
+  }
+  return `${out.join("\n\n")}\n`;
+};
+
 export const ChatPanel = ({
   chatId, providers, onChanged, onDeleted, onBack, onInsert, sessionId: givenSession = null, level: givenLevel = null, onRunEvent, attach,
-  titleSlot, barEnd, drawerExtra, banner, onContinued, onOpenServer, sessions, onContinuing, onBusy, elsewhere = false,
+  titleSlot, barEnd, drawerExtra, banner, onContinued, onOpenServer, sessions, onContinuing, onBusy, elsewhere = false, tabServer = null,
 }: Props) => {
   const confirm = useConfirm();
   const prompt = useTextPrompt();
@@ -200,6 +280,54 @@ export const ChatPanel = ({
     return () => { gone = true; window.removeEventListener(AI_LEVEL_EVENT, onChange); };
   }, [pageServer, sessionId]);
   const level = givenLevel ?? pageLevel?.level ?? null;
+
+  // A chat with several servers: its servers, each one's open session (from
+  // its own tab) and level. A chat about one server shows its server the same
+  // way on the AI page, where servers can be added to it.
+  const allServers = useAiServers();
+  const multi = !!view?.multi;
+  const members = useMemo<ChatServer[]>(() => {
+    if (!view) return [];
+    if (view.multi) return view.servers.filter((s) => !s.removed).map((s) => ({ uuid: s.uuid, label: s.label, handle: s.handle, ftp: s.ftp, facts: s.facts }));
+    if (view.server_uuid) {
+      return [{ uuid: view.server_uuid, label: view.server_label ?? "Server", handle: null, ftp: !!allServers.find((x) => x.uuid === view.server_uuid)?.ftp, facts: view.facts }];
+    }
+    return [];
+  }, [view, allServers]);
+  const memberKey = members.map((m) => m.uuid).join(",");
+  /** The open session of each server in `uuids`: the tab's own one as the tab has it. */
+  const sessionsFor = useCallback((uuids: string[]) => {
+    const out = sessionsOf(allServers, uuids);
+    if (tabServer && givenSession && uuids.includes(tabServer)) out[tabServer] = givenSession;
+    return out;
+  }, [allServers, tabServer, givenSession]);
+  const memberSessions = useMemo(() => sessionsFor(memberKey ? memberKey.split(",") : []), [sessionsFor, memberKey]);
+  const sessionsKey = JSON.stringify(memberSessions);
+  const [memberLevels, setMemberLevels] = useState<Record<string, LevelInfo>>({});
+  useEffect(() => {
+    if (!multi || !memberKey) { setMemberLevels({}); return; }
+    let gone = false;
+    const uuids = memberKey.split(",");
+    const now: Record<string, string> = JSON.parse(sessionsKey);
+    const read = (uuid: string) =>
+      ai.levelInfo(uuid, now[uuid] ?? null).then((i) => { if (!gone) setMemberLevels((l) => ({ ...l, [uuid]: i })); }).catch(() => {});
+    uuids.forEach((u) => void read(u));
+    const onChange = (e: Event) => {
+      const u = (e as CustomEvent<AiLevelDetail>).detail?.serverUuid;
+      if (u && uuids.includes(u)) void read(u);
+    };
+    window.addEventListener(AI_LEVEL_EVENT, onChange);
+    return () => { gone = true; window.removeEventListener(AI_LEVEL_EVENT, onChange); };
+  }, [multi, memberKey, sessionsKey]);
+  /** A server's name on a card, from every server the chat has had. */
+  const nameOf = useCallback((uuid: string | undefined | null) => (uuid ? view?.servers.find((s) => s.uuid === uuid)?.label ?? null : null), [view]);
+  // The picker to add servers is open (from the bar, or the menu).
+  const [adding, setAdding] = useState(false);
+  // The servers each call of a run is for, by call id: its events go to that
+  // server's AI terminal.
+  const callServer = useRef(new Map<string, string>());
+  const runFeeds = useRef<{ by: Record<string, AiFeed>; all: AiFeed[] } | null>(null);
+
   const alive = useRef(true);
   useEffect(() => {
     alive.current = true;
@@ -367,20 +495,48 @@ export const ChatPanel = ({
     if (above > 0) el.scrollTop -= above + 8;
   }, [view, live]);
 
+  // Scrolled up from the end: a button brings the end back.
+  const [away, setAway] = useState(false);
   const onScroll = () => {
     const el = scroller.current;
-    if (el) stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
+    if (!el) return;
+    stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
+    setAway(el.scrollHeight - el.scrollTop - el.clientHeight > 240);
+  };
+  const toEnd = () => {
+    const el = scroller.current;
+    if (!el) return;
+    stick.current = true;
+    el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
   };
 
   const onEvent = useCallback((e: AiEvent) => {
+    const routed = runFeeds.current;
     // The AI tab's own handler hears a run to its end, even once this view is
     // gone (its chat deleted while answering): the tab is held until then.
-    runEvent.current?.(e);
+    runEvent.current?.(e, !!routed);
     // Nothing else does once this view is gone: a run winding down after Lock
     // reaches no session's feed (the next profile's have the same ids) and
     // reloads nothing.
     if (!alive.current) return;
-    runFeed.current?.emit(e);
+    if (routed) {
+      // A chat with several servers: a call's events go to its server's AI
+      // terminal, the run's own (start, end) to each of them.
+      let uuid: string | undefined;
+      if (e.type === "tool_call") {
+        uuid = e.server;
+        if (uuid) callServer.current.set(e.call_id, uuid);
+      } else if (e.type === "tool_running" || e.type === "tool_output") {
+        uuid = callServer.current.get(e.call_id);
+      } else if (e.type === "tool_result") {
+        uuid = e.record.server ?? callServer.current.get(e.call_id);
+      } else {
+        routed.all.forEach((f) => f.emit(e));
+      }
+      if (uuid) routed.by[uuid]?.emit(e);
+    } else {
+      runFeed.current?.emit(e);
+    }
     setLive((cur) => reduce(cur ?? fresh(""), e));
     if (e.type === "run_finished") {
       // A failed run marks its message ("No answer: …"), which the reload
@@ -432,9 +588,24 @@ export const ChatPanel = ({
     setError(null);
     startedAt.current = performance.now();
     stick.current = true;
-    runFeed.current = onPage && sessionId ? feedOf(sessionId) : undefined;
+    callServer.current.clear();
+    if (multi) {
+      // Each server's feed, taken now: a later session with the same id (the
+      // next profile's) never gets this run's events.
+      const by: Record<string, AiFeed> = {};
+      for (const [uuid, sid] of Object.entries(memberSessions)) {
+        const f = feedOf(sid);
+        if (f) by[uuid] = f;
+      }
+      runFeeds.current = { by, all: Object.values(by) };
+      runFeed.current = undefined;
+    } else {
+      runFeeds.current = null;
+      runFeed.current = onPage && sessionId ? feedOf(sessionId) : undefined;
+    }
     setLive(fresh(settings?.model ?? ""));
-    const go = () => (kind === "send" ? ai.send(chatId, body ?? "", onEvent, sessionId) : ai.retry(chatId, onEvent, sessionId));
+    const runSessions = multi ? memberSessions : null;
+    const go = () => (kind === "send" ? ai.send(chatId, body ?? "", onEvent, sessionId, runSessions) : ai.retry(chatId, onEvent, sessionId, runSessions));
     try {
       await go();
       if (kind === "send") void load();
@@ -492,20 +663,40 @@ export const ChatPanel = ({
 
   // The card's path and this chat go with the id: a log entry that isn't
   // this card's change is refused.
-  const undo = async (actionId: number, path: string) => {
-    if (!sessionId) {
-      setError("Open the server's session to undo a change.");
+  // In a chat with several servers, through the session of the card's server.
+  const undo = async (actionId: number, path: string, server?: string | null) => {
+    const sid = multi ? (server ? memberSessions[server] ?? null : null) : sessionId;
+    if (!sid) {
+      setError(multi && server ? `Connect ${nameOf(server) ?? "the server"} to undo a change there.` : "Open the server's session to undo a change.");
       return;
     }
     try {
-      await ai.undo(actionId, sessionId, false, path, chatId);
+      await ai.undo(actionId, sid, false, path, chatId);
     } catch (e) {
       if (!String(e).startsWith("[AI] UNDO_CHANGED")) { setError(errText(e)); return; }
       const ok = await confirm(undoChangedQuestion(path));
       if (!ok) return;
-      try { await ai.undo(actionId, sessionId, true, path, chatId); } catch (e2) { setError(errText(e2)); return; }
+      try { await ai.undo(actionId, sid, true, path, chatId); } catch (e2) { setError(errText(e2)); return; }
     }
     await load();
+  };
+  /** Undo for a card, when its server's session is open. */
+  const undoFor = (server: string | null | undefined) => {
+    const ok = multi ? !!server && !!memberSessions[server] : !!sessionId;
+    return ok ? (actionId: number, path: string) => void undo(actionId, path, server) : undefined;
+  };
+
+  /** Sets the chat's servers (the whole list): it becomes one with several
+   *  if it isn't. New servers are probed through their open sessions. */
+  const setServers = async (uuids: string[]) => {
+    setError(null);
+    try {
+      const v = await ai.setChatServers(chatId, uuids.map((u) => ({ serverUuid: u, sessionId: sessionsFor([u])[u] ?? null })));
+      if (alive.current) setView(v);
+      onChanged();
+    } catch (e) {
+      if (alive.current) setError(errText(e));
+    }
   };
 
   const change = async (patch: Partial<ChatSettings>) => {
@@ -535,9 +726,10 @@ export const ChatPanel = ({
 
   const remove = async () => {
     setMenu(false);
+    const hadServers = !!view?.server_uuid || !!view?.servers.length;
     const ok = await confirm({
       title: "Delete this chat?",
-      message: view?.server_uuid
+      message: hadServers
         ? "It is removed from this device.\n\nThe activity log keeps the commands the assistant ran in it and the earlier content of files it changed, for up to 90 days. You can clear the log in Activity."
         : "It is removed from this device.",
       okLabel: "Delete",
@@ -546,7 +738,7 @@ export const ChatPanel = ({
     });
     if (!ok) return;
     // A server chat's commands and earlier file contents can go with it.
-    const clear = !!view?.server_uuid && (await confirm({
+    const clear = hadServers && (await confirm({
       title: "Clear its activity too?",
       message: "The activity log keeps the commands this chat ran and the earlier content of files it changed, for up to 90 days. Clear them now? Then its changes can't be undone.",
       okLabel: "Clear them",
@@ -637,7 +829,7 @@ export const ChatPanel = ({
     startedAt.current = performance.now();
     setContinuing(true);
     onContinuing?.(true);
-    const go = () => ai.continueChat(chatId, sessionId);
+    const go = () => ai.continueChat(chatId, sessionId, multi ? memberSessions : null);
     try {
       let r;
       try {
@@ -697,9 +889,19 @@ export const ChatPanel = ({
   const share = context?.limit ? context.used / context.limit : null;
   const canContinue = !!onContinued && view.items.some((i) => i.kind === "assistant");
   const serverChat = !!view.server_uuid;
-  // Only at Ask: at Ask every command, the list's commands ask too.
-  const canAlways = level === "ask";
+  // Only at Ask: at Ask every command, the list's commands ask too. In a chat
+  // with several servers, by the card's server.
+  const canAlwaysOn = (server: string | null | undefined) => (multi ? !!server && memberLevels[server]?.level === "ask" : level === "ask");
   const lastText = live ? live.segs.map((s, i) => (s.kind === "text" ? i : -1)).reduce((a, b) => Math.max(a, b), -1) : -1;
+  // The server bar: a chat with several servers always; on the AI page any
+  // chat (servers can be added to it); in a tab, a chat about the tab's
+  // server only while servers are being added (the tab's bar has its level).
+  const showBar = multi || onPage || adding;
+  const barLevels: Record<string, LevelInfo | undefined> = multi ? memberLevels : view.server_uuid && pageLevel ? { [view.server_uuid]: pageLevel } : {};
+  // Adding a server makes a chat with history one with several: said once, in the picker.
+  const converts = !multi && view.items.length > 0;
+  const fullMembers = multi ? members.filter((m) => memberLevels[m.uuid]?.level === "full" && memberSessions[m.uuid]) : [];
+  const autoMembers = multi ? members.filter((m) => memberLevels[m.uuid]?.level === "auto") : [];
 
   return (
     <div className="flex-1 flex flex-col min-h-0 min-w-0">
@@ -735,6 +937,11 @@ export const ChatPanel = ({
                 <button type="button" className="w-full text-left px-3 py-3 sm:py-2 rounded-lg hover:bg-white/5 text-zinc-200 flex items-center gap-2" onClick={() => void rename()}>
                   <Pencil size={12} /> Rename
                 </button>
+                <button type="button" disabled={running} className="w-full text-left px-3 py-3 sm:py-2 rounded-lg hover:bg-white/5 text-zinc-200 flex items-center gap-2 disabled:opacity-40"
+                  title="Let the assistant work on more servers in this chat" onClick={() => { setMenu(false); setAdding(true); }}>
+                  <ServerCog size={12} /> Add servers
+                </button>
+                <CopyChatItem text={() => chatMarkdown(view, nameOf)} onDone={() => setMenu(false)} />
                 {canContinue && (
                   <button type="button" disabled={running} className="w-full text-left px-3 py-3 sm:py-2 rounded-lg hover:bg-white/5 text-zinc-200 flex items-center gap-2 disabled:opacity-40"
                     title="A new chat that starts from a summary of this one" onClick={() => { setMenu(false); void continueNew(); }}>
@@ -822,6 +1029,29 @@ export const ChatPanel = ({
           </div>
         )}
       </div>
+      {showBar && (
+        <ServerBar
+          members={members}
+          all={allServers}
+          sessions={multi ? memberSessions : view.server_uuid && sessionId ? { [view.server_uuid]: sessionId } : {}}
+          levels={barLevels}
+          onLevel={(uuid, info) => (multi ? setMemberLevels((l) => ({ ...l, [uuid]: info })) : setPageLevel(info))}
+          busy={running}
+          converts={converts}
+          onSet={setServers}
+          adding={adding}
+          onAdding={setAdding}
+        />
+      )}
+      {fullMembers.map((m) => (
+        <FullAccessBanner key={m.uuid} serverName={memberLevels[m.uuid]?.name || m.label} serverUuid={m.uuid} sessionId={memberSessions[m.uuid]} info={memberLevels[m.uuid]}
+          onChanged={(i) => setMemberLevels((l) => ({ ...l, [m.uuid]: i }))} />
+      ))}
+      {multi && members.length === 1 && autoMembers.length === 1 && (
+        <div className="shrink-0 px-3 py-1 text-[11px] text-rose-200 border-b border-rose-500/30 bg-rose-500/10">
+          Auto on {autoMembers[0].label}: commands run without asking, except ones that look risky.
+        </div>
+      )}
       {onPage && pageServer && sessionId && pageLevel?.level === "full" && (
         <FullAccessBanner serverName={pageLevel.name || view.server_label || "this server"} serverUuid={pageServer} sessionId={sessionId} info={pageLevel} onChanged={setPageLevel} />
       )}
@@ -841,7 +1071,13 @@ export const ChatPanel = ({
       )}
       {onPage && serverChat && !sessionId && (
         <div className="shrink-0 px-3 py-1 text-[11px] text-amber-300/80 border-b border-white/5 flex flex-wrap items-center gap-x-2 gap-y-1">
-          <span className="flex-1 min-w-[12rem]">The assistant can't reach {view.server_label ?? "this server"} from here. Continue this chat in the server's AI tab to let it act there.</span>
+          <span className="flex-1 min-w-[12rem]">The assistant can't reach {view.server_label ?? "this server"}: it isn't connected.</span>
+          {view.server_uuid && allServers.some((s) => s.uuid === view.server_uuid) && (
+            <button type="button" onClick={() => connectServer(view.server_uuid!)}
+              className="h-10 sm:h-7 px-2.5 rounded-lg text-[11px] font-semibold border border-amber-400/30 text-amber-200 hover:bg-amber-500/10">
+              Connect
+            </button>
+          )}
           {onOpenServer && view.server_uuid && (
             <button type="button" onClick={() => onOpenServer(view.server_uuid!, chatId)} disabled={running}
               className="h-10 sm:h-7 px-2.5 rounded-lg text-[11px] font-semibold border border-amber-400/30 text-amber-200 hover:bg-amber-500/10 disabled:opacity-40">
@@ -852,7 +1088,8 @@ export const ChatPanel = ({
       )}
       {banner}
 
-      <div ref={scroller} onScroll={onScroll} className="flex-1 min-h-0 overflow-y-auto px-3 py-4 space-y-4">
+      {/* The app keeps text from being selected; a chat's text is there to be read, selected and copied. */}
+      <div ref={scroller} onScroll={onScroll} className="relative flex-1 min-h-0 overflow-y-auto px-3 py-4 space-y-4 select-text cursor-auto">
         {view.facts && (
           <details className="rounded-lg border border-white/5 bg-white/[0.02] text-[11.5px]">
             <summary className="cursor-pointer select-none px-3 py-3 sm:py-1.5 text-zinc-500">
@@ -862,19 +1099,34 @@ export const ChatPanel = ({
           </details>
         )}
         {view.items.length === 0 && !live && (
-          <div className="text-center text-zinc-500 text-[13px] mt-10">
-            {serverChat ? `Ask about ${view.server_label ?? "this server"}. The assistant acts only within the level set for it.` : "Ask anything. This chat has no access to any server."}
-          </div>
+          members.length === 0 && (multi || onPage) && !adding ? (
+            <div className="max-w-md mx-auto mt-6 space-y-3 select-none">
+              <div className="text-center space-y-1">
+                <p className="text-[13.5px] text-zinc-200">Ask anything.</p>
+                <p className="text-[12px] text-zinc-500">To let the assistant work on your servers, pick them here. It can use several at once, for jobs that need them together; each one keeps its own permission level.</p>
+              </div>
+              <div className="rounded-xl border border-white/10 bg-white/[0.02] overflow-hidden">
+                <ServerPicker all={allServers} taken={[]} okLabel="Use in this chat" disabled={running} onPick={(uuids) => void setServers(uuids)} />
+              </div>
+            </div>
+          ) : (
+            <div className="text-center text-zinc-500 text-[13px] mt-10 select-none">
+              {multi && members.length > 0
+                ? `Ask about ${members.map((m) => m.label).join(", ")}. The assistant acts on each one only within the level set for it.`
+                : serverChat ? `Ask about ${view.server_label ?? "this server"}. The assistant acts only within the level set for it.` : "Ask anything. This chat has no access to any server."}
+            </div>
+          )
         )}
         {view.items.map((item, i) => (
-          <Item key={`${item.kind}-${item.seq ?? `n${i}`}`} item={item} onOpenLink={openLink} onInsert={onInsert} onReport={report} onUndo={sessionId ? undo : undefined} undone={view.undone} />
+          <Item key={`${item.kind}-${item.seq ?? `n${i}`}`} item={item} onOpenLink={openLink} onInsert={onInsert} onReport={report} undoFor={undoFor} nameOf={multi ? nameOf : undefined} undone={view.undone} />
         ))}
         {live && (
           <div className="space-y-2">
             {live.segs.map((s, i) =>
               s.kind === "call" ? (
                 live.calls[s.key] && (
-                  <ToolCard key={s.key} call={live.calls[s.key]} live canAlways={canAlways} onDecide={(a) => decide(live.calls[s.key].id, a)} onStop={stop} onUndo={sessionId ? undo : undefined} />
+                  <ToolCard key={s.key} call={live.calls[s.key]} live canAlways={canAlwaysOn(live.calls[s.key].server)} onDecide={(a) => decide(live.calls[s.key].id, a)} onStop={stop}
+                    onUndo={undoFor(live.calls[s.key].server)} serverName={multi ? nameOf(live.calls[s.key].server) : null} />
                 )
               ) : s.kind === "thinking" ? (
                 <Thinking key={i} text={s.text} open={i === live.segs.length - 1} />
@@ -922,6 +1174,14 @@ export const ChatPanel = ({
           <button type="button" onClick={() => void start("retry")} className="h-10 sm:h-8 px-3 rounded-lg text-[12px] font-semibold border border-white/10 text-zinc-300 hover:bg-white/5 flex items-center gap-1.5">
             <RotateCcw size={12} /> Try again
           </button>
+        )}
+        {away && (
+          <div className="sticky bottom-0 flex justify-center pointer-events-none select-none">
+            <button type="button" onClick={toEnd} aria-label="Jump to the latest"
+              className="pointer-events-auto h-10 sm:h-8 px-3 rounded-full border border-white/10 bg-shade-16161a/95 shadow-lg shadow-black/40 text-[11.5px] text-zinc-300 hover:text-zinc-100 flex items-center gap-1.5">
+              <ArrowDown size={12} /> {live ? "Follow the reply" : "Latest"}
+            </button>
+          </div>
         )}
       </div>
 
@@ -1029,12 +1289,18 @@ const Failed = ({ failed }: { failed: NonNullable<ChatItem["failed"]> }) => (
   </div>
 );
 
-const Item = ({ item, onOpenLink, onInsert, onReport, onUndo, undone }: {
+/** A small icon button under a message: as tall as a finger on a phone. */
+const msgIcon = "h-10 w-10 -my-3 sm:h-auto sm:w-auto sm:my-0 sm:p-1 flex items-center justify-center rounded hover:bg-white/5 hover:text-zinc-300";
+
+const Item = ({ item, onOpenLink, onInsert, onReport, undoFor, nameOf, undone }: {
   item: ChatItem;
   onOpenLink: (url: string) => void;
   onInsert?: (code: string) => void;
   onReport: (item: ChatItem) => void;
-  onUndo?: (actionId: number, path: string) => void;
+  /** Undo for a card of this server, when it can be undone from here. */
+  undoFor: (server: string | null | undefined) => ((actionId: number, path: string) => void) | undefined;
+  /** In a chat with several servers: a card's server's name. */
+  nameOf?: (uuid: string | undefined) => string | null;
   undone: number[];
 }) => {
   if (item.kind === "note") {
@@ -1045,8 +1311,13 @@ const Item = ({ item, onOpenLink, onInsert, onReport, onUndo, undone }: {
     // A turn of tool results isn't a message: only what happened after it shows.
     if (item.results) return item.failed ? <div className="flex flex-col items-end"><Failed failed={item.failed} /></div> : null;
     return (
-      <div className="flex flex-col items-end gap-1">
+      <div className="group flex flex-col items-end gap-1">
         <div className="max-w-[85%] rounded-2xl rounded-br-md bg-primary/10 border border-primary/20 px-3 py-2 text-[13.5px] text-zinc-100 whitespace-pre-wrap break-words" dir="auto">{item.text}</div>
+        {item.text && (
+          <div className="select-none text-zinc-600 sm:opacity-0 sm:group-hover:opacity-100 sm:focus-within:opacity-100 transition-opacity">
+            <CopyButton text={() => item.text ?? ""} label="Copy this message" className={msgIcon} />
+          </div>
+        )}
         {item.failed && <Failed failed={item.failed} />}
       </div>
     );
@@ -1061,15 +1332,19 @@ const Item = ({ item, onOpenLink, onInsert, onReport, onUndo, undone }: {
       )}
       {/* Keyed by place: two calls can have the same id. */}
       {item.calls?.map((c, j) => (
-        <ToolCard key={j} call={fromRecord(c)} live={false} canAlways={false} onDecide={async () => {}} onUndo={onUndo} undone={c.action_id != null && undone.includes(c.action_id)} />
+        <ToolCard key={j} call={fromRecord(c)} live={false} canAlways={false} onDecide={async () => {}} onUndo={undoFor(c.server)}
+          undone={c.action_id != null && undone.includes(c.action_id)} serverName={nameOf?.(c.server) ?? null} />
       ))}
-      <div className="flex items-center gap-2 text-[10.5px] text-zinc-600">
+      <div className="flex items-center gap-2 text-[10.5px] text-zinc-600 select-none">
         {item.model && <span>{item.model}</span>}
         {item.answered_by && <span className="text-amber-400/80">· answered by {item.answered_by}</span>}
         {item.usage && <span>· {fmt(item.usage.input)} in · {fmt(item.usage.output)} out</span>}
-        <button type="button" aria-label="Report this reply" title="Report this reply" onClick={() => onReport(item)} className="ml-auto h-10 w-10 -my-3 -mr-2 sm:h-auto sm:w-auto sm:my-0 sm:mr-0 sm:p-1 flex items-center justify-center rounded hover:bg-white/5 hover:text-zinc-400">
-          <Flag size={11} />
-        </button>
+        <span className="ml-auto flex items-center gap-1 -mr-2 sm:mr-0">
+          {item.text && <CopyButton text={() => item.text ?? ""} label="Copy this reply (Markdown)" className={msgIcon} />}
+          <button type="button" aria-label="Report this reply" title="Report this reply" onClick={() => onReport(item)} className={msgIcon}>
+            <Flag size={11} />
+          </button>
+        </span>
       </div>
     </div>
   );

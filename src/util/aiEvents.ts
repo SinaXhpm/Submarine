@@ -62,12 +62,15 @@ export interface AiFeed {
   setChat: (id: number | null) => void;
   /** Called when the chat changes: the terminal starts over. */
   onChat: (fn: (id: number | null) => void) => () => void;
+  /** The session's server (its uuid): in a chat with several, the terminal
+   *  shows only this server's commands. */
+  server: () => string | null;
 }
 
 /** How many events of one run are kept for a terminal that opens late. */
 const KEEP = 20000;
 
-export const createFeed = (): AiFeed => {
+export const createFeed = (server: string | null = null): AiFeed => {
   const subs = new Set<(e: AiEvent) => void>();
   const chatSubs = new Set<(id: number | null) => void>();
   let run: AiEvent[] = [];
@@ -95,5 +98,6 @@ export const createFeed = (): AiFeed => {
       chatSubs.add(fn);
       return () => { chatSubs.delete(fn); };
     },
+    server: () => server,
   };
 };

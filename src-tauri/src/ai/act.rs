@@ -66,6 +66,10 @@ pub struct CallRecord {
     /// The level the call was decided at.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub level: Option<String>,
+    /// In a chat with several servers: the server the call was for (its
+    /// uuid), when it named one of the chat's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
 }
 
 /// The user's answer to a card.
@@ -99,10 +103,10 @@ pub struct Server {
     fs: Option<Fs>,
     stamps: HashMap<String, Stamp>,
     written: Vec<String>,
-    /// The ids of the calls this run was given. A call whose id comes again
-    /// never runs: an answer to a card could otherwise reach another call
-    /// than the one it showed.
-    ids: HashSet<String>,
+    /// In a chat with several servers: this server is one of them. Its facts
+    /// are kept with it, and the files the chat read or wrote on it are kept
+    /// under its uuid (`scoped`).
+    member: bool,
 }
 
 pub struct Conn {
@@ -197,9 +201,37 @@ impl FtpReach {
 /// What a refused command says on an FTP server.
 pub const NO_COMMANDS: &str = "This is an FTP server: it runs no commands. Only the file tools work here.";
 
+/// A file's key in the chat's file states: its path, or in a chat with several
+/// servers the server's uuid and a line break before it. A path never holds a
+/// line break (`tools::check_path`), so no path passes for another server's.
+pub fn scoped(member_of: Option<&str>, path: &str) -> String {
+    match member_of {
+        Some(uuid) => format!("{uuid}\n{path}"),
+        None => path.to_string(),
+    }
+}
+
 impl Server {
     pub async fn new(app: &tauri::AppHandle, uuid: String, session_id: Option<String>, chat_id: i64, generation: u64, facts: Option<Facts>) -> Result<Server, String> {
-        let (stamps, written) = with_store_at(generation, move |s| s.file_states(chat_id)).await?;
+        Self::open(app, uuid, session_id, chat_id, generation, facts, false).await
+    }
+
+    /// One server of a chat with several.
+    pub async fn member(app: &tauri::AppHandle, uuid: String, session_id: Option<String>, chat_id: i64, generation: u64, facts: Option<Facts>) -> Result<Server, String> {
+        Self::open(app, uuid, session_id, chat_id, generation, facts, true).await
+    }
+
+    async fn open(app: &tauri::AppHandle, uuid: String, session_id: Option<String>, chat_id: i64, generation: u64, facts: Option<Facts>, member: bool) -> Result<Server, String> {
+        let (all, written_all) = with_store_at(generation, move |s| s.file_states(chat_id)).await?;
+        // A member's own files only, under their plain paths.
+        let (stamps, written) = if member {
+            let prefix = scoped(Some(&uuid), "");
+            let stamps = all.into_iter().filter_map(|(k, v)| k.strip_prefix(&prefix).map(|p| (p.to_string(), v))).collect();
+            let written = written_all.iter().filter_map(|k| k.strip_prefix(&prefix).map(str::to_string)).collect();
+            (stamps, written)
+        } else {
+            (all, written_all)
+        };
         let conn = match &session_id {
             Some(sid) => connection(app, sid).await,
             None => None,
@@ -208,7 +240,12 @@ impl Server {
             (None, Some(sid)) => ftp_reach(app, sid).await,
             _ => None,
         };
-        Ok(Server { uuid, session_id, chat_id, generation, facts, conn, ftp, fs: None, stamps, written, ids: HashSet::new() })
+        Ok(Server { uuid, session_id, chat_id, generation, facts, conn, ftp, fs: None, stamps, written, member })
+    }
+
+    /// The key a file of this server has in the chat's file states.
+    fn key(&self, path: &str) -> String {
+        scoped(self.member.then_some(self.uuid.as_str()), path)
     }
 
     /// The session is still the one the run started on.
@@ -246,7 +283,12 @@ impl Server {
             return Err(STOPPED.into());
         }
         let (chat_id, fj) = (self.chat_id, serde_json::to_string(&f).unwrap_or_default());
-        let _ = with_store_at(self.generation, move |s| s.set_chat_facts(chat_id, &fj)).await;
+        if self.member {
+            let uuid = self.uuid.clone();
+            let _ = with_store_at(self.generation, move |s| s.set_member_facts(chat_id, &uuid, &fj)).await;
+        } else {
+            let _ = with_store_at(self.generation, move |s| s.set_chat_facts(chat_id, &fj)).await;
+        }
         self.facts = Some(f.clone());
         Ok(f)
     }
@@ -380,34 +422,120 @@ fn next(ids: &mut HashSet<String>, id: &str, stop_now: bool, skip_rest: bool) ->
     }
 }
 
-/// Runs one step's calls in order. Returns each call's record and its result
-/// block, in the calls' order.
-pub async fn run_calls(step: &Step<'_>, server: &mut Server, calls: &[(String, String, Value)]) -> Vec<CallRecord> {
+/// The servers a run's calls act on: the chat's one, or the ones of a chat
+/// with several, where each call names its server.
+pub struct Crew {
+    servers: Vec<Server>,
+    multi: bool,
+    /// A chat with several servers: each one's handle (s1, s2, …) and its
+    /// place in `servers`.
+    handles: Vec<(String, usize)>,
+    /// The handles of servers taken out of the chat.
+    gone: Vec<String>,
+    /// The ids of the calls this run was given. A call whose id comes again
+    /// never runs: an answer to a card could otherwise reach another call
+    /// than the one it showed.
+    ids: HashSet<String>,
+}
+
+impl Crew {
+    pub fn one(server: Server) -> Crew {
+        Crew { servers: vec![server], multi: false, handles: Vec::new(), gone: Vec::new(), ids: HashSet::new() }
+    }
+
+    /// The servers of a chat with several, by handle, and the handles of
+    /// those taken out of it.
+    pub fn many(members: Vec<(String, Server)>, gone: Vec<String>) -> Crew {
+        let mut servers = Vec::new();
+        let mut handles = Vec::new();
+        for (h, s) in members {
+            handles.push((h.to_ascii_lowercase(), servers.len()));
+            servers.push(s);
+        }
+        Crew { servers, multi: true, handles, gone: gone.into_iter().map(|h| h.to_ascii_lowercase()).collect(), ids: HashSet::new() }
+    }
+
+    /// Which server a call is for, and its input as its tool takes it. In a
+    /// chat with several servers the call must name one of them: an unknown
+    /// name is never taken for another server.
+    fn pick(&self, input: &Value) -> (Result<usize, String>, Value) {
+        if !self.multi {
+            return (Ok(0), input.clone());
+        }
+        pick_server(&self.handles, &self.gone, input)
+    }
+}
+
+/// `Crew::pick` for a chat with several servers: the server a call names, by
+/// its handle, and the call's input without it.
+fn pick_server(handles: &[(String, usize)], gone: &[String], input: &Value) -> (Result<usize, String>, Value) {
+    let (named, rest) = tools::split_server(input);
+    let list = handles.iter().map(|(h, _)| h.as_str()).collect::<Vec<_>>().join(", ");
+    let list = if list.is_empty() { "none".to_string() } else { list };
+    let which = match named {
+        None if handles.is_empty() => Err("this chat has no servers now; write commands for the user in ```sh blocks instead".to_string()),
+        None => Err(format!("name the server: `server` is one of this chat's servers ({list})")),
+        Some(h) => {
+            let h = h.to_ascii_lowercase();
+            let shown = shape::one_line(shape::cut(&h, 40));
+            match handles.iter().find(|(x, _)| *x == h) {
+                Some((_, i)) => Ok(*i),
+                None if gone.contains(&h) => Err(format!("{shown} is no longer in this chat; its servers now: {list}")),
+                None => Err(format!("this chat has no server {shown}; its servers: {list}")),
+            }
+        }
+    };
+    (which, rest)
+}
+
+/// Runs one step's calls in order, each on its server. Returns each call's
+/// record, in the calls' order.
+pub async fn run_calls(step: &Step<'_>, crew: &mut Crew, calls: &[(String, String, Value)]) -> Vec<CallRecord> {
     let mut out = Vec::new();
     let mut skip_rest = false;
-    let mut told_max_sessions = false;
+    // Per server: each one's limit is its own.
+    let mut told_max_sessions: HashSet<usize> = HashSet::new();
     for (id, name, input) in calls {
-        let base = record(id, name, input);
+        let (which, rest) = crew.pick(input);
+        // A call that named no server of the chat keeps what it asked for, on its card.
+        let mut base = record(id, name, if which.is_ok() { &rest } else { input });
+        if crew.multi {
+            base.server = which.as_ref().ok().map(|i| crew.servers[*i].uuid.clone());
+        }
         // Read first: borrowed in the match, the flag would stay locked
         // across its awaits.
         let stop_now = *step.stop.borrow();
-        let r = match next(&mut server.ids, id, stop_now, skip_rest) {
-            Next::Stopped => unrun(base, "stopped", STOPPED),
-            Next::Skipped => unrun(base, "skipped", SKIPPED),
-            Next::Repeated => {
-                (step.emit)(AiEvent::ToolCall {
-                    call_id: base.id.clone(),
-                    tool: base.tool.clone(),
-                    input: base.input.clone(),
-                    needs: "none".into(),
-                    reason: None,
-                    red: None,
-                    path: None,
-                    preview: None,
-                });
-                log_action(server, unrun(base, "failed", REPEATED_ID), None).await
+        let card = |r: &CallRecord| {
+            (step.emit)(AiEvent::ToolCall {
+                call_id: r.id.clone(),
+                tool: r.tool.clone(),
+                input: r.input.clone(),
+                needs: "none".into(),
+                reason: None,
+                red: None,
+                path: None,
+                preview: None,
+                server: r.server.clone(),
+            })
+        };
+        let r = match (next(&mut crew.ids, id, stop_now, skip_rest), which) {
+            (Next::Stopped, _) => unrun(base, "stopped", STOPPED),
+            (Next::Skipped, _) => unrun(base, "skipped", SKIPPED),
+            (Next::Repeated, Ok(i)) => {
+                card(&base);
+                log_action(&crew.servers[i], unrun(base, "failed", REPEATED_ID), None).await
             }
-            Next::Run => {
+            (Next::Repeated, Err(_)) => {
+                card(&base);
+                unrun(base, "failed", REPEATED_ID)
+            }
+            // No server of the chat: nothing to log it on, nothing touched.
+            (Next::Run, Err(why)) => {
+                card(&base);
+                unrun(base, "failed", &why)
+            }
+            (Next::Run, Ok(i)) => {
+                let server = &mut crew.servers[i];
                 let mut undo = None;
                 let r = one(step, server, base, &mut undo).await;
                 let r = log_action(server, r, undo).await;
@@ -416,8 +544,7 @@ pub async fn run_calls(step: &Step<'_>, server: &mut Server, calls: &[(String, S
                 }
                 // A refused channel (a command, the probe, SFTP) means the
                 // server's MaxSessions limit: the chat says what helps, once.
-                if r.result == exec::MAX_SESSIONS && !told_max_sessions {
-                    told_max_sessions = true;
+                if r.result == exec::MAX_SESSIONS && told_max_sessions.insert(i) {
                     let text = MAX_SESSIONS_HELP.to_string();
                     (step.emit)(AiEvent::Notice { kind: "max_sessions".into(), text: text.clone() });
                     let chat_id = server.chat_id;
@@ -444,7 +571,7 @@ pub fn results(records: &[CallRecord]) -> Vec<Block> {
 async fn one(step: &Step<'_>, server: &mut Server, mut r: CallRecord, undo: &mut Option<Undo>) -> CallRecord {
     let emit = step.emit;
     let call_event = |r: &CallRecord, needs: &str, reason: Option<String>, red: Option<String>| {
-        emit(AiEvent::ToolCall { call_id: r.id.clone(), tool: r.tool.clone(), input: r.input.clone(), needs: needs.into(), reason, red, path: r.path.clone(), preview: r.preview.clone() });
+        emit(AiEvent::ToolCall { call_id: r.id.clone(), tool: r.tool.clone(), input: r.input.clone(), needs: needs.into(), reason, red, path: r.path.clone(), preview: r.preview.clone(), server: r.server.clone() });
     };
     // Answered without running, its card shown first.
     let not_run = |r: CallRecord, state: &str, why: &str| {
@@ -964,7 +1091,7 @@ async fn remember(server: &mut Server, path: &str, stamp: Stamp, written: bool) 
     if written && !server.written.iter().any(|w| w == path) {
         server.written.push(path.to_string());
     }
-    let (chat_id, p) = (server.chat_id, path.to_string());
+    let (chat_id, p) = (server.chat_id, server.key(path));
     let _ = with_store_at(server.generation, move |s| s.set_file_state(chat_id, &p, &stamp, written)).await;
 }
 
@@ -1003,6 +1130,7 @@ async fn remember_unread(server: &mut Server, paths: &[String]) {
         }
     }
     let chat_id = server.chat_id;
+    let paths: Vec<String> = paths.iter().map(|p| server.key(p)).collect();
     let _ = with_store_at(server.generation, move |s| {
         for p in &paths {
             s.set_file_state(chat_id, p, &UNREAD, true)?;
@@ -1156,6 +1284,37 @@ pub fn trimmed(mut r: CallRecord) -> CallRecord {
 mod tests {
     use super::*;
     use crate::ai::store::{file_for, ActionEntry, ChatSettings, Store};
+
+    #[test]
+    fn a_call_in_a_chat_with_several_servers_goes_only_to_the_server_it_names() {
+        let handles = vec![("s1".to_string(), 0), ("s3".to_string(), 1)];
+        let gone = vec!["s2".to_string()];
+        let call = serde_json::json!({"server": "S3", "command": "df -h"});
+        let (which, rest) = pick_server(&handles, &gone, &call);
+        assert_eq!(which, Ok(1), "by its handle, any case");
+        assert_eq!(rest, serde_json::json!({"command": "df -h"}), "the tool gets its own input");
+        // Never taken for another server.
+        let (which, _) = pick_server(&handles, &gone, &serde_json::json!({"server": "s2", "command": "x"}));
+        assert!(which.unwrap_err().contains("no longer in this chat"));
+        let (which, _) = pick_server(&handles, &gone, &serde_json::json!({"server": "web", "command": "x"}));
+        assert!(which.unwrap_err().contains("its servers: s1, s3"));
+        let (which, _) = pick_server(&handles, &gone, &serde_json::json!({"command": "x"}));
+        assert!(which.unwrap_err().contains("name the server"));
+        let (which, _) = pick_server(&handles, &gone, &serde_json::json!({"server": 1, "command": "x"}));
+        assert!(which.is_err(), "not a string: no server");
+        let (which, _) = pick_server(&[], &gone, &serde_json::json!({"server": "s1"}));
+        assert!(which.unwrap_err().contains("its servers: none"));
+        // A name the model made up is shown on one line.
+        let (which, _) = pick_server(&handles, &[], &serde_json::json!({"server": "a\nb"}));
+        assert!(!which.unwrap_err().contains('\n'));
+    }
+
+    #[test]
+    fn a_members_files_are_kept_under_its_uuid() {
+        assert_eq!(scoped(None, "/etc/a"), "/etc/a");
+        assert_eq!(scoped(Some("u1"), "/etc/a"), "u1\n/etc/a");
+        assert_eq!(scoped(Some("u1"), ""), "u1\n");
+    }
 
     #[test]
     fn a_change_with_its_undo_copy_reaches_the_file_at_once() {
