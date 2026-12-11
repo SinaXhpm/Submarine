@@ -274,8 +274,8 @@ function ThisPcSetting({ settings, setSettings }: any) {
   );
 }
 
-// "Show recent servers" (util/recentServers). On by default. Off, the lists
-// kept on this device are deleted and no new ones are kept.
+// "Keep recent servers" (util/recentServers). On by default. Off, the lists
+// kept on this device are deleted and no new ones are kept; pinned servers stay.
 function RecentServersSetting({ settings, setSettings }: any) {
   const t = useT();
   const on = settings.showRecentServers !== false;
@@ -283,15 +283,15 @@ function RecentServersSetting({ settings, setSettings }: any) {
     <div className="bg-shade-121215 border border-white/5 rounded-2xl p-6 shadow-xl">
       <div className="flex items-center justify-between gap-4">
         <div className="min-w-0">
-          <div className="text-sm font-semibold text-zinc-100">{t("Show recent servers")}</div>
+          <div className="text-sm font-semibold text-zinc-100">{t("Keep recent servers")}</div>
           <p className="text-[12px] text-zinc-400 leading-relaxed mt-1">
-            {t("A row at the bottom of the Servers page with the last 10 servers you connected to. The list is kept on this device only. Off, the list is deleted and no new one is kept.")}
+            {t("A row at the bottom of the Servers page with the last 10 servers you connected to, after the ones you pinned. The list is kept on this device only. Off, the list is deleted and no new one is kept; pinned servers stay.")}
           </p>
         </div>
         <button
           role="switch"
           aria-checked={on}
-          aria-label={t("Show recent servers")}
+          aria-label={t("Keep recent servers")}
           onClick={() => setSettings((s: any) => ({ ...s, showRecentServers: !(s.showRecentServers !== false) }))}
           className={`relative shrink-0 w-11 h-6 rounded-full transition-colors ${on ? 'bg-primary' : 'bg-zinc-700'}`}
         >
