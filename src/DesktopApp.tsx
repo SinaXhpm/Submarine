@@ -24,6 +24,7 @@ import { useSlideOverFocus } from "./ui/slideOverFocus";
 import { RenameInput } from "./ui/renameInput";
 import { forgetServerBookmarks } from "./util/sftpBookmarks";
 import { SHOW_RECENT_KEY, forgetAllRecent, readRecent, readShowRecent, withRecent, writeRecent, type RecentServer } from "./util/recentServers";
+import { SHOW_THIS_PC_KEY, listLocalShells, localShellLabel, readShowThisPc, type LocalShell } from "./util/localShells";
 import { useIsNarrow } from "./hooks/useViewport";
 import { IS_MOBILE } from "./util/platform";
 import { FONT_FAMILY_KEY, FONT_SIZE_KEY, FONT_SIZE_REQUEST, readFontFamily, readFontSize, requestedFontSize } from "./util/terminalFont";
@@ -83,6 +84,7 @@ const ProfilePanel = fromWorkspace("ProfilePanel");
 const SessionView = fromWorkspace("SessionView");
 const RdpSessionView = fromWorkspace("RdpSessionView");
 const TelnetSessionView = fromWorkspace("TelnetSessionView");
+const LocalSessionView = fromWorkspace("LocalSessionView");
 const FtpSessionView = fromWorkspace("FtpSessionView");
 const VncSessionView = fromWorkspace("VncSessionView");
 const MonitoringPanel = fromWorkspace("MonitoringPanel");
@@ -121,7 +123,9 @@ const SESSION_STATUS: Record<string, string> = {
 // `openOnly`: opened when the profile was unlocked, without connecting (the
 // server's "At startup: Open the tab"); the tab waits for Connect
 // (hooks/useWaitToConnect).
-type Session = { id: string; serverId: number; serverName: string; serverUuid?: string | null; protocol?: ServerProtocol; mirrors?: string; runOnConnect?: string; runOnConnectEvery?: boolean; runOnConnectHeld?: boolean; quickAuth?: QuickAuth | null; openOnly?: boolean };
+type Session = { id: string; serverId: number; serverName: string; serverUuid?: string | null; protocol?: ServerProtocol; mirrors?: string; runOnConnect?: string; runOnConnectEvery?: boolean; runOnConnectHeld?: boolean; quickAuth?: QuickAuth | null; openOnly?: boolean; local?: LocalTab };
+// A tab with a shell on this computer (#442, LocalSessionView): no server behind it.
+type LocalTab = { id: string; name: string; kind: string };
 
 // A saved server's tab, as a click on it opens it.
 function sessionOf(server: any): Session {
@@ -644,6 +648,9 @@ function DesktopApp() {
     updateBeta: readUpdateBeta(),
     // On by default: the Recent row on the Servers page. See util/recentServers.
     showRecentServers: readShowRecent(),
+    // On by default: the Servers page's "This PC" row (Windows). See
+    // util/localShells.
+    showThisPc: readShowThisPc(),
   });
 
   useEffect(() => {
@@ -674,6 +681,7 @@ function DesktopApp() {
     localStorage.setItem('submarine-sync-interval-min', String(appSettings.syncIntervalMin));
     localStorage.setItem(UPDATE_BETA_KEY, appSettings.updateBeta ? 'on' : 'off');
     localStorage.setItem(SHOW_RECENT_KEY, appSettings.showRecentServers === false ? 'off' : 'on');
+    localStorage.setItem(SHOW_THIS_PC_KEY, appSettings.showThisPc === false ? 'off' : 'on');
     // Tell already-mounted terminals to re-fit with the new font size / face.
     // Without this dispatch the listener in TerminalView is dead code and
     // users have to close+reopen every terminal to see a size change.
@@ -1609,6 +1617,29 @@ function DesktopApp() {
     if (server) void openServerRef.current(server);
   }, []);
 
+  // This computer's shells (#442, util/localShells), for the Servers page's
+  // "This PC" row: asked again each time the page shows (a WSL distribution
+  // may have been added since).
+  const [localShells, setLocalShells] = useState<LocalShell[]>([]);
+  useEffect(() => {
+    if (activeView !== "nodes" || appSettings.showThisPc === false) return;
+    let gone = false;
+    listLocalShells(true).then((list) => { if (!gone) setLocalShells(list); });
+    return () => { gone = true; };
+  }, [activeView, appSettings.showThisPc]);
+  // A shell on this computer: a tab of its own each time, nothing saved.
+  const localSeq = useRef(0);
+  const openLocal = useCallback((shell: LocalShell) => {
+    const sessionId = `session-local-${Date.now()}-${++localSeq.current}`;
+    setSessions((prev: Session[]) => [...prev, {
+      id: sessionId,
+      serverId: 0,
+      serverName: localShellLabel(shell, t),
+      local: { id: shell.id, name: shell.name, kind: shell.kind },
+    }]);
+    setActiveView(sessionId);
+  }, [t]);
+
   // Spawn a session from inline Quick Connect auth AND leave behind a reusable
   // node in the root directory so the target can be reconnected later without
   // re-typing credentials. The connection itself still rides `quickAuth`
@@ -1902,7 +1933,10 @@ function DesktopApp() {
     if (ask && sessionStatuses[sid] === "connected") {
       const ok = await confirm({
         title: t("Close this session?"),
-        message: t("The connection will be dropped."),
+        // A shell on this computer (#442) has no connection: its programs end.
+        message: sessions.find((x) => x.id === sid)?.local
+          ? t("The shells in this tab end, and what runs in them.")
+          : t("The connection will be dropped."),
         okLabel: t("Close"),
         destructive: true,
       });
@@ -2759,7 +2793,8 @@ function DesktopApp() {
           hangs off the corner so the state is legible at a glance without
           words. Hidden until there are 2+ sessions since a single session
           has no one to broadcast to. */}
-      {sessions.length >= 2 && (
+      {/* Server tabs only: this computer's shells (#442) aren't broadcast to. */}
+      {sessions.filter((x) => !x.local).length >= 2 && (
         <div className="relative no-drag shrink-0 mx-1">
           <button
             type="button"
@@ -2838,7 +2873,8 @@ function DesktopApp() {
                   </span>
                 </div>
                 <div className="max-h-[240px] overflow-y-auto custom-scrollbar mt-2 space-y-0.5">
-                  {orderedSessions.map(s => {
+                  {/* Not this computer's shells: what is typed for the servers never goes to them. */}
+                  {orderedSessions.filter((s) => !s.local).map(s => {
                     const checked = broadcast.targetSessionIds.has(s.id);
                     const st = sessionStatuses[s.id] ?? "connecting";
                     return (
@@ -2913,6 +2949,8 @@ function DesktopApp() {
         // connect (server 0), or once the server has been deleted.
         const targetServerId = sessions.find(s => s.id === targetId)?.serverId ?? 0;
         const targetServer = targetServerId > 0 ? servers.find(sv => sv.id === targetServerId) : undefined;
+        // A shell on this computer (#442): nothing to connect or disconnect; Close ends it.
+        const targetIsLocal = !!sessions.find(s => s.id === targetId)?.local;
         return (
         <>
           <div className="fixed inset-0 z-[60]" onClick={() => { setTabMenu(null); setTabRename(null); }} onContextMenu={(e) => { e.preventDefault(); setTabMenu(null); setTabRename(null); }} />
@@ -2953,6 +2991,7 @@ function DesktopApp() {
             )}
             {/* A tab that hasn't connected yet (opened at startup, or an RDP
                 tab on a phone) connects; there's nothing to disconnect. */}
+            {!targetIsLocal && (
             <button
               className="w-full text-left px-3 py-1.5 hover:bg-primary/15 hover:text-primary text-zinc-200 flex items-center gap-2"
               onClick={() => {
@@ -2960,7 +2999,8 @@ function DesktopApp() {
                 setTabMenu(null);
               }}
             >{sessionStatuses[targetId] === "idle" ? t("Connect") : t("Reconnect")}</button>
-            {sessionStatuses[targetId] !== "idle" && (
+            )}
+            {!targetIsLocal && sessionStatuses[targetId] !== "idle" && (
               <button
                 className="w-full text-left px-3 py-1.5 hover:bg-white/10 text-zinc-200"
                 onClick={() => {
@@ -3136,6 +3176,8 @@ function DesktopApp() {
                 serverTabs={serverTabs}
                 recentServers={recentServers}
                 onForgetRecent={forgetRecent}
+                localShells={appSettings.showThisPc === false ? [] : localShells}
+                onOpenLocal={openLocal}
                 activeFolderId={activeFolderId}
                 onActiveFolderChange={setActiveFolderId}
                 onOpenServer={openServer}
@@ -3476,7 +3518,17 @@ function DesktopApp() {
                             // broadcast and its status forget it too.
                             onReset={getCloseHandler(sess.id)}
                           >
-                            {sess.protocol === "rdp" ? (
+                            {sess.local ? (
+                              <LocalSessionView
+                                session={sess}
+                                displayName={tabLabel(sess)}
+                                onClose={getCloseHandler(sess.id)}
+                                onStatusChange={handleSessionStatus}
+                                isActiveView={isFocused}
+                                shown={isVisible && viewIsSession}
+                                onSessionTitle={handleSessionTitle}
+                              />
+                            ) : sess.protocol === "rdp" ? (
                               <RdpSessionView
                                 session={sess}
                                 displayName={tabLabel(sess)}

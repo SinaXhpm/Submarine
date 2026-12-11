@@ -39,6 +39,7 @@ import {
 const SessionView = fromWorkspace("SessionView");
 const RdpSessionView = fromWorkspace("RdpSessionView");
 const TelnetSessionView = fromWorkspace("TelnetSessionView");
+const LocalSessionView = fromWorkspace("LocalSessionView");
 const FtpSessionView = fromWorkspace("FtpSessionView");
 const VncSessionView = fromWorkspace("VncSessionView");
 const TerminalView = fromWorkspace("TerminalView");
@@ -528,7 +529,17 @@ function DetachedWindow() {
         onNewTerminal={askNewTerminal}
       />
     ) : !session ? null
-    : session.protocol === "rdp" ? (
+    : session.local ? (
+      <LocalSessionView
+        session={session}
+        displayName={name}
+        onClose={endHere}
+        onStatusChange={onStatusChange}
+        isActiveView
+        shown
+        onSessionTitle={onSessionTitle}
+      />
+    ) : session.protocol === "rdp" ? (
       <RdpSessionView
         session={session}
         displayName={name}
