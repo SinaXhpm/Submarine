@@ -21,6 +21,7 @@ mod telnet;
 mod local_term;
 #[cfg(windows)]
 mod local_pump;
+mod serial;
 mod ftp;
 mod ftp_sftp;
 mod vnc_client;
@@ -1030,7 +1031,7 @@ const ENTITIES: &[EntitySpec] = &[
     EntitySpec { table: "credentials", cols: &["name", "auth_type", "username", "password", "edited_by"], fks: &[Fk { key: "key_uuid", col: "key_id", ref_table: "ssh_keys", required: false }] },
     EntitySpec {
         table: "servers",
-        cols: &["name", "host", "port", "username", "password", "proxy_type", "proxy_host", "proxy_port", "tunnels", "auth_type", "autostart", "auto_open", "mirrors", "color", "notes", "run_on_connect", "run_on_connect_every", "protocol", "position", "edited_by"],
+        cols: &["name", "host", "port", "username", "password", "proxy_type", "proxy_host", "proxy_port", "tunnels", "auth_type", "autostart", "auto_open", "mirrors", "color", "notes", "run_on_connect", "run_on_connect_every", "protocol", "serial", "position", "edited_by"],
         fks: &[
             Fk { key: "credential_uuid", col: "credential_id", ref_table: "credentials", required: false },
             Fk { key: "folder_uuid", col: "folder_id", ref_table: "folders", required: false },
@@ -1539,6 +1540,9 @@ fn apply_entity(conn: &Connection, key: &[u8; 32], spec: &EntitySpec, rec: &Sync
     // And for a server's `auto_open` (its tab opens, not connected, when the
     // profile is unlocked): a peer from before it would turn it off.
     let preserve_local_auto_open = spec.table == "servers" && !obj.contains_key("auto_open");
+    // And for a serial port's line settings (#451): a peer from before them
+    // would otherwise clear them whenever it edits the node.
+    let preserve_local_serial = spec.table == "servers" && !obj.contains_key("serial");
     // The same for a command's `scope` (#22): a peer from before it would
     // otherwise turn a command for some servers into one for all of them.
     let preserve_local_scope = spec.table == "commands" && !obj.contains_key("scope");
@@ -1636,6 +1640,8 @@ fn apply_entity(conn: &Connection, key: &[u8; 32], spec: &EntitySpec, rec: &Sync
                 format!("run_on_connect_every={}.run_on_connect_every", spec.table)
             } else if c.as_str() == "auto_open" && preserve_local_auto_open {
                 format!("auto_open={}.auto_open", spec.table)
+            } else if c.as_str() == "serial" && preserve_local_serial {
+                format!("serial={}.serial", spec.table)
             } else if c.as_str() == "scope" && preserve_local_scope {
                 format!("scope={}.scope", spec.table)
             } else if c.as_str() == "is_secret" && preserve_local_secret {
@@ -4314,7 +4320,7 @@ mod sync_engine_tests {
             "CREATE TABLE folders(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, parent_id INTEGER, color TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
              CREATE TABLE ssh_keys(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, public_key TEXT, private_key TEXT, passphrase TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
              CREATE TABLE credentials(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, auth_type TEXT, username TEXT, password TEXT, key_id INTEGER, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT{});
-             CREATE TABLE servers(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, host TEXT, port INTEGER, username TEXT, password TEXT, credential_id INTEGER, folder_id INTEGER, proxy_type TEXT, proxy_host TEXT, proxy_port INTEGER, tunnels TEXT, auth_type TEXT, key_id INTEGER, autostart INTEGER, auto_open INTEGER, mirrors TEXT, color TEXT, notes TEXT, run_on_connect TEXT, run_on_connect_every INTEGER, jump_host_id INTEGER, protocol TEXT, position INTEGER NOT NULL DEFAULT 0, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT{});
+             CREATE TABLE servers(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, host TEXT, port INTEGER, username TEXT, password TEXT, credential_id INTEGER, folder_id INTEGER, proxy_type TEXT, proxy_host TEXT, proxy_port INTEGER, tunnels TEXT, auth_type TEXT, key_id INTEGER, autostart INTEGER, auto_open INTEGER, mirrors TEXT, color TEXT, notes TEXT, run_on_connect TEXT, run_on_connect_every INTEGER, jump_host_id INTEGER, protocol TEXT, serial TEXT, position INTEGER NOT NULL DEFAULT 0, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT{});
              CREATE TABLE commands(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, content TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT, scope TEXT, is_secret INTEGER, tags TEXT);
              CREATE TABLE notes(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, body TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
              CREATE TABLE scripts(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, body TEXT, keep_going INTEGER, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
@@ -4993,6 +4999,45 @@ mod sync_engine_tests {
         }
         let _ = apply_remote_records(&b, &KEY, &recs, &hb);
         assert_eq!(got(&b, "web"), Some(0), "the bad record didn't land");
+    }
+
+    // A serial port's line settings (#451) sync, and a peer from before them
+    // (no key) editing the node doesn't clear them; one that has them can.
+    #[test]
+    fn serial_settings_sync_and_an_older_peers_edit_keeps_them() {
+        let line = r#"{"baud":115200,"dataBits":8,"parity":"none","stopBits":1,"flow":"hardware"}"#;
+        let (a, _ha) = device("A");
+        a.execute("INSERT INTO servers(name, host, port, protocol, serial) VALUES('console', 'COM3', 1, 'serial', ?1)", [line]).unwrap();
+        let (b, hb) = device("B");
+        apply_remote_records(&b, &KEY, &collect_local_records(&a, &KEY, "").unwrap(), &hb).unwrap();
+        let got = |c: &Connection| -> Option<String> { c.query_row("SELECT serial FROM servers WHERE name='console'", [], |r| r.get(0)).unwrap() };
+        assert_eq!(got(&b).as_deref(), Some(line), "it syncs");
+        assert_eq!(serial::Settings::parse(got(&b).as_deref()).summary(), "115200 8N1 RTS/CTS");
+
+        // An older peer edits the node: its record has no serial.
+        a.execute("UPDATE servers SET host='COM4' WHERE name='console'", []).unwrap();
+        let ahead = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64 + 60_000;
+        let mut recs = collect_local_records(&a, &KEY, "").unwrap();
+        for r in recs.iter_mut().filter(|r| r.entity_type == "servers") {
+            let mut obj: serde_json::Value = serde_json::from_slice(&decrypt_entity(r.blob.as_deref().unwrap(), &KEY).unwrap()).unwrap();
+            assert!(obj.as_object_mut().unwrap().remove("serial").is_some(), "a current peer always sends the key");
+            r.blob = Some(encrypt_entity(&serde_json::to_vec(&obj).unwrap(), &KEY).unwrap());
+            r.updated_at = format!("{ahead:015}:00000:zzz");
+        }
+        apply_remote_records(&b, &KEY, &recs, &hb).unwrap();
+        let host: String = b.query_row("SELECT host FROM servers WHERE name='console'", [], |r| r.get(0)).unwrap();
+        assert_eq!(host, "COM4", "the edit applies");
+        assert_eq!(got(&b).as_deref(), Some(line), "and the node keeps its settings");
+
+        // A current peer sets them back to the defaults (NULL).
+        a.execute("UPDATE servers SET serial=NULL WHERE name='console'", []).unwrap();
+        let later = ahead + 60_000;
+        let mut recs = collect_local_records(&a, &KEY, "").unwrap();
+        for r in recs.iter_mut().filter(|r| r.entity_type == "servers") {
+            r.updated_at = format!("{later:015}:00000:zzz");
+        }
+        apply_remote_records(&b, &KEY, &recs, &hb).unwrap();
+        assert_eq!(got(&b), None, "defaults from a current peer are defaults");
     }
 
     #[test]
@@ -6616,7 +6661,7 @@ async fn close_after_reload(app: tauri::AppHandle, _closing: tokio::sync::OwnedM
     sessions.extend(app.state::<telnet::Pending>().lock().await.keys().cloned());
     let disconnect_all = async {
         for session_id in sessions {
-            let _ = disconnect_session(app.clone(), app.state(), app.state(), app.state(), app.state(), app.state(), app.state(), session_id).await;
+            let _ = disconnect_session(app.clone(), app.state(), app.state(), app.state(), app.state(), app.state(), app.state(), app.state(), session_id).await;
         }
     };
     // One session that won't let go doesn't keep the key in memory.
@@ -7748,6 +7793,10 @@ async fn setup_master_db_inner(
             // `autostart` (open and connect) comes first. Synced; nullable so
             // a record from an older peer still lands.
             "ALTER TABLE servers ADD COLUMN auto_open INTEGER",
+            // A serial port's line settings (#451, serial.rs): JSON, NULL for
+            // anything else (and the defaults, 9600 8N1). Synced; nullable so
+            // a record from an older peer still lands.
+            "ALTER TABLE servers ADD COLUMN serial TEXT",
         ] {
             if let Err(e) = conn.execute(stmt, []) {
                 let s = e.to_string();
@@ -7794,7 +7843,7 @@ async fn setup_master_db_inner(
             "CREATE TABLE folders (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, parent_id INTEGER, color TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
              CREATE TABLE ssh_keys (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, public_key TEXT, private_key TEXT, passphrase TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
              CREATE TABLE credentials (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, auth_type TEXT, username TEXT, password TEXT, key_id INTEGER, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT, FOREIGN KEY(key_id) REFERENCES ssh_keys(id));
-             CREATE TABLE servers (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, host TEXT, port INTEGER, username TEXT, password TEXT, credential_id INTEGER, folder_id INTEGER, proxy_type TEXT DEFAULT 'none', proxy_host TEXT, proxy_port INTEGER, tunnels TEXT, auth_type TEXT DEFAULT 'vault', key_id INTEGER, autostart INTEGER NOT NULL DEFAULT 0, mirrors TEXT NOT NULL DEFAULT '[]', color TEXT, notes TEXT NOT NULL DEFAULT '', run_on_connect TEXT NOT NULL DEFAULT '', run_on_connect_every INTEGER, jump_host_id INTEGER, protocol TEXT, position INTEGER NOT NULL DEFAULT 0, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT, auto_open INTEGER, FOREIGN KEY(folder_id) REFERENCES folders(id));
+             CREATE TABLE servers (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, host TEXT, port INTEGER, username TEXT, password TEXT, credential_id INTEGER, folder_id INTEGER, proxy_type TEXT DEFAULT 'none', proxy_host TEXT, proxy_port INTEGER, tunnels TEXT, auth_type TEXT DEFAULT 'vault', key_id INTEGER, autostart INTEGER NOT NULL DEFAULT 0, mirrors TEXT NOT NULL DEFAULT '[]', color TEXT, notes TEXT NOT NULL DEFAULT '', run_on_connect TEXT NOT NULL DEFAULT '', run_on_connect_every INTEGER, jump_host_id INTEGER, protocol TEXT, position INTEGER NOT NULL DEFAULT 0, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT, auto_open INTEGER, serial TEXT, FOREIGN KEY(folder_id) REFERENCES folders(id));
              CREATE TABLE commands (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, content TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT, scope TEXT, is_secret INTEGER, tags TEXT);
              CREATE TABLE notes (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, body TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
              CREATE TABLE scripts (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, body TEXT, keep_going INTEGER, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
@@ -9062,6 +9111,27 @@ async fn set_server_notes(state: tauri::State<'_, DbState>, id: i32, notes: Stri
 /// "At startup: Open the tab" (`auto_open`): the server's tab opens, not
 /// connected, when the profile is unlocked. Its own write, like the
 /// on-connect commands, so add_server and edit_server keep their arguments.
+/// A serial port's line settings (#451): its own write, like auto_open. The
+/// settings are checked (serial::Settings) and kept as JSON; the defaults
+/// are kept as NULL, as every other node has them.
+#[tauri::command]
+async fn set_server_serial(state: tauri::State<'_, DbState>, id: i32, value: serde_json::Value, persist: Option<bool>) -> Result<(), String> {
+    let settings = serial::Settings::parse(Some(&value.to_string()));
+    let json = (settings != serial::Settings::default()).then(|| settings.to_json());
+    let conn_guard = state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
+    let conn = conn_guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
+    // Written only when it changes: every write stamps the server for sync.
+    let changed = conn.execute(
+        "UPDATE servers SET serial=?1 WHERE id=?2 AND serial IS NOT ?1",
+        rusqlite::params![json, id],
+    ).map_err(|e| format!("[DATABASE] SERVER_SERIAL_FAILED: {}", e))?;
+    drop(conn_guard);
+    if changed > 0 {
+        save_unless_batched(&state, persist)?;
+    }
+    Ok(())
+}
+
 #[tauri::command]
 async fn set_server_auto_open(state: tauri::State<'_, DbState>, id: i32, value: bool, persist: Option<bool>) -> Result<(), String> {
     let conn_guard = state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
@@ -9263,13 +9333,15 @@ fn non_ssh_kind(protocol: Option<&str>) -> Option<&'static str> {
         Some("rdp") => Some("an RDP"),
         Some("telnet") => Some("a telnet"),
         Some("vnc") => Some("a VNC"),
+        Some("serial") => Some("a serial port"),
         Some("ftp" | "ftps" | "ftps-implicit") => Some("an FTP"),
         _ => None,
     }
 }
 
 /// What a node is: `None` (or "ssh") for an SSH server, "rdp" for an RDP
-/// server (issue #3), "telnet" for a telnet one (#179), "vnc" for a VNC one.
+/// server (issue #3), "telnet" for a telnet one (#179), "vnc" for a VNC one,
+/// "serial" for a serial port of this computer (#451).
 /// Written through its own command, like set_server_jump_host. Unchanged
 /// values aren't written, so they don't stamp the row for sync.
 #[tauri::command]
@@ -9279,6 +9351,7 @@ async fn set_server_protocol(state: tauri::State<'_, DbState>, id: i32, value: O
         Some("rdp") => Some("rdp"),
         Some("telnet") => Some("telnet"),
         Some("vnc") => Some("vnc"),
+        Some("serial") => Some("serial"),
         // FTP: "ftps" (TLS after connecting), "ftps-implicit" (TLS from the
         // start) or "ftp" (not encrypted); see ftp.rs.
         Some("ftp") => Some("ftp"),
@@ -9309,8 +9382,8 @@ async fn clone_server(state: tauri::State<'_, DbState>, id: i32) -> Result<i64, 
     let conn_guard = state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
     let conn = conn_guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
     let affected = conn.execute(
-        "INSERT INTO servers (name, host, port, username, password, credential_id, folder_id, proxy_type, proxy_host, proxy_port, tunnels, auth_type, key_id, autostart, mirrors, color, notes, run_on_connect, run_on_connect_every, jump_host_id, protocol)
-         SELECT name || ' (copy)', host, port, username, password, credential_id, folder_id, proxy_type, proxy_host, proxy_port, tunnels, auth_type, key_id, 0, mirrors, color, notes, run_on_connect, run_on_connect_every, jump_host_id, protocol
+        "INSERT INTO servers (name, host, port, username, password, credential_id, folder_id, proxy_type, proxy_host, proxy_port, tunnels, auth_type, key_id, autostart, mirrors, color, notes, run_on_connect, run_on_connect_every, jump_host_id, protocol, serial)
+         SELECT name || ' (copy)', host, port, username, password, credential_id, folder_id, proxy_type, proxy_host, proxy_port, tunnels, auth_type, key_id, 0, mirrors, color, notes, run_on_connect, run_on_connect_every, jump_host_id, protocol, serial
          FROM servers WHERE id = ?1",
         rusqlite::params![id],
     ).map_err(|e| format!("[DATABASE] SERVER_CLONE_FAILED: {}", e))?;
@@ -9380,7 +9453,7 @@ async fn get_servers(state: tauri::State<'_, DbState>) -> Result<Vec<serde_json:
     // ORDER BY (position, id): `position` is the manual drag-to-reorder rank
     // (default 0 for never-reordered rows), and id breaks ties so the order is
     // stable and, before any reorder, identical to the old rowid order.
-    let mut stmt = conn.prepare("SELECT id, name, host, port, username, password, credential_id, folder_id, proxy_type, proxy_host, proxy_port, tunnels, auth_type, key_id, autostart, mirrors, color, notes, run_on_connect, jump_host_id, updated_at, edited_by, position, uuid, protocol, run_on_connect_every, auto_open FROM servers ORDER BY position, id")
+    let mut stmt = conn.prepare("SELECT id, name, host, port, username, password, credential_id, folder_id, proxy_type, proxy_host, proxy_port, tunnels, auth_type, key_id, autostart, mirrors, color, notes, run_on_connect, jump_host_id, updated_at, edited_by, position, uuid, protocol, run_on_connect_every, auto_open, serial FROM servers ORDER BY position, id")
         .map_err(|e| format!("[DATABASE] PREPARE_FAILED: {}", e))?;
 
     let rows = stmt.query_map([], |row| {
@@ -9410,6 +9483,9 @@ async fn get_servers(state: tauri::State<'_, DbState>) -> Result<Vec<serde_json:
             // Its tab opens, not connected, when the profile is unlocked
             // (autostart, which also connects, comes first).
             "auto_open": row.get::<_, Option<i64>>(26)?.unwrap_or(0) != 0,
+            // A serial port's line settings (#451), each part checked; the
+            // defaults (9600 8N1) for any other node.
+            "serial": serial::Settings::parse(row.get::<_, Option<String>>(27)?.as_deref()),
             "jump_host_id": row.get::<_, Option<i32>>(19)?,
             // Attribution: HLC stamp (encodes last-edit time) + who last edited.
             "updated_at": row.get::<_, Option<String>>(20)?,
@@ -9426,6 +9502,7 @@ async fn get_servers(state: tauri::State<'_, DbState>) -> Result<Vec<serde_json:
                 Some("rdp") => "rdp",
                 Some("telnet") => "telnet",
                 Some("vnc") => "vnc",
+                Some("serial") => "serial",
                 Some("ftp") => "ftp",
                 Some("ftps") => "ftps",
                 Some("ftps-implicit") => "ftps-implicit",
@@ -15455,6 +15532,7 @@ async fn initiate_connection(
                 Some("rdp") => return Err("This is an RDP server: it opens in an RDP app, not a terminal".into()),
                 Some("telnet") => return Err("This is a telnet server: it opens over telnet, not SSH".into()),
                 Some("vnc") => return Err("This is a VNC server: it opens as a screen, not a terminal".into()),
+                Some("serial") => return Err("This is a serial port: it opens on this computer, not over SSH".into()),
                 Some("ftp" | "ftps" | "ftps-implicit") => return Err("This is an FTP server: it opens as files, not a terminal".into()),
                 _ => {}
             }
@@ -19284,7 +19362,7 @@ async fn telnet_connect(
         }
         pending.lock().await.insert(
             session_id.clone(),
-            telnet::Conn { stream, route, telnet_port: port == telnet::DEFAULT_PORT },
+            telnet::Conn { stream, route, kind: telnet::Kind::Telnet { ask_first: port == telnet::DEFAULT_PORT } },
         );
         match &via {
             Some(v) => log(&format!("Connected to {target} through {v}. From {v} on, it isn't encrypted."), "success"),
@@ -19749,7 +19827,7 @@ async fn ftp_connect(
 }
 
 /// A telnet tab's terminal: takes the connection `telnet_connect` left and
-/// runs it (`telnet::run_pump`). Keys, resizes and the saved-password button
+/// runs it (`telnet::run_pump`); a serial port tab's too (`serial_connect`). Keys, resizes and the saved-password button
 /// reach it through the usual terminal maps, so the terminal view works with
 /// it as with an SSH shell.
 #[tauri::command]
@@ -19840,6 +19918,125 @@ async fn local_wsl_home(name: String) -> Result<String, String> {
         let _ = name;
         Err("WSL is on Windows only.".into())
     }
+}
+
+/// This computer's serial ports (#451), for the server form: each one's name
+/// and, for a USB adapter, what it is. None on a phone.
+#[tauri::command]
+async fn serial_ports() -> Vec<serial::PortInfo> {
+    tauri::async_runtime::spawn_blocking(serial::list_ports).await.unwrap_or_default()
+}
+
+/// Open a serial port node (#451) in its tab: the port of this computer by
+/// the node's name, with its line settings (serial.rs). The open port then
+/// waits for the tab's terminal, as a telnet connection does
+/// (`telnet_open_terminal`). A Reconnect closes the port the tab has open
+/// first: a port is one program's at a time. The tab hears
+/// `connection-success-{id}` (`address`: the port and its settings) or
+/// `connection-failed-{id}`.
+#[tauri::command]
+async fn serial_connect(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, SshState>,
+    db_state: tauri::State<'_, DbState>,
+    telnet_pending: tauri::State<'_, telnet::Pending>,
+    serial_open: tauri::State<'_, serial::Open>,
+    session_id: String,
+    server_id: i32,
+) -> Result<(), String> {
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tauri::Emitter;
+
+    // A new attempt replaces the tab's last one.
+    telnet_pending.lock().await.remove(&session_id);
+    let generation = {
+        let mut g = state.session_generation.lock().await;
+        let next = g.get(&session_id).copied().unwrap_or(0).wrapping_add(1);
+        g.insert(session_id.clone(), next);
+        next
+    };
+    let attempt = ssh_manager::ConnectAttempt::new(Arc::clone(&state.session_generation), session_id.clone(), generation);
+
+    let (name, host, protocol, settings) = {
+        let guard = db_state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
+        let conn = guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
+        conn.query_row("SELECT name, host, protocol, serial FROM servers WHERE id = ?1", [server_id], |r| {
+            Ok((
+                r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })
+        .map_err(|_| "Server not found".to_string())?
+    };
+    if protocol.as_deref() != Some("serial") {
+        return Err(format!("{name} isn't a serial port"));
+    }
+    let port = serial::check_port_name(&host)?;
+    let settings = serial::Settings::parse(settings.as_deref());
+
+    let pending = telnet_pending.inner().clone();
+    let open = serial_open.inner().clone();
+    let terminal_txs = Arc::clone(&state.terminal_txs);
+    let resize_txs = Arc::clone(&state.resize_txs);
+    tauri::async_runtime::spawn(async move {
+        let log = |msg: &str, ty: &str| {
+            println!("[LOG-{session_id}] {msg}");
+            if attempt.is_current_now() {
+                let _ = app.emit(&format!("session-log-{session_id}"), serde_json::json!({"msg": msg, "type": ty}));
+            }
+        };
+        let target = format!("{port} ({})", settings.summary());
+        log(&format!("Opening the serial port {target}..."), "info");
+        // The port this tab has open goes first: its terminal ends, which
+        // closes it (no "closed" message: the tab is connecting again).
+        let old = open.lock().await.remove(&session_id);
+        if let Some(mut old) = old {
+            let term_prefix = format!("{session_id}-term-");
+            terminal_txs.lock().await.retain(|k, _| !k.starts_with(&term_prefix));
+            resize_txs.lock().await.retain(|k, _| !k.starts_with(&term_prefix));
+            if !old.wait_closed(Duration::from_secs(1), false).await && !old.wait_closed(Duration::from_secs(2), true).await {
+                let reason = format!("{port} is still closing. Try again in a moment.");
+                log(&reason, "error");
+                emit_connection_failed(&app, &attempt, &session_id, serde_json::json!({"reason": reason})).await;
+                return;
+            }
+        }
+        let rt = tokio::runtime::Handle::current();
+        let name_for_open = port.clone();
+        let opened = tauri::async_runtime::spawn_blocking(move || serial::open(&name_for_open, &settings, rt))
+            .await
+            .unwrap_or_else(|e| Err(format!("Couldn't open {port}: {e}")));
+        let (stream, control) = match opened {
+            Ok(opened) => opened,
+            Err(e) => {
+                log(&e, "error");
+                emit_connection_failed(&app, &attempt, &session_id, serde_json::json!({"reason": e})).await;
+                return;
+            }
+        };
+        // Closed or opened again meanwhile: dropping it closes the port.
+        if !attempt.is_current().await {
+            return;
+        }
+        open.lock().await.insert(session_id.clone(), control);
+        pending.lock().await.insert(session_id.clone(), telnet::Conn { stream, route: Vec::new(), kind: telnet::Kind::Serial });
+        log(&format!("Opened {target}."), "success");
+        let _ = app.emit(&format!("connection-success-{session_id}"), serde_json::json!({"address": target, "via": null}));
+    });
+    Ok(())
+}
+
+/// Send a break on a serial port tab's port (#451): the line held low for
+/// half a second, which a Cisco device takes as "stop booting" (password
+/// recovery) and other consoles as their attention key.
+#[tauri::command]
+async fn serial_send_break(serial_open: tauri::State<'_, serial::Open>, session_id: String) -> Result<(), String> {
+    // A copy: the break takes half a second, the map isn't held for it.
+    let control = serial_open.lock().await.get(&session_id).cloned().ok_or("Not connected")?;
+    control.send_break().await
 }
 
 /// Opens a VNC server in its tab (vnc_client.rs): straight to it, or through
@@ -20241,6 +20438,7 @@ async fn disconnect_session(
     vnc_clients: tauri::State<'_, vnc_client::VncClients>,
     rdp_clients: tauri::State<'_, RdpClients>,
     rdp_sessions: tauri::State<'_, rdp::RdpSessions>,
+    serial_open: tauri::State<'_, serial::Open>,
     session_id: String,
 ) -> Result<(), String> {
     // The assistant's runs on this session stop first, while every connection
@@ -20326,6 +20524,9 @@ async fn disconnect_session(
         use tauri::Emitter;
         let _ = app.emit(&format!("session-disconnected-{session_id}"), serde_json::json!({"reason": "Disconnected."}));
     }
+    // A serial port tab (#451): its port closes with its terminal (below) or
+    // with the waiting connection (above); this is only its Send break.
+    serial_open.lock().await.remove(&session_id);
     // An FTP tab: its connections close with its file access.
     if state.ftp_sessions.lock().await.remove(&session_id).is_some() {
         use tauri::Emitter;
@@ -28422,6 +28623,7 @@ pub fn run() {
         .manage(SshState::new())
         .manage(rdp::RdpSessions::default())
         .manage(telnet::Pending::default())
+        .manage(serial::Open::default())
         .manage(vnc_client::VncClients::default())
         .manage(screen_flow::ScreenFlows::default())
         .manage(detach::Detach::default())
@@ -28512,7 +28714,7 @@ pub fn run() {
             accept_share, import_shared_profile, restore_personal_profile, share_set_role, share_revoke, share_leave, share_delete,
             profile_share_status, stop_sharing, profile_sync_stats, share_key_state, accept_share_key, share_replace_key, held_deletions_list, resolve_held_deletions, cloud_resume_profile, profile_copies, restore_profile_copy, folder_copy_status, folder_copy_choose, folder_copy_stop, folder_copy_now,
             set_editor_label,
-            add_server, save_quick_connect_node, edit_server, delete_server, add_mirror_to_server, get_servers, allow_held, get_ssh_keys, set_server_color, set_folder_color, set_server_notes, set_server_run_on_connect, set_server_auto_open, set_server_jump_host, set_server_protocol, network_cards, get_server_network_card, set_server_network_card, reorder_servers, clone_server, reveal_server_password, reveal_credential_password, reveal_ssh_key,
+            add_server, save_quick_connect_node, edit_server, delete_server, add_mirror_to_server, get_servers, allow_held, get_ssh_keys, set_server_color, set_folder_color, set_server_notes, set_server_run_on_connect, set_server_auto_open, set_server_serial, set_server_jump_host, set_server_protocol, network_cards, get_server_network_card, set_server_network_card, reorder_servers, clone_server, reveal_server_password, reveal_credential_password, reveal_ssh_key,
             get_credentials, generate_ssh_key,
             add_folder, rename_folder, delete_folder, get_folders, move_folder, move_server_to_folder,
             add_command, edit_command, set_command_scope, set_command_secret_tags, delete_command, get_commands,
@@ -28528,7 +28730,7 @@ pub fn run() {
             initiate_connection, verify_fingerprint_response, submit_kbi_response, kbi_save_choice, disconnect_session, set_use_ssh_config, set_use_ssh_agent,
             initiate_rdp, rdp_open_again, rdp_builtin_open, rdp_builtin_input, rdp_builtin_paste, rdp_builtin_paste_key, rdp_builtin_paste_files, rdp_builtin_fetch_files, rdp_builtin_stop_files, rdp_builtin_files_mark,
             rdp_builtin_files_to_clipboard, rdp_builtin_resize, rdp_builtin_shown, rdp_builtin_close, rdp_share_drives,
-            telnet_connect, telnet_open_terminal, local_shells, local_open_terminal, local_wsl_home, ftp_connect, vnc_open, vnc_input, vnc_resize, vnc_paste, vnc_shown, screen_ack,
+            telnet_connect, telnet_open_terminal, local_shells, local_open_terminal, local_wsl_home, serial_ports, serial_connect, serial_send_break, ftp_connect, vnc_open, vnc_input, vnc_resize, vnc_paste, vnc_shown, screen_ack,
             screen_park, screen_reattach, detach_session_alive,
             detach::detach_open, detach::detach_take, detach::detach_give, detach::detach_return, detach::detach_take_back,
             detach::detach_backs, detach::detach_focus, detach::detach_close, detach::detach_pointer_over,

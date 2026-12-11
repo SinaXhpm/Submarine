@@ -1,15 +1,15 @@
 // How a saved server looks wherever it is listed: the Servers page's cards and
 // rows, the + menu after the tabs, and the tabs themselves.
 import type { CSSProperties } from "react";
-import { Cable, FolderSync, Monitor, ScreenShare, Terminal } from "lucide-react";
+import { Cable, FolderSync, Monitor, ScreenShare, Terminal, Usb } from "lucide-react";
 
 // The kind of connection as a server's avatar shows it, and the port each one
 // uses by default: another port is shown after the host.
 export const PROTOCOL_ICON: Record<string, typeof Terminal> = {
-  ssh: Terminal, telnet: Cable, rdp: Monitor, vnc: ScreenShare,
+  ssh: Terminal, telnet: Cable, rdp: Monitor, vnc: ScreenShare, serial: Usb,
   ftp: FolderSync, ftps: FolderSync, "ftps-implicit": FolderSync,
 };
-export const USUAL_PORT: Record<string, number> = { ssh: 22, telnet: 23, rdp: 3389, vnc: 5900, ftp: 21, ftps: 21, "ftps-implicit": 990 };
+export const USUAL_PORT: Record<string, number> = { ssh: 22, telnet: 23, rdp: 3389, vnc: 5900, serial: 1, ftp: 21, ftps: 21, "ftps-implicit": 990 };
 export const protocolOf = (s: any): string => (s?.protocol && PROTOCOL_ICON[s.protocol] ? s.protocol : "ssh");
 
 // A server's or folder's own colour as its avatar's fill, edge and glyph, the

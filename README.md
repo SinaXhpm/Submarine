@@ -28,6 +28,7 @@
 ## At a glance
 
 - **SSH, SFTP, FTP and FTPS, Telnet, VNC and RDP in one app** — pick the type when you add a server; each opens as a tab (the terminal for SSH and Telnet, the file browser for FTP, the remote screen for VNC and RDP)
+- **Serial consoles** — a USB serial adapter or a console (rollover) cable to a switch or router opens in a terminal tab, with the speed, parity and flow control you set and a Send break button (Windows, macOS, Linux)
 - **In 15 languages** — English, Deutsch, Español, Français, Italiano, Polski, Português (Brasil), Türkçe, Русский, Українська, हिन्दी, 日本語, 한국어, 中文（简体）and 中文（繁體）; it follows the system's language, or pick one in Settings → Language
 - **One window, many tools per server** — terminal, SFTP, tunnels, folder mirror, Docker, live server info and a command library, all around the same session
 - **An AI assistant, if you want one** — chat about a server in its AI tab with your own AI provider (Anthropic, OpenAI, an OpenAI-compatible service or a model on your own machine); it reads and edits files and runs commands at the permission level you pick, and its file changes can be undone

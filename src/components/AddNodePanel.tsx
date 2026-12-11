@@ -14,6 +14,8 @@ import { SwitchRow } from "./FormRows";
 import { RdpShareFields, RdpSpeedFields } from "./RdpOptionFields";
 import { VncSpeedFields } from "./VncOptionFields";
 import { NetworkCardField } from "./NetworkCardField";
+import { SerialLineFields, SerialPortField } from "./SerialOptionFields";
+import { DEFAULT_SERIAL, type SerialSettings } from "../util/serialSettings";
 import { DEFAULT_VNC_OPTIONS, normalizeVncOptions, type VncOptions } from "../util/vncOptions";
 import { IS_MAC, IS_MOBILE, IS_WINDOWS } from "../util/platform";
 import { TAG_COLOURS, customTagColour, pickerValue } from "../util/tagColours";
@@ -123,9 +125,12 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
   }, [isOpen, isRdp]);
   const isTelnet = newNode.protocol === "telnet";
   const isVnc = newNode.protocol === "vnc";
+  // A serial port of this computer (#451): its name and line settings, a
+  // login typed in the terminal as with telnet; nothing over the network.
+  const isSerial = newNode.protocol === "serial";
   // FTP: FTPS with TLS after connecting (the usual), from the start, or plain.
   const ftp = isFtp(newNode.protocol);
-  const isSsh = !isRdp && !isTelnet && !isVnc && !ftp;
+  const isSsh = !isRdp && !isTelnet && !isVnc && !isSerial && !ftp;
   const setProtocol = (protocol: ServerProtocol) => {
     if (protocol === newNode.protocol) return;
     // The usual port of the new kind, unless another was typed.
@@ -773,7 +778,7 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
               <select
                 id="server-type"
                 aria-label={t("Server type")}
-                value={isRdp ? "rdp" : isTelnet ? "telnet" : isVnc ? "vnc" : ftp ? "ftps" : "ssh"}
+                value={isRdp ? "rdp" : isTelnet ? "telnet" : isVnc ? "vnc" : isSerial ? "serial" : ftp ? "ftps" : "ssh"}
                 onChange={(e) => setProtocol(e.target.value as ServerProtocol)}
                 className="w-full h-9 bg-shade-1a1a1e rounded-lg px-3 text-[12px] text-white border border-white/10 outline-none focus:border-primary/50 focus:bg-shade-232328 transition-all shadow-inner"
               >
@@ -782,7 +787,12 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                 <option value="telnet" className="bg-shade-1a1a1e text-white">{t("Telnet (not encrypted)")}</option>
                 <option value="vnc" className="bg-shade-1a1a1e text-white">VNC</option>
                 <option value="ftps" className="bg-shade-1a1a1e text-white">{t("FTP or FTPS (files)")}</option>
+                {/* A phone has no serial ports: it shows one only to edit it. */}
+                {(!IS_MOBILE || isSerial) && <option value="serial" className="bg-shade-1a1a1e text-white">{t("Serial port (this computer)")}</option>}
               </select>
+              {isSerial && IS_MOBILE && (
+                <p role="note" className="text-[11px] leading-snug text-zinc-400 ml-1">{t("Serial ports work in the desktop app (Windows, macOS, Linux).")}</p>
+              )}
               {ftp && (
                 <div className="space-y-1.5 pt-1">
                   <label htmlFor="ftp-security" className="text-[11px] font-bold text-zinc-400 ml-1">{t("Encryption")}</label>
@@ -895,6 +905,15 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
               </div>
             </div>
 
+            {isSerial ? (() => {
+              const s: SerialSettings = newNode.serial || DEFAULT_SERIAL;
+              return (
+                <div className="space-y-4">
+                  <SerialPortField open={isOpen} port={newNode.host || ""} onPort={(host) => setNewNode({ ...newNode, host })} />
+                  <SerialLineFields s={s} set={(patch) => setNewNode({ ...newNode, serial: { ...s, ...patch } })} />
+                </div>
+              );
+            })() : (
             <div className="grid grid-cols-4 gap-4">
               <div className="col-span-3 space-y-1.5">
                 <label className="text-[11px] font-bold text-zinc-400 ml-1">{t("Host")}</label>
@@ -905,6 +924,7 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                 <input type="number" className="w-full h-9 bg-shade-1a1a1e rounded-lg px-3 text-[12px] text-white border border-white/10 outline-none focus:border-primary/50 focus:bg-shade-232328 transition-all shadow-inner" value={newNode.port} onChange={e => setNewNode({ ...newNode, port: parseInt(e.target.value) })} />
               </div>
             </div>
+            )}
 
           </div>
 
@@ -970,7 +990,7 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
               <div className="space-y-3 animate-in fade-in">
                 {!isVnc && <div className="space-y-1.5">
                   <label className="text-[11px] font-bold text-zinc-400 ml-1">{t("Username")}</label>
-                  <input type="text" placeholder={isTelnet ? t("For your reference") : ftp ? t("Empty: anonymous") : t("Ask when connecting")} value={newNode.username || ""} onChange={e => setNewNode({ ...newNode, username: e.target.value })} autoCapitalize="none" autoCorrect="off" spellCheck={false} className="w-full h-9 bg-shade-1a1a1e rounded-lg px-3 text-[12px] text-white border border-white/10 outline-none focus:border-primary/50 transition-all shadow-inner" />
+                  <input type="text" placeholder={isTelnet || isSerial ? t("For your reference") : ftp ? t("Empty: anonymous") : t("Ask when connecting")} value={newNode.username || ""} onChange={e => setNewNode({ ...newNode, username: e.target.value })} autoCapitalize="none" autoCorrect="off" spellCheck={false} className="w-full h-9 bg-shade-1a1a1e rounded-lg px-3 text-[12px] text-white border border-white/10 outline-none focus:border-primary/50 transition-all shadow-inner" />
                 </div>}
                 <div className="space-y-1.5">
                   <label className="text-[11px] font-bold text-zinc-400 ml-1">{isVnc ? t("VNC password") : t("Password")}</label>
@@ -983,6 +1003,8 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                   <p className="text-[10px] text-zinc-500 ml-1">
                     {isTelnet
                       ? t("A telnet server asks for the login in the terminal. Type it there; at the password prompt, the terminal's key button types the saved one.")
+                      : isSerial
+                        ? t("The device asks for the login in the terminal. Type it there; at the password prompt, the terminal's key button types the saved one.")
                       : isVnc
                         ? t("Leave empty to be asked when the server wants one. VNC uses its first 8 characters.")
                         : t("Leave empty to be asked when connecting.")}
@@ -1110,6 +1132,7 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                 proxy above: that's a plain TCP proxy, this is a full SSH hop
                 that opens a direct-tcpip channel to the target. Self is filtered
                 out so a node can't jump through itself. */}
+            {!isSerial && (<>
             <div className="flex justify-between items-center gap-3">
               <label className="text-[11px] font-bold text-zinc-400 shrink-0">{isSsh ? t("Jump via") : t("Through SSH server")}</label>
               <select
@@ -1136,6 +1159,7 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
               onChange={(networkCard) => setNewNode({ ...newNode, networkCard })}
               via={!!newNode.jumpHostId}
             />
+            </>)}
 
             {/* RDP options: this device's own (util/rdpOptions), not synced. */}
             {isRdp && (() => {
@@ -1581,7 +1605,7 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
             )}
 
             {/* This device's session log choice for this server, see util/sessionLog. */}
-            {(isSsh || isTelnet) && !IS_MOBILE && (
+            {(isSsh || isTelnet || isSerial) && !IS_MOBILE && (
               <div className="space-y-2 pt-1">
                 <div className="flex items-center justify-between gap-3">
                   <label className="text-[11px] font-bold text-zinc-400 ml-1">{t("Session log")}</label>
