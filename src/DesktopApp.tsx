@@ -36,6 +36,7 @@ import {
 } from "./util/terminalTheme";
 import { USE_LOCAL_SHELL_KEY, readUseLocalShell } from "./util/terminalShell";
 import { SHOW_TERMINAL_TITLES_KEY, readShowTerminalTitles } from "./util/terminalTitle";
+import { SERVER_COPY_KEY, readServerCopy } from "./util/osc52";
 import { USE_SSH_AGENT_KEY, readUseSshAgent } from "./util/sshAgent";
 import { type LogChoice, forgetServerLogChoice, readServerLogChoice, writeServerLogChoice } from "./util/sessionLog";
 import { AUTO_RECONNECT_KEY, DEFAULT_SESSION_KEEP, SEND_KEEPALIVES_KEY, forgetSessionKeep, readAutoReconnectDefault, readSendKeepalivesDefault, readSessionKeep, writeSessionKeep } from "./util/sessionKeep";
@@ -619,6 +620,9 @@ function DesktopApp() {
     // On by default: tabs show the title a program sets after their name. See
     // util/terminalTitle.
     showTerminalTitles: readShowTerminalTitles(),
+    // Off by default: a program on the server may put what it copies on this
+    // device's clipboard (OSC 52). See util/osc52.
+    serverCopy: readServerCopy(),
     // On by default: logins may use keys from an ssh-agent on this computer.
     // See util/sshAgent.
     useSshAgent: readUseSshAgent(),
@@ -657,6 +661,7 @@ function DesktopApp() {
     localStorage.setItem(MIN_CONTRAST_KEY, appSettings.terminalMinContrast ? 'on' : 'off');
     localStorage.setItem(USE_LOCAL_SHELL_KEY, appSettings.useLocalShell ? 'on' : 'off');
     localStorage.setItem(SHOW_TERMINAL_TITLES_KEY, appSettings.showTerminalTitles === false ? 'off' : 'on');
+    localStorage.setItem(SERVER_COPY_KEY, appSettings.serverCopy ? 'on' : 'off');
     localStorage.setItem(USE_SSH_AGENT_KEY, appSettings.useSshAgent ? 'on' : 'off');
     // Monitoring reads it at each connect, in the background. A phone or
     // tablet has no ssh-agent (see readUseSshAgentForMonitor).

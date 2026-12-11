@@ -28159,7 +28159,9 @@ async fn clipboard_read_text(app: tauri::AppHandle) -> Result<String, String> {
 
 /// Text onto the clipboard, for a copy on Android: its WebView refuses the
 /// page's `navigator.clipboard`, so the app's own Android plugin writes the
-/// system clipboard. The other platforms copy in the page.
+/// system clipboard. The other platforms copy in the page, but for text a
+/// program on the server copied (OSC 52): no click or key comes with it, and
+/// WebKit lets the page write only after one.
 #[tauri::command]
 async fn clipboard_write_text(app: tauri::AppHandle, text: String) -> Result<(), String> {
     #[cfg(target_os = "android")]
@@ -28168,8 +28170,7 @@ async fn clipboard_write_text(app: tauri::AppHandle, text: String) -> Result<(),
     }
     #[cfg(not(target_os = "android"))]
     {
-        let _ = (app, text);
-        Err("Writing the clipboard here is only for Android.".to_string())
+        file_clipboard::write_text(&app, text).await
     }
 }
 

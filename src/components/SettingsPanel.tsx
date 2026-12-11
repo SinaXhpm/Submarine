@@ -22,7 +22,7 @@ import {
   CUSTOM_THEME_ID, DEFAULT_THEME_ID, SCHEMES, TerminalScheme, XTERM_ANSI,
   parseWindowsTerminalScheme, schemeToWindowsTerminalJson,
 } from "../util/terminalTheme";
-import { IS_ANDROID, IS_MOBILE } from "../util/platform";
+import { IS_ANDROID, IS_IOS, IS_MOBILE } from "../util/platform";
 import { LANGUAGES, languageSetting, setLanguageSetting, systemLanguage, tk, tx, useLanguage, useT } from "../i18n";
 import { translationIssueUrl } from "../util/links";
 import {
@@ -209,6 +209,34 @@ function ProgramTitlesSetting({ settings, setSettings }: any) {
           aria-checked={on}
           aria-label={t("Show program titles on tabs")}
           onClick={() => setSettings((s: any) => ({ ...s, showTerminalTitles: !(s.showTerminalTitles !== false) }))}
+          className={`relative shrink-0 w-11 h-6 rounded-full transition-colors ${on ? 'bg-primary' : 'bg-zinc-700'}`}
+        >
+          <span className={`absolute top-0.5 h-5 w-5 rounded-full bg-knob transition-all ${on ? 'left-[22px]' : 'left-0.5'}`} />
+        </button>
+      </div>
+    </div>
+  );
+}
+
+// "Let programs on the server copy to the clipboard" (util/osc52). Off by
+// default: any output from a server could change this device's clipboard.
+function ServerCopySetting({ settings, setSettings }: any) {
+  const t = useT();
+  const on = !!settings.serverCopy;
+  return (
+    <div className="bg-shade-121215 border border-white/5 rounded-2xl p-6 shadow-xl">
+      <div className="flex items-center justify-between gap-4">
+        <div className="min-w-0">
+          <div className="text-sm font-semibold text-zinc-100">{t("Let programs on the server copy to the clipboard")}</div>
+          <p className="text-[12px] text-zinc-400 leading-relaxed mt-1">
+            {t("Vim, tmux and other programs can then put what they copy on this device's clipboard, from the terminal you're typing in. Only for servers you trust: what you paste next may come from the server.")}
+          </p>
+        </div>
+        <button
+          role="switch"
+          aria-checked={on}
+          aria-label={t("Let programs on the server copy to the clipboard")}
+          onClick={() => setSettings((s: any) => ({ ...s, serverCopy: !s.serverCopy }))}
           className={`relative shrink-0 w-11 h-6 rounded-full transition-colors ${on ? 'bg-primary' : 'bg-zinc-700'}`}
         >
           <span className={`absolute top-0.5 h-5 w-5 rounded-full bg-knob transition-all ${on ? 'left-[22px]' : 'left-0.5'}`} />
@@ -1141,6 +1169,9 @@ const SettingsPanel = ({ settings, setSettings, onOpenLogs, onOpenAiChats, onOpe
           <TerminalScrollbackSetting settings={settings} setSettings={setSettings} />
 
           <ProgramTitlesSetting settings={settings} setSettings={setSettings} />
+
+          {/* Not on an iPhone or iPad: the app can't write its clipboard without a tap. */}
+          {!IS_IOS && <ServerCopySetting settings={settings} setSettings={setSettings} />}
 
           <DefaultShellSetting settings={settings} setSettings={setSettings} />
 
