@@ -47,6 +47,10 @@ const fmt = (n: number) => (n >= 10000 ? `${Math.round(n / 1000)}k` : n.toLocale
  *  takes 4,000 (MESSAGE_MAX), and the person's own words need room. */
 const REPORT_QUOTE_MAX = 3000;
 
+/** How long the message box's Stop ignores the pointer once an answer
+ *  starts: the click or tap that sent the message is still under it. */
+const STOP_GRACE_MS = 400;
+
 /** Text from the user's terminal, for the composer's Attach (AI tab only). */
 export interface Attach {
   selection: () => Promise<string | null>;
@@ -232,6 +236,8 @@ export const ChatPanel = ({
   const drawerRef = useRef<HTMLDivElement>(null);
   const drawerButton = useRef<HTMLButtonElement>(null);
   const composer = useRef<HTMLTextAreaElement>(null);
+  // When the last answer or summary started, for the message box's Stop.
+  const startedAt = useRef(-Infinity);
   const scroller = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
   const runEvent = useRef(onRunEvent);
@@ -424,6 +430,7 @@ export const ChatPanel = ({
 
   const start = async (kind: "send" | "retry", body?: string) => {
     setError(null);
+    startedAt.current = performance.now();
     stick.current = true;
     runFeed.current = onPage && sessionId ? feedOf(sessionId) : undefined;
     setLive(fresh(settings?.model ?? ""));
@@ -460,6 +467,18 @@ export const ChatPanel = ({
 
   const stop = () => {
     if (live?.runId) void ai.stop(live.runId);
+  };
+
+  // The message box's Stop takes the Send button's place, so the second
+  // click of a double-click on Send, or a quick second tap, would land on it:
+  // those stop nothing (see STOP_GRACE_MS). A click from the keyboard has no
+  // count and stops at once. Before the run has its id, and for the summary
+  // of "Continue in a new chat", the chat's runs are stopped.
+  const stopFromComposer = (e: React.MouseEvent) => {
+    if (e.detail > 1) return;
+    if (e.detail === 1 && performance.now() - startedAt.current < STOP_GRACE_MS) return;
+    if (live?.runId != null) void ai.stop(live.runId);
+    else void ai.stopChat(chatId);
   };
 
   const decide = async (callId: string, answer: Answer) => {
@@ -615,6 +634,7 @@ export const ChatPanel = ({
   const continueNew = async () => {
     if (!onContinued) return;
     setError(null);
+    startedAt.current = performance.now();
     setContinuing(true);
     onContinuing?.(true);
     const go = () => ai.continueChat(chatId, sessionId);
@@ -683,7 +703,8 @@ export const ChatPanel = ({
 
   return (
     <div className="flex-1 flex flex-col min-h-0 min-w-0">
-      {/* One bar: the title (or the tab's chat picker), Options, Stop, the menu.
+      {/* One bar: the title (or the tab's chat picker), Options, the menu. Stop
+          is in the message box, in the Send button's place.
           The chat's settings are in the drawer under it, closed by default. */}
       <div className="relative shrink-0 z-20">
         <div className="h-11 px-1 sm:px-2 flex items-center gap-1 sm:gap-1.5 border-b border-white/5 bg-white/[0.02]">
@@ -705,11 +726,6 @@ export const ChatPanel = ({
             <SlidersHorizontal size={13} className="shrink-0" />
             {!titleSlot && <span className="hidden sm:inline truncate max-w-[12rem] font-mono" dir="ltr">{settings?.model}</span>}
           </button>
-          {running && live?.runId != null && (
-            <button type="button" onClick={stop} className="h-10 sm:h-8 shrink-0 px-2.5 rounded-lg text-[12px] font-semibold border border-rose-500/40 text-rose-300 hover:bg-rose-500/10 flex items-center gap-1.5">
-              <Square size={10} fill="currentColor" /> Stop
-            </button>
-          )}
           <div className="relative">
             <button type="button" aria-label="Chat menu" onClick={() => setMenu((m) => !m)} className={`${barIcon} text-zinc-400 hover:text-zinc-100 hover:bg-white/5`}>
               <MoreHorizontal size={16} />
@@ -945,15 +961,27 @@ export const ChatPanel = ({
           }}
           className="flex-1 resize-none min-h-[3.25rem] max-h-60 bg-zinc-950 border border-white/10 rounded-xl px-3 py-2 text-[13.5px] leading-relaxed text-zinc-100 focus:outline-none focus:border-primary/50 disabled:opacity-50"
         />
-        <button
-          type="button"
-          aria-label="Send"
-          disabled={running || !text.trim()}
-          onClick={send}
-          className="h-10 w-10 shrink-0 rounded-xl bg-primary/15 border border-primary/30 text-primary flex items-center justify-center disabled:opacity-40 hover:bg-primary hover:text-zinc-950 transition-all"
-        >
-          <Send size={16} />
-        </button>
+        {running ? (
+          <button
+            type="button"
+            aria-label="Stop"
+            title="Stop the answer"
+            onClick={stopFromComposer}
+            className="h-10 w-10 shrink-0 rounded-xl bg-rose-500/15 border border-rose-500/40 text-rose-300 flex items-center justify-center hover:bg-rose-500/25 transition-all"
+          >
+            <Square size={14} fill="currentColor" />
+          </button>
+        ) : (
+          <button
+            type="button"
+            aria-label="Send"
+            disabled={!text.trim()}
+            onClick={send}
+            className="h-10 w-10 shrink-0 rounded-xl bg-primary/15 border border-primary/30 text-primary flex items-center justify-center disabled:opacity-40 hover:bg-primary hover:text-zinc-950 transition-all"
+          >
+            <Send size={16} />
+          </button>
+        )}
       </div>
     </div>
   );
