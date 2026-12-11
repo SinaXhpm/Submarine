@@ -1156,8 +1156,8 @@ pub async fn ai_level_info(db: tauri::State<'_, crate::DbState>, server_uuid: St
 }
 
 /// Saves a server's level, or turns on Full access in the server's open
-/// session. Full access needs that session and the server's name typed, and
-/// is never saved. Any other level ends Full access on the server. A change
+/// session. Full access needs that session (the app asks first, with a
+/// button that waits a few seconds), and is never saved. Any other level ends Full access on the server. A change
 /// applies from the next tool call; the model is told in its next request.
 #[tauri::command]
 pub async fn ai_level_set(
@@ -1166,7 +1166,6 @@ pub async fn ai_level_set(
     server_uuid: String,
     level: String,
     session_id: Option<String>,
-    confirm_name: Option<String>,
 ) -> Result<String, String> {
     let level = gate::Level::parse(&level).ok_or("[AI] BAD_LEVEL")?;
     let keys = profile_keys(&db)?;
@@ -1177,10 +1176,8 @@ pub async fn ai_level_set(
         // they run, Full access isn't turned on after all.
         let ticket = shared().full.lock().map_err(|_| "[AI] LOCK")?.ticket(&sid);
         check_session(&app, &db, &server_uuid, &sid).await?;
-        let name = server_name(&db, &server_uuid)?;
-        if confirm_name.as_deref().map(str::trim) != Some(name.trim()) {
-            return Err("[AI] NAME_MISMATCH: type the server's name exactly as shown".into());
-        }
+        // The server still exists.
+        server_name(&db, &server_uuid)?;
         // The profile is still the one the session belongs to.
         with_store_at(generation, |_| Ok(())).await?;
         let mut f = shared().full.lock().map_err(|_| "[AI] LOCK")?;

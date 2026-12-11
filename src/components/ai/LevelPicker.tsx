@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Check, ShieldAlert } from "lucide-react";
-import { useConfirm, useTextPrompt } from "../../ui/confirm";
+import { useConfirm } from "../../ui/confirm";
 import { ai, errText, LEVELS, levelNote, type Level, type LevelInfo } from "../../util/aiApi";
 
 // A server's permission level: the chip in the AI tab's bar, the list in its
@@ -43,36 +43,34 @@ export interface LevelChange {
  * no; errors are thrown for the caller to show.
  * - Auto asks whenever it would be saved anew, from Full access too: Full
  *   access ends with the session, Auto stays on.
- * - Full access needs the open session and the server's name typed.
+ * - Full access needs the open session, and its "I'm sure" button waits 5
+ *   seconds: time to read what it allows.
  * - The other levels ask nothing: they are all below Auto.
  */
 export const useLevelChange = () => {
   const confirm = useConfirm();
-  const prompt = useTextPrompt();
   return useCallback(async ({ serverUuid, serverName, from, to, sessionId }: LevelChange): Promise<boolean> => {
     const name = serverName.trim();
     // An FTP server: files only, no commands, so the dialogs speak of files.
     const filesOnly = !!from?.files_only;
     if (to === "full") {
       if (!sessionId) throw new Error("Full access needs an open session of this server.");
-      // With no name to type, an empty field would turn it on.
-      if (!name) throw new Error("Give the server a name first. Full access asks for it to be typed.");
-      const typed = await prompt({
-        title: `Full access on ${name}?`,
+      const ok = await confirm({
+        title: `Full access on ${name || "this server"}?`,
         message:
           (filesOnly
             ? "Every file read and change will run without asking, files that may hold secrets included. " +
               "Nothing waits for your approval, so instructions hidden in a file could be acted on too.\n\n"
             : "Every command will run without asking, sudo included where the server allows it without a password. " +
               "Nothing waits for your approval, so instructions hidden in a file or in a command's output could run too.\n\n") +
-          "This is for this session only. It ends when the tab closes, on Lock and when the app quits, and the server goes back to its saved level.\n\n" +
-          `Type the server's name to turn it on: ${name}`,
-        placeholder: "Server name",
-        okLabel: "Turn on Full access",
-        validate: (v) => (v.trim() === name ? null : "Type the name exactly as shown"),
+          "This is for this session only. It ends when the tab closes, on Lock and when the app quits, and the server goes back to its saved level.",
+        okLabel: "I'm sure",
+        destructive: true,
+        safeDefault: true,
+        okDelaySeconds: 5,
       });
-      if (typed == null) return false;
-      await ai.setLevel(serverUuid, "full", { sessionId, confirmName: typed });
+      if (!ok) return false;
+      await ai.setLevel(serverUuid, "full", { sessionId });
       return true;
     }
     if (to === "auto" && from?.saved !== "auto") {
@@ -99,7 +97,7 @@ export const useLevelChange = () => {
     }
     await ai.setLevel(serverUuid, to, { sessionId });
     return true;
-  }, [confirm, prompt]);
+  }, [confirm]);
 };
 
 /** The short reason in a select's option. */

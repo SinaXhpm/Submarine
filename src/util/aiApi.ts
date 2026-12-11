@@ -419,11 +419,10 @@ export const ai = {
   levelInfo: (serverUuid: string, sessionId: string | null) => invoke<LevelInfo>("ai_level_info", { serverUuid, sessionId }),
   /**
    * Saves a server's level, or turns on Full access in the open session
-   * `sessionId`, which needs the server's name typed (`confirmName`). Any
-   * other level ends Full access on that server.
+   * `sessionId`. Any other level ends Full access on that server.
    */
-  setLevel: async (serverUuid: string, level: Level, opts: { sessionId?: string | null; confirmName?: string } = {}) => {
-    const l = await invoke<Level>("ai_level_set", { serverUuid, level, sessionId: opts.sessionId ?? null, confirmName: opts.confirmName ?? null });
+  setLevel: async (serverUuid: string, level: Level, opts: { sessionId?: string | null } = {}) => {
+    const l = await invoke<Level>("ai_level_set", { serverUuid, level, sessionId: opts.sessionId ?? null });
     window.dispatchEvent(new CustomEvent<AiLevelDetail>(AI_LEVEL_EVENT, { detail: { serverUuid } }));
     return l;
   },

@@ -196,8 +196,8 @@ export const AiPanel = ({ sessionId, serverUuid, serverName, connected, active, 
     const t = window.setInterval(() => void refreshChats(), 3000);
     return () => window.clearInterval(t);
   }, [active, runningElsewhere, refreshChats]);
-  // The name as it is now (the tab keeps the one it opened with): turning on
-  // Full access asks for it to be typed.
+  // The name as it is now (the tab keeps the one it opened with), for the
+  // level picker's questions and the Full access banner.
   const currentName = info?.name || serverName;
   // The level picker turns on Full access through this session, when it is up.
   const liveSession = connected ? sessionId : null;
