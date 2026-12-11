@@ -84,7 +84,14 @@ type ImportedHost = {
   proxy?: { kind: "socks5" | "http"; host: string; port: number };
   // A proxy of a kind Submarine has none of (e.g. "socks4").
   proxy_left_out?: string;
+  // Port forwards (Termius's rules), saved with the server, stopped.
+  tunnels?: { kind: "L" | "R" | "D"; local: string; remote: string; name?: string }[];
+  // Host keys the source trusts for this host and port ("type base64").
+  host_keys?: string[];
 };
+
+// A Termius snippet, for the Library.
+type ImportedSnippet = { name: string; script: string };
 
 // The kind a row says it is, for its badge.
 const importKind = (h: ImportedHost) =>
@@ -216,6 +223,10 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
   // command so the user doesn't have to say which client it came from.
   const [importSource, setImportSource] = useState<ImportSource>("ssh");
   const [importPasteText, setImportPasteText] = useState("");
+  // Termius's snippets, and whether they go to the Library with the import.
+  const [importSnippets, setImportSnippets] = useState<ImportedSnippet[]>([]);
+  const [importSnippetsOn, setImportSnippetsOn] = useState(true);
+  const snippetsWanted = importSnippetsOn && importSnippets.length > 0;
 
   // Open the picker: fetch fresh from ~/.ssh/config every time so users who
   // edit the file between imports see current contents. We keep the modal
@@ -229,13 +240,16 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
   // closed the dialog (Termius's waits for the macOS keychain's question)
   // mustn't fill the list with its hosts.
   const importRead = useRef(0);
-  const loadImport = async (read: () => Promise<{ hosts: ImportedHost[]; error?: string; notice?: string }>) => {
+  const loadImport = async (read: () => Promise<{ hosts: ImportedHost[]; snippets?: ImportedSnippet[]; error?: string; notice?: string }>) => {
     const mine = ++importRead.current;
     setImportLoading(true);
+    setImportSnippets([]);
+    setImportSnippetsOn(true);
     try {
       const got = await read();
       if (mine !== importRead.current) return;
       setImportHosts(got.hosts);
+      setImportSnippets(got.snippets ?? []);
       if (got.error) setImportError(got.error);
       if (got.notice) setImportNotice(got.notice);
     } catch (e: any) {
@@ -269,14 +283,14 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
   // Termius's own data on this computer (its key may need the keychain's OK
   // on macOS, which this waits for).
   const readTermius = async () => {
-    const read = await invoke<{ hosts: ImportedHost[]; skipped: number; damaged: boolean }>("read_termius_hosts");
-    if (read.hosts.length === 0) return { hosts: [], error: t("No hosts to import from Termius.") };
+    const read = await invoke<{ hosts: ImportedHost[]; snippets: ImportedSnippet[]; skipped: number; damaged: boolean }>("read_termius_hosts");
+    if (read.hosts.length === 0 && read.snippets.length === 0) return { hosts: [], error: t("No hosts to import from Termius.") };
     const notice = read.skipped > 0
       ? tn(read.skipped, "{count} host couldn't be read from Termius and isn't listed.", "{count} hosts couldn't be read from Termius and aren't listed.")
       : read.damaged
         ? t("Part of Termius's data couldn't be read, so a host may be missing. Quit Termius and try again.")
         : undefined;
-    return { hosts: read.hosts, notice };
+    return { hosts: read.hosts, snippets: read.snippets, notice };
   };
 
   const switchImportSource = async (next: ImportSource) => {
@@ -298,6 +312,7 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
       // The paste tab reads nothing until asked: a read still going is dropped.
       importRead.current++;
       setImportLoading(false);
+      setImportSnippets([]);
     }
   };
 
@@ -311,8 +326,25 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
     setImportHosts([]);
     setImportSelected(new Set());
     setImportPasteText("");
+    setImportSnippets([]);
   };
   const importBackdrop = useBackdropClose(closeImportModal);
+
+  // Termius's snippets go to the Library with the import, unless unticked.
+  const snippetsLine = (
+    <label className="mb-2 px-1 flex items-center gap-2 text-[11px] text-zinc-300 cursor-pointer select-none">
+      <input
+        type="checkbox"
+        checked={importSnippetsOn}
+        onChange={(e) => setImportSnippetsOn(e.target.checked)}
+        disabled={importBusy}
+        className="accent-primary shrink-0"
+      />
+      <span>
+        {tn(importSnippets.length, "Also add Termius's {count} snippet to the Library", "Also add Termius's {count} snippets to the Library")}
+      </span>
+    </label>
+  );
 
   const toggleSelectAll = () => {
     if (importSelected.size === importHosts.length) {
@@ -337,7 +369,7 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
   // in. Errors per-host are surfaced but don't abort the batch; the modal
   // shows how many landed and how many failed.
   const importSelectedHosts = async () => {
-    if (importSelected.size === 0 || importBusy) return;
+    if ((importSelected.size === 0 && !snippetsWanted) || importBusy) return;
     setImportBusy(true);
     setImportError(null);
     setImportNotice(null);
@@ -357,6 +389,8 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
     let keysAttached = 0;
     let keysNeedingPassphrase = 0;
     let keysRefused = 0;
+    // Host keys trusted from the source (Termius's known hosts).
+    let hostKeysTrusted = 0;
     // Key files from this computer, going into a shared profile, would sync
     // to everyone it's shared with: ask first. The safe answer (Escape, or
     // the focused button) imports the hosts without them.
@@ -483,7 +517,16 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
           proxyType: host.proxy ? host.proxy.kind : "none",
           proxyHost: host.proxy ? host.proxy.host : "",
           proxyPort: host.proxy ? host.proxy.port : 1080,
-          tunnels: [],
+          // Termius's port forwards, stopped: none opens a port until the
+          // user starts it (the server form or the Ports panel).
+          tunnels: (host.protocol ? [] : host.tunnels ?? []).map((tun, i) => ({
+            rid: `t-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 7)}`,
+            type: tun.kind,
+            local: tun.local,
+            remote: tun.remote,
+            ...(tun.name ? { name: tun.name } : {}),
+            stopped: true,
+          })),
           authType: key ? "custom_key" : "custom_pass",
           keyId: key ? key.id : null,
           autostart: false,
@@ -496,6 +539,20 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
         if (host.protocol) {
           await invoke("set_server_protocol", { id, value: host.protocol, persist: false });
         }
+        // The keys Termius trusts for it: trusted here too unless a key is
+        // on file for this host and port already (then nothing changes).
+        if (host.host_keys && host.host_keys.length > 0 && !host.protocol) {
+          try {
+            hostKeysTrusted += await invoke<number>("import_host_keys", {
+              host: host.hostname || host.host_alias,
+              port: host.port || 22,
+              keys: host.host_keys,
+              persist: false,
+            });
+          } catch {
+            // Not trusted: the first connection asks, as it would have.
+          }
+        }
         ok++;
       } catch (e: any) {
         failed++;
@@ -506,7 +563,20 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
     // grew with the square of the hosts. Until it's done they're in memory. If
     // the app dies first, the file is as it was and the import can be run again.
     let saveErr: string | null = null;
-    if (ok > 0 || keysAttached > 0 || folderIds.size > 0) {
+    // Termius's snippets, to the Library (one already there isn't added again).
+    let snippetsAdded = 0;
+    if (snippetsWanted) {
+      try {
+        snippetsAdded = await invoke<number>("import_commands", {
+          commands: importSnippets.map((sn) => ({ title: sn.name, content: sn.script })),
+          persist: false,
+        });
+      } catch (e: any) {
+        failed++;
+        lastErr = typeof e === "string" ? e : (e?.message || String(e));
+      }
+    }
+    if (ok > 0 || keysAttached > 0 || folderIds.size > 0 || hostKeysTrusted > 0 || snippetsAdded > 0) {
       try {
         await invoke("persist_vault");
       } catch (e: any) {
@@ -1702,7 +1772,7 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                     : "text-zinc-400 border border-white/5 hover:text-white hover:bg-white/[0.04]"
                 }`}
               >
-                {t("Paste PuTTY / MobaXterm / JSON")}
+                {t("Paste an export")}
               </button>
             </div>
 
@@ -1785,6 +1855,8 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                 </div>
               )}
 
+              {!importLoading && importHosts.length === 0 && importSnippets.length > 0 && snippetsLine}
+
               {!importLoading && importHosts.length > 0 && (
                 <>
                   {/* Sticky select-all row so users can bulk-toggle a long
@@ -1803,6 +1875,8 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                       {t("{count} selected", { count: importSelected.size })}
                     </span>
                   </div>
+
+                  {importSnippets.length > 0 && snippetsLine}
 
                   <div className="space-y-1.5">
                     {importHosts.map((h, row) => {
@@ -1842,10 +1916,13 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                               {h.user ? `${h.user}@` : ""}{h.hostname}:{h.port}
                               {h.password && <span className="ml-2 font-sans text-zinc-500">{t("with password")}</span>}
                             </div>
-                            {(h.identity_file || h.key || h.proxy_jump || h.proxy || h.proxy_left_out) && (
+                            {(h.identity_file || h.key || h.proxy_jump || h.proxy || h.proxy_left_out || (h.tunnels && h.tunnels.length > 0)) && (
                               <div className="mt-0.5 text-[10.5px] text-zinc-600 truncate">
                                 {(h.identity_file || h.key) && <span className="mr-2">{t("key: {file}", { file: h.key ? h.key.name : (h.identity_file ?? "") })}</span>}
                                 {h.proxy_jump && <span className="mr-2">{t("jump: {host}", { host: h.proxy_jump })}</span>}
+                                {h.tunnels && h.tunnels.length > 0 && (
+                                  <span className="mr-2">{tn(h.tunnels.length, "{count} forward", "{count} forwards")}</span>
+                                )}
                                 {h.proxy && <span className="mr-2">{t("proxy: {proxy}", { proxy: `${h.proxy.kind.toUpperCase()} ${h.proxy.host}:${h.proxy.port}` })}</span>}
                                 {h.proxy_left_out && (
                                   <span className="text-amber-300/80">{t("{kind} proxy not imported", { kind: h.proxy_left_out.toUpperCase() })}</span>
@@ -1884,11 +1961,15 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
               </button>
               <button
                 onClick={importSelectedHosts}
-                disabled={importBusy || importSelected.size === 0 || importLoading}
+                disabled={importBusy || (importSelected.size === 0 && !snippetsWanted) || importLoading}
                 className="px-3 h-8 rounded-lg text-[12px] font-semibold bg-primary/15 border border-primary/40 text-primary hover:bg-primary/25 disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-1.5"
               >
                 <Download size={11} />
-                {importBusy ? t("Importing…") : t("Import {count} selected", { count: importSelected.size })}
+                {importBusy
+                  ? t("Importing…")
+                  : importSelected.size === 0 && snippetsWanted
+                    ? t("Import the snippets")
+                    : t("Import {count} selected", { count: importSelected.size })}
               </button>
             </div>
           </div>

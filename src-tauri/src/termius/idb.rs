@@ -33,6 +33,22 @@ pub(super) enum RecordKey {
     Other,
 }
 
+impl RecordKey {
+    /// IndexedDB's order: numbers, then strings; anything else last.
+    fn order(&self, other: &RecordKey) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (self, other) {
+            (RecordKey::Number(a), RecordKey::Number(b)) => a.total_cmp(b),
+            (RecordKey::String(a), RecordKey::String(b)) => a.cmp(b),
+            (RecordKey::Number(_), _) => Ordering::Less,
+            (_, RecordKey::Number(_)) => Ordering::Greater,
+            (RecordKey::String(_), _) => Ordering::Less,
+            (_, RecordKey::String(_)) => Ordering::Greater,
+            _ => Ordering::Equal,
+        }
+    }
+}
+
 pub(super) struct Record {
     pub key: RecordKey,
     pub value: Value,
@@ -104,6 +120,10 @@ pub(super) fn read_databases(dir: &Path, names: &[&str]) -> Result<Databases, St
                 }
             }
         }
+        // In key order, as IndexedDB itself hands records out (LevelDB's
+        // entries come here in no order): Termius's local ids, the order
+        // things were made in.
+        records.sort_by(|a, b| a.key.order(&b.key));
         tables.insert(name, records);
     }
     Ok(Databases { tables, damaged })
@@ -591,6 +611,28 @@ mod tests {
         }
         let deep = wrap(&[b'A', 1].repeat(200));
         assert!(serialized_value(&deep, 0).is_err(), "too deep");
+    }
+
+    #[test]
+    fn records_sort_as_indexeddb_orders_keys() {
+        let mut keys = vec![
+            RecordKey::String("b".into()),
+            RecordKey::Number(10.0),
+            RecordKey::Other,
+            RecordKey::Number(2.0),
+            RecordKey::String("a".into()),
+        ];
+        keys.sort_by(|x, y| x.order(y));
+        assert_eq!(
+            keys,
+            vec![
+                RecordKey::Number(2.0),
+                RecordKey::Number(10.0),
+                RecordKey::String("a".into()),
+                RecordKey::String("b".into()),
+                RecordKey::Other,
+            ]
+        );
     }
 
     #[test]

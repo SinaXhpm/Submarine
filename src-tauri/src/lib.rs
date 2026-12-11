@@ -9643,6 +9643,128 @@ async fn ensure_folder_path(state: tauri::State<'_, DbState>, path: Vec<String>,
     Ok(id)
 }
 
+/// Host keys an import brings for one server (Termius's known hosts, as
+/// "type base64" lines): trusted for host:port only when nothing is on file
+/// for it yet. A key on file is never replaced or joined by others: any key
+/// on file that isn't the offered one makes the "changed" warning
+/// (ssh_manager::judge_host_key), so mixing would weaken it. How many were
+/// added. `persist: false` leaves the save to the import's `persist_vault`.
+#[tauri::command]
+async fn import_host_keys(
+    state: tauri::State<'_, DbState>,
+    host: String,
+    port: u16,
+    keys: Vec<String>,
+    persist: Option<bool>,
+) -> Result<usize, String> {
+    let added = {
+        let conn_guard = state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
+        let conn = conn_guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
+        trust_imported_host_keys(conn, host.trim(), port, &keys)?
+    };
+    if added > 0 {
+        save_unless_batched(&state, persist)?;
+    }
+    Ok(added)
+}
+
+/// See `import_host_keys`. Lines that aren't a plain public key (a
+/// certificate, a typo) are left out.
+fn trust_imported_host_keys(conn: &Connection, host: &str, port: u16, keys: &[String]) -> Result<usize, String> {
+    if host.is_empty() || port == 0 || keys.len() > 64 {
+        return Err("[VALIDATION] HOST_KEYS_INVALID".into());
+    }
+    let mut found: Vec<(String, String)> = Vec::new();
+    for line in keys {
+        let Ok(key) = ssh_key::PublicKey::from_openssh(line.trim()) else { continue };
+        let entry = (ssh_manager::host_key_fingerprint(&key), key.algorithm().as_str().to_string());
+        if !found.contains(&entry) {
+            found.push(entry);
+        }
+    }
+    if found.is_empty() {
+        return Ok(0);
+    }
+    let on_file: bool = conn
+        .query_row("SELECT EXISTS(SELECT 1 FROM known_hosts WHERE host=?1 AND port=?2)", rusqlite::params![host, port], |r| r.get(0))
+        .map_err(|e| format!("[DATABASE] KNOWN_HOSTS_QUERY_FAILED: {}", e))?;
+    if on_file {
+        return Ok(0);
+    }
+    let result: rusqlite::Result<()> = (|| {
+        conn.execute("BEGIN", [])?;
+        for (fingerprint, key_type) in &found {
+            conn.execute(
+                "INSERT INTO known_hosts (host, port, fingerprint, key_type) VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![host, port, fingerprint, key_type],
+            )?;
+        }
+        conn.execute("COMMIT", [])?;
+        Ok(())
+    })();
+    if let Err(e) = result {
+        let _ = conn.execute("ROLLBACK", []);
+        return Err(format!("[DATABASE] KNOWN_HOSTS_INSERT_FAILED: {}", e));
+    }
+    Ok(found.len())
+}
+
+/// One saved command an import brings (a Termius snippet).
+#[derive(serde::Deserialize)]
+struct ImportedCommand {
+    title: String,
+    content: String,
+}
+
+/// Saved commands an import brings, for every server (Termius's snippets):
+/// one already in the Library with the same title and text isn't added
+/// again. How many were added. `persist: false` leaves the save to the
+/// import's `persist_vault`.
+#[tauri::command]
+async fn import_commands(state: tauri::State<'_, DbState>, commands: Vec<ImportedCommand>, persist: Option<bool>) -> Result<usize, String> {
+    let added = {
+        let conn_guard = state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
+        let conn = conn_guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
+        add_imported_commands(conn, &commands)?
+    };
+    if added > 0 {
+        save_unless_batched(&state, persist)?;
+    }
+    Ok(added)
+}
+
+/// See `import_commands`.
+fn add_imported_commands(conn: &Connection, commands: &[ImportedCommand]) -> Result<usize, String> {
+    if commands.len() > 10_000 {
+        return Err("[VALIDATION] TOO_MANY_COMMANDS".into());
+    }
+    let mut added = 0;
+    for c in commands {
+        let title: String = c.title.chars().filter(|ch| !ch.is_control()).take(200).collect();
+        let title = title.trim();
+        if c.content.trim().is_empty() || c.content.len() > 256 * 1024 {
+            continue;
+        }
+        let have: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM commands WHERE title = ?1 AND content = ?2 AND COALESCE(deleted, 0) = 0)",
+                rusqlite::params![title, c.content],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("[DATABASE] COMMAND_QUERY_FAILED: {}", e))?;
+        if have {
+            continue;
+        }
+        conn.execute(
+            "INSERT INTO commands (title, content, scope, is_secret, tags) VALUES (?1, ?2, NULL, 0, NULL)",
+            rusqlite::params![title, c.content],
+        )
+        .map_err(|e| format!("[DATABASE] COMMAND_INSERT_FAILED: {}", e))?;
+        added += 1;
+    }
+    Ok(added)
+}
+
 /// See `ensure_folder_path`: the folder's id, and whether any was made.
 fn folder_at_path(conn: &rusqlite::Connection, names: &[&str]) -> Result<(i32, bool), String> {
     let mut parent: Option<i32> = None;
@@ -25475,6 +25597,25 @@ struct ImportedHost {
     /// it was left out, as the host would now connect without it.
     #[serde(skip_serializing_if = "Option::is_none")]
     proxy_left_out: Option<String>,
+    /// Port forwards the source kept for the host (Termius's rules): saved
+    /// with the server, stopped, so none opens a port by itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tunnels: Option<Vec<ImportedTunnel>>,
+    /// Host keys the source trusts for this host and port ("type base64"):
+    /// trusted here too when nothing is on file for it (`import_host_keys`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host_keys: Option<Vec<String>>,
+}
+
+/// A port forward, as a server's `tunnels` keep one (tunnel::TunnelSpec):
+/// "L", "R" or "D", the side that listens, and where it goes.
+#[derive(serde::Serialize, Debug, PartialEq)]
+struct ImportedTunnel {
+    kind: String,
+    local: String,
+    remote: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
 }
 
 /// A private key that came with an imported host (see `ImportedHost::key`).
@@ -26166,7 +26307,7 @@ fn read_filezilla_sites() -> Result<Vec<ImportedHost>, String> {
         let text = std::fs::read_to_string(&place).map_err(|e| format!("FileZilla's site list can't be read: {e}"))?;
         return parse_filezilla_sites(&text);
     }
-    Err("No FileZilla site list on this computer. In FileZilla, File → Export saves one; paste it under Paste.".into())
+    Err("No FileZilla site list on this computer. In FileZilla, File → Export saves one; paste it in the \"Paste an export\" tab.".into())
 }
 
 #[cfg(test)]
@@ -26392,6 +26533,51 @@ mod client_import_tests {
         assert!(!kept.changed, "a passphrase the key has is kept");
         let pp: String = conn.query_row("SELECT passphrase FROM ssh_keys WHERE id = ?1", [first.id], |r| r.get(0)).unwrap();
         assert_eq!(pp, "pp");
+    }
+
+    /// Host keys from an import: only for a host and port with none on file,
+    /// fingerprinted as OpenSSH does (ssh-keygen -l printed these); saved
+    /// commands: once.
+    #[test]
+    fn imported_host_keys_and_commands() {
+        use super::{add_imported_commands, trust_imported_host_keys, ImportedCommand};
+        const ED: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHFHPFJKyc0TAuW8iwfcDFdkKSSF3M0FoEA+TVdiplcC";
+        const EC: &str = "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBIAx9mf1yoyLI+BDw7rqCS/oWJpSDPP8QUn4lSUCDxgitF+K6xFpiBNKmTkx4QNWJafLN7RaSiftPASF7kc8314=";
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE known_hosts (id INTEGER PRIMARY KEY AUTOINCREMENT, host TEXT, port INTEGER, fingerprint TEXT, key_type TEXT);
+             CREATE TABLE commands(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, content TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT, scope TEXT, is_secret INTEGER, tags TEXT);
+             INSERT INTO known_hosts (host, port, fingerprint, key_type) VALUES ('known.test', 22, 'ABC', 'ssh-rsa');",
+        )
+        .unwrap();
+        let keys = |v: &[&str]| v.iter().map(|k| k.to_string()).collect::<Vec<_>>();
+        assert_eq!(trust_imported_host_keys(&conn, "web.test", 22, &keys(&[ED, ED, "not a key", EC])).unwrap(), 2);
+        let rows: Vec<(String, String)> = conn
+            .prepare("SELECT fingerprint, key_type FROM known_hosts WHERE host = 'web.test' AND port = 22 ORDER BY key_type")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("MnHkFsa2v2nDs8y+TfQ+y27Ot/rJInWotTKJ0qea2Wo".to_string(), "ecdsa-sha2-nistp256".to_string()),
+                ("jlgPoCGvjzVRsxy0AN7fampdyCIVryDVnux6et87vyg".to_string(), "ssh-ed25519".to_string()),
+            ]
+        );
+        assert_eq!(trust_imported_host_keys(&conn, "web.test", 22, &keys(&[ED])).unwrap(), 0, "on file now");
+        assert_eq!(trust_imported_host_keys(&conn, "known.test", 22, &keys(&[ED])).unwrap(), 0, "another key on file: left alone");
+        assert_eq!(trust_imported_host_keys(&conn, "web.test", 2222, &keys(&[ED])).unwrap(), 1, "another port is another server");
+        assert_eq!(trust_imported_host_keys(&conn, "x.test", 22, &keys(&["ssh-ed25519 AAAA"])).unwrap(), 0);
+
+        let cmd = |t: &str, c: &str| ImportedCommand { title: t.into(), content: c.into() };
+        let list = [cmd("disk", "df -h"), cmd("disk", "df -h"), cmd("logs", "journalctl -f"), cmd("empty", "  ")];
+        assert_eq!(add_imported_commands(&conn, &list).unwrap(), 2);
+        assert_eq!(add_imported_commands(&conn, &list).unwrap(), 0, "again: nothing new");
+        let titles: Vec<String> =
+            conn.prepare("SELECT title FROM commands ORDER BY id").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+        assert_eq!(titles, vec!["disk", "logs"]);
     }
 
     #[test]
@@ -28270,6 +28456,7 @@ pub fn run() {
             add_credential, edit_credential, delete_credential,
             add_ssh_key, edit_ssh_key, delete_ssh_key,
             pick_ssh_key_file, read_ssh_key_file, import_ssh_key_file, import_ssh_key_text, ensure_folder_path,
+            import_host_keys, import_commands,
             initiate_connection, verify_fingerprint_response, submit_kbi_response, kbi_save_choice, disconnect_session, set_use_ssh_config, set_use_ssh_agent,
             initiate_rdp, rdp_open_again, rdp_builtin_open, rdp_builtin_input, rdp_builtin_paste, rdp_builtin_paste_key, rdp_builtin_paste_files, rdp_builtin_fetch_files, rdp_builtin_stop_files, rdp_builtin_files_mark,
             rdp_builtin_files_to_clipboard, rdp_builtin_resize, rdp_builtin_shown, rdp_builtin_close, rdp_share_drives,

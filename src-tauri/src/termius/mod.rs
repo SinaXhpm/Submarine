@@ -14,7 +14,10 @@
 //!
 //! A host refers to its settings (an `ssh_configs` row), which refer to an
 //! identity (username, password, key); a group has settings too, and a host
-//! takes from its groups, nearest first, whatever its own leave empty.
+//! takes from its groups, nearest first, whatever its own leave empty. A
+//! host's port forwarding rules (`pf_rules`) come along as its tunnels,
+//! stopped; the keys Termius trusts for it (`known_hosts`) come along for the
+//! import to trust where nothing is on file; snippets go to the Library.
 
 mod csv;
 mod idb;
@@ -28,12 +31,23 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
-use crate::{ImportedHost, ImportedKey, ImportedProxy};
+use crate::{ImportedHost, ImportedKey, ImportedProxy, ImportedTunnel};
 
 type Row = Map<String, Value>;
 
 /// The databases read (one object store each).
-const TABLES: &[&str] = &["hosts", "groups", "ssh_configs", "ssh_identities", "ssh_config_identities", "keys", "proxies"];
+const TABLES: &[&str] = &[
+    "hosts",
+    "groups",
+    "ssh_configs",
+    "ssh_identities",
+    "ssh_config_identities",
+    "keys",
+    "proxies",
+    "pf_rules",
+    "known_hosts",
+    "snippets",
+];
 
 const NOT_INSTALLED: &str = "Termius isn't on this computer: its data folder wasn't found.";
 const NO_HOSTS: &str = "Termius on this computer has no hosts.";
@@ -41,12 +55,14 @@ const KEY_MISSING: &str =
     "Termius's key wasn't found on this computer, so its data can't be read. Open Termius once, then try again.";
 const WRONG_KEY: &str =
     "The Termius key on this computer doesn't open its data. Open Termius once, then try again.";
-const UNKNOWN_FORMAT: &str = "This Termius version keeps its data in a way Submarine can't read yet. A Termius CSV can be pasted under Paste instead.";
+const UNKNOWN_FORMAT: &str = "This Termius version keeps its data in a way Submarine can't read yet. Paste a Termius CSV in the \"Paste an export\" tab instead.";
 
 /// What reading Termius found.
 #[derive(serde::Serialize)]
 pub(crate) struct TermiusHosts {
     pub hosts: Vec<ImportedHost>,
+    /// Termius's snippets, for the Library.
+    pub snippets: Vec<ImportedSnippet>,
     /// Hosts left out: their address couldn't be read.
     pub skipped: usize,
     /// Part of Termius's data couldn't be read (a damaged file, or one
@@ -54,14 +70,21 @@ pub(crate) struct TermiusHosts {
     pub damaged: bool,
 }
 
+/// A Termius snippet: a saved command for the Library.
+#[derive(serde::Serialize, Debug, PartialEq)]
+pub(crate) struct ImportedSnippet {
+    pub name: String,
+    pub script: String,
+}
+
 /// The hosts of the Termius app on this computer. Reading its key can show
 /// the keychain's question on macOS, and waits for the answer.
 pub(crate) fn read_installed() -> Result<TermiusHosts, String> {
     if cfg!(mobile) {
-        return Err("Termius's own data is only read on a computer. Here, paste a Termius CSV under Paste.".into());
+        return Err("Termius's own data is only read on a computer. Here, paste a Termius CSV in the \"Paste an export\" tab.".into());
     }
     if cfg!(all(target_os = "macos", feature = "app-store")) {
-        return Err("The Mac App Store version of Submarine can't read another app's data: Apple keeps apps apart there. Paste a Termius CSV under Paste instead.".into());
+        return Err("The Mac App Store version of Submarine can't read another app's data: Apple keeps apps apart there. Paste a Termius CSV in the \"Paste an export\" tab instead.".into());
     }
     let mut found_folder = false;
     // A database that can't be read doesn't stop the search: another
@@ -253,6 +276,19 @@ fn build(databases: idb::Databases, key: Option<&[u8; 32]>) -> Result<TermiusHos
             .or_else(|| identities.get(identity_of.get(&std::ptr::from_ref(config)).copied()))
     };
 
+    // A host's port forwarding rules, by the host row they name.
+    let host_rows = table("hosts");
+    let mut forwards: HashMap<*const Row, Vec<ImportedTunnel>> = HashMap::new();
+    for rule in &table("pf_rules").rows {
+        if let (Some(owner), Some(tunnel)) = (host_rows.get(rule.get("host")), tunnel_from(rule)) {
+            let list = forwards.entry(std::ptr::from_ref(owner)).or_default();
+            if !list.contains(&tunnel) {
+                list.push(tunnel);
+            }
+        }
+    }
+    let trusted = known_keys(&table("known_hosts").rows);
+
     let mut hosts = Vec::new();
     let mut skipped = 0;
     let mut sealed_otherwise = 0;
@@ -292,6 +328,12 @@ fn build(databases: idb::Databases, key: Option<&[u8; 32]>) -> Result<TermiusHos
             .find_map(|c| proxies.get(c.get("proxycommand")))
             .map(|p| proxy_from(&text(p.get("type")), &text(p.get("hostname")), port_of(p.get("port"))))
             .unwrap_or((None, None));
+        let tunnels = forwards.remove(&std::ptr::from_ref(host)).filter(|t| !t.is_empty());
+        let host_keys: Vec<String> = trusted
+            .iter()
+            .filter(|k| k.port == port && k.host.eq_ignore_ascii_case(&hostname))
+            .map(|k| k.key.clone())
+            .collect();
         let label = text(host.get("label"));
         let folder: Vec<String> =
             chain.iter().rev().map(|g| text(g.get("label"))).filter_map(|l| clean_line(&l)).filter(|l| !l.is_empty()).collect();
@@ -305,6 +347,8 @@ fn build(databases: idb::Databases, key: Option<&[u8; 32]>) -> Result<TermiusHos
             key,
             proxy,
             proxy_left_out,
+            tunnels,
+            host_keys: (!host_keys.is_empty()).then_some(host_keys),
             ..Default::default()
         });
     }
@@ -315,7 +359,116 @@ fn build(databases: idb::Databases, key: Option<&[u8; 32]>) -> Result<TermiusHos
         (h.folder.as_deref().unwrap_or_default().join("\u{1f}").to_lowercase(), h.host_alias.to_lowercase())
     };
     hosts.sort_by_cached_key(order);
-    Ok(TermiusHosts { hosts, skipped, damaged: databases.damaged })
+    let snippets = snippets_from(&table("snippets").rows);
+    Ok(TermiusHosts { hosts, snippets, skipped, damaged: databases.damaged })
+}
+
+/// A port forwarding rule as one of Submarine's tunnels. Termius keeps the
+/// port it listens on in `local_port` whatever the direction, and where it
+/// goes in `hostname` and `remote_port` (none for a dynamic one, a SOCKS
+/// proxy). A listener with no address, or a loopback one, stays on loopback:
+/// on this computer for Local and Dynamic, on the server for Remote, as
+/// OpenSSH binds it.
+fn tunnel_from(rule: &Row) -> Option<ImportedTunnel> {
+    let kind = text(rule.get("pf_type")).to_ascii_lowercase();
+    let kind = if kind.starts_with("remote") {
+        "R"
+    } else if kind.starts_with("dynamic") {
+        "D"
+    } else {
+        "L"
+    };
+    let port = port_of(rule.get("local_port"))?;
+    let bind = text(rule.get("bound_address"));
+    let bind = bind.trim_matches(['[', ']']);
+    if bind.chars().any(|c| c.is_whitespace() || c.is_control() || c == '/') {
+        return None;
+    }
+    let loopback = bind.is_empty() || bind.eq_ignore_ascii_case("localhost") || bind == "127.0.0.1" || bind == "::1";
+    let local = match kind {
+        // The server side: "addr:port" (a bare port would ask for every interface).
+        "R" => format!("{}:{port}", if loopback && bind != "::1" { "127.0.0.1" } else { bind }),
+        _ if loopback && bind != "::1" => port.to_string(),
+        _ if bind.contains(':') => format!("[{bind}]:{port}"),
+        _ => format!("{bind}:{port}"),
+    };
+    let remote = if kind == "D" {
+        String::new()
+    } else {
+        format!("{}:{}", clean_host(&text(rule.get("hostname")))?, port_of(rule.get("remote_port"))?)
+    };
+    let name: String = text(rule.get("label")).chars().filter(|c| !c.is_control()).take(64).collect();
+    let name = name.trim().to_string();
+    Some(ImportedTunnel { kind: kind.into(), local, remote, name: (!name.is_empty()).then_some(name) })
+}
+
+/// A host key Termius trusts for a host and port.
+struct KnownKey {
+    host: String,
+    port: u16,
+    /// "type base64", without the comment.
+    key: String,
+}
+
+/// The plain host keys of Termius's known hosts, by each name they're listed
+/// under: `host`, or `[host]:port` off port 22. A hashed name can't be
+/// matched to a host, and a pattern doesn't name one; a `@revoked` key is
+/// the opposite of trusted, and a `@cert-authority` line trusts a CA, which
+/// the vault doesn't keep: those are left out.
+fn known_keys(rows: &[Row]) -> Vec<KnownKey> {
+    let mut out = Vec::new();
+    for row in rows {
+        if !text(row.get("marker")).is_empty() {
+            continue;
+        }
+        let mut parts = text(row.get("key")).split_whitespace().map(str::to_string).collect::<Vec<_>>().into_iter();
+        let (Some(kind), Some(blob)) = (parts.next(), parts.next()) else { continue };
+        if !kind.bytes().all(|b| b.is_ascii_alphanumeric() || b"-@.".contains(&b))
+            || !blob.bytes().all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b))
+        {
+            continue;
+        }
+        for name in text(row.get("hostnames")).split(',').map(str::trim) {
+            if name.is_empty() || name.starts_with(['|', '!']) || name.contains(['*', '?']) {
+                continue;
+            }
+            let (host, port) = match name.strip_prefix('[').and_then(|r| r.split_once("]:")) {
+                Some((h, p)) => match p.parse::<u16>() {
+                    Ok(p) if p > 0 => (h, p),
+                    _ => continue,
+                },
+                None => (name, 22),
+            };
+            if let Some(host) = clean_host(host) {
+                out.push(KnownKey { host, port, key: format!("{kind} {blob}") });
+            }
+        }
+    }
+    out
+}
+
+/// Termius's snippets: a name and the script. One with no name is named by
+/// its first line; an empty one, or one met twice, is left out.
+fn snippets_from(rows: &[Row]) -> Vec<ImportedSnippet> {
+    let mut out: Vec<ImportedSnippet> = Vec::new();
+    for row in rows {
+        let Some(script) = row.get("script").and_then(Value::as_str) else { continue };
+        let script = script.trim_end().replace("\r\n", "\n");
+        if script.trim().is_empty() || script.len() > 256 * 1024 {
+            continue;
+        }
+        let label = text(row.get("label"));
+        let name: String = if label.is_empty() { script.trim_start().lines().next().unwrap_or("") } else { label.as_str() }
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(100)
+            .collect();
+        let snippet = ImportedSnippet { name: name.trim().to_string(), script };
+        if !out.contains(&snippet) {
+            out.push(snippet);
+        }
+    }
+    out
 }
 
 /// The rows of one of Termius's tables, found by `id` (the server's) or
@@ -548,6 +701,8 @@ mod tests {
     }
 
     const PRIVATE: &str = "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----";
+    const ED: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHFHPFJKyc0TAuW8iwfcDFdkKSSF3M0FoEA+TVdiplcC";
+    const EC: &str = "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBIAx9mf1yoyLI+BDw7rqCS/oWJpSDPP8QUn4lSUCDxgitF+K6xFpiBNKmTkx4QNWJafLN7RaSiftPASF7kc8314=";
 
     fn profile() -> idb::Databases {
         databases(vec![
@@ -596,6 +751,39 @@ mod tests {
                     record(3.0, json!({"id": 502, "label": "lost", "address": Value::String(secret::tests::seal(&[1; 32], &[9; 24], b"x.test"))})),
                 ],
             ),
+            (
+                "pf_rules",
+                vec![
+                    record(1.0, json!({"id": 600, "host": {"id": 500}, "pf_type": "Local Rule", "bound_address": "", "local_port": 8080, "hostname": seal("db.internal"), "remote_port": 5432, "label": seal("db tunnel")})),
+                    record(2.0, json!({"id": 601, "host": {"id": 500}, "pf_type": "Remote Rule", "bound_address": "", "local_port": 9000, "hostname": "localhost", "remote_port": 3000})),
+                    // The host made with sync off, by its local_id.
+                    record(3.0, json!({"id": 602, "host": {"local_id": 2}, "pf_type": "Dynamic Rule", "bound_address": "0.0.0.0", "local_port": 1080})),
+                    // No port to listen on: left out.
+                    record(4.0, json!({"id": 603, "host": {"id": 500}, "pf_type": "Local Rule", "hostname": "x.test", "remote_port": 1})),
+                ],
+            ),
+            (
+                "known_hosts",
+                vec![
+                    record(1.0, json!({"hostnames": seal("[web.acme.test]:2200,10.1.1.1"), "key": seal(&format!("{ED} web"))})),
+                    // The same name on port 22 is another server than web (2200, from Clients).
+                    record(6.0, json!({"hostnames": "web.acme.test", "key": EC})),
+                    record(2.0, json!({"hostnames": "[192.0.2.24]:2022", "key": EC})),
+                    // Revoked, hashed, a pattern: none is trusted.
+                    record(3.0, json!({"hostnames": "[web.acme.test]:2200", "key": "ssh-rsa AAAAB3NzaC1yc2E=", "marker": "@revoked"})),
+                    record(4.0, json!({"hostnames": "|1|c2FsdA==|aGFzaA==", "key": ED})),
+                    record(5.0, json!({"hostnames": "*.acme.test", "key": ED})),
+                ],
+            ),
+            (
+                "snippets",
+                vec![
+                    record(1.0, json!({"label": seal("disk"), "script": seal("df -h\r\n")})),
+                    record(2.0, json!({"label": "", "script": "journalctl -f\nsecond line"})),
+                    record(3.0, json!({"label": "blank", "script": "  "})),
+                    record(4.0, json!({"label": seal("disk"), "script": "df -h"})),
+                ],
+            ),
         ])
     }
 
@@ -617,6 +805,18 @@ mod tests {
         let proxy = web.proxy.as_ref().expect("Acme's proxy");
         assert_eq!((proxy.kind.as_str(), proxy.host.as_str(), proxy.port), ("socks5", "10.9.9.9", 1080));
         assert!(web.key.is_none());
+        let tunnel = |kind: &str, local: &str, remote: &str, name: Option<&str>| ImportedTunnel {
+            kind: kind.into(),
+            local: local.into(),
+            remote: remote.into(),
+            name: name.map(String::from),
+        };
+        assert_eq!(
+            web.tunnels.as_deref(),
+            Some(&[tunnel("L", "8080", "db.internal:5432", Some("db tunnel")), tunnel("R", "127.0.0.1:9000", "localhost:3000", None)][..]),
+            "a loopback listener stays on loopback, on the server too"
+        );
+        assert_eq!(web.host_keys.as_deref(), Some(&[ED.to_string()][..]), "its own port only; not the revoked one; the comment dropped");
 
         let solo = &read.hosts[0];
         assert_eq!(solo.hostname, "192.0.2.24", "a packed IPv4 address");
@@ -625,6 +825,11 @@ mod tests {
         let key = solo.key.as_ref().expect("the key, through a row made with sync off");
         assert_eq!((key.name.as_str(), key.passphrase.as_deref()), ("deploy", Some("pp")));
         assert_eq!(key.private_key, format!("{PRIVATE}\n"));
+        assert_eq!(solo.tunnels.as_deref(), Some(&[tunnel("D", "0.0.0.0:1080", "", None)][..]));
+        assert_eq!(solo.host_keys.as_deref(), Some(&[EC.to_string()][..]), "[host]:port names the port");
+
+        let snippets: Vec<(&str, &str)> = read.snippets.iter().map(|s| (s.name.as_str(), s.script.as_str())).collect();
+        assert_eq!(snippets, vec![("disk", "df -h"), ("journalctl -f", "journalctl -f\nsecond line")], "named by the first line; blank and twice left out");
     }
 
     #[test]
@@ -715,6 +920,27 @@ mod tests {
 
         assert_eq!(host("renamed").hostname, "ren.test");
         assert_eq!(host("added in run 2").hostname, "new.test");
+
+        // Port forwards, by the host they name; stopped is the import's part.
+        let tunnels = |name: &str| -> Vec<(String, String, String, Option<String>)> {
+            host(name).tunnels.iter().flatten().map(|t| (t.kind.clone(), t.local.clone(), t.remote.clone(), t.name.clone())).collect()
+        };
+        assert_eq!(
+            tunnels("web"),
+            vec![
+                ("L".into(), "8080".into(), "db.internal:5432".into(), Some("db tunnel".into())),
+                ("R".into(), "127.0.0.1:9000".into(), "localhost:3000".into(), None),
+            ]
+        );
+        assert_eq!(tunnels("db"), vec![("D".into(), "0.0.0.0:1080".into(), String::new(), None)]);
+        // Host keys for the host and port they were trusted for; not a revoked
+        // one, not one for db's old address.
+        assert_eq!(web.host_keys.as_deref(), Some(&["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHFHPFJKyc0TAuW8iwfcDFdkKSSF3M0FoEA+TVdiplcC".to_string()][..]));
+        assert!(host("192.0.2.24").host_keys.as_ref().is_some_and(|k| k.len() == 1 && k[0].starts_with("ecdsa-sha2-nistp256 AAAAE2VjZHNh")));
+        assert_eq!(db.host_keys, None);
+        let snippets: Vec<(&str, &str)> = read.snippets.iter().map(|s| (s.name.as_str(), s.script.as_str())).collect();
+        assert_eq!(snippets.len(), 2);
+        assert!(snippets.contains(&("disk usage", "df -h")) && snippets.contains(&("tail logs", "journalctl -f\nexit")), "{snippets:?}");
     }
 
     #[test]
