@@ -18,6 +18,9 @@ mod tunnel;
 mod dial;
 mod netcard;
 mod telnet;
+mod local_term;
+#[cfg(windows)]
+mod local_pump;
 mod ftp;
 mod ftp_sftp;
 mod vnc_client;
@@ -19775,6 +19778,70 @@ async fn telnet_open_terminal(
     Ok(())
 }
 
+/// The shells on this computer (#442): PowerShell, Command Prompt and the WSL
+/// distributions, for the Servers page's "This PC" row. None off Windows.
+#[tauri::command]
+async fn local_shells() -> Result<Vec<local_term::LocalShell>, String> {
+    tokio::task::spawn_blocking(local_term::shells).await.map_err(|e| e.to_string())
+}
+
+/// Opens a terminal on this computer (#442): the shell `shell_id`, one of
+/// `local_shells`, in a pseudo console. The page names the shell only; what
+/// runs is made in local_term.rs. PowerShell and Command Prompt start in the
+/// user's home folder, a WSL distribution in its user's.
+#[tauri::command]
+async fn local_open_terminal(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, SshState>,
+    shell_id: String,
+    terminal_id: String,
+    cols: u32,
+    rows: u32,
+    session_log: Option<session_log::Request>,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use crate::ssh_manager::{PtySize, TerminalCommand};
+        let home = std::env::var_os("USERPROFILE").map(std::path::PathBuf::from);
+        let (c, r) = (cols.clamp(2, 1000) as u16, rows.clamp(1, 1000) as u16);
+        let pty = tokio::task::spawn_blocking(move || local_term::Pty::spawn(&shell_id, c, r, home.as_deref()))
+            .await
+            .map_err(|e| e.to_string())??;
+        let log = start_session_log(&app, &terminal_id, session_log);
+        let (tx, rx) = tokio::sync::mpsc::channel::<TerminalCommand>(32);
+        let (resize_tx, resize_rx) = tokio::sync::watch::channel(PtySize { cols, rows });
+        // As telnet_open_terminal: the page's flow first, then the senders.
+        let page = ssh_manager::page_start(&terminal_id);
+        state.terminal_txs.lock().await.insert(terminal_id.clone(), tx);
+        state.resize_txs.lock().await.insert(terminal_id.clone(), resize_tx);
+        tauri::async_runtime::spawn(local_pump::run_pump(app, terminal_id, page, pty, log, rx, resize_rx));
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, state, shell_id, terminal_id, cols, rows, session_log);
+        Err("Terminals on this computer are on Windows only.".into())
+    }
+}
+
+/// A WSL distribution's home folder as Windows reaches it (\\wsl.localhost\…),
+/// for its tab's file panel (#442). Reaching it starts the distribution.
+#[tauri::command]
+async fn local_wsl_home(name: String) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        tokio::task::spawn_blocking(move || local_term::distribution_home(&name))
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "That WSL distribution isn't on this computer.".to_string())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = name;
+        Err("WSL is on Windows only.".into())
+    }
+}
+
 /// Opens a VNC server in its tab (vnc_client.rs): straight to it, or through
 /// its SSH server over a direct-tcpip channel (no local port), whose login
 /// asks through this tab's usual prompts. The screen goes to the page over
@@ -28461,7 +28528,7 @@ pub fn run() {
             initiate_connection, verify_fingerprint_response, submit_kbi_response, kbi_save_choice, disconnect_session, set_use_ssh_config, set_use_ssh_agent,
             initiate_rdp, rdp_open_again, rdp_builtin_open, rdp_builtin_input, rdp_builtin_paste, rdp_builtin_paste_key, rdp_builtin_paste_files, rdp_builtin_fetch_files, rdp_builtin_stop_files, rdp_builtin_files_mark,
             rdp_builtin_files_to_clipboard, rdp_builtin_resize, rdp_builtin_shown, rdp_builtin_close, rdp_share_drives,
-            telnet_connect, telnet_open_terminal, ftp_connect, vnc_open, vnc_input, vnc_resize, vnc_paste, vnc_shown, screen_ack,
+            telnet_connect, telnet_open_terminal, local_shells, local_open_terminal, local_wsl_home, ftp_connect, vnc_open, vnc_input, vnc_resize, vnc_paste, vnc_shown, screen_ack,
             screen_park, screen_reattach, detach_session_alive,
             detach::detach_open, detach::detach_take, detach::detach_give, detach::detach_return, detach::detach_take_back,
             detach::detach_backs, detach::detach_focus, detach::detach_close, detach::detach_pointer_over,

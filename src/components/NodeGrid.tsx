@@ -1,4 +1,4 @@
-import { Search, Plus, Server, Folder, FolderPlus, ChevronLeft, ChevronRight, Trash2, Edit2, Zap, Check, X, Copy, GripVertical, ShieldAlert, KeyRound, Sparkles, LayoutGrid, List, History } from "lucide-react";
+import { Search, Plus, Server, Folder, FolderPlus, ChevronLeft, ChevronRight, Trash2, Edit2, Zap, Check, X, Copy, GripVertical, ShieldAlert, KeyRound, Sparkles, LayoutGrid, List, History, Monitor, Terminal, TerminalSquare } from "lucide-react";
 import { useState, useEffect, useLayoutEffect, useMemo, useRef, useCallback } from "react";
 import { createPortal } from "react-dom";
 import { useConfirm } from "../ui/confirm";
@@ -10,6 +10,7 @@ import { ai, AI_LEVEL_EVENT, type Level } from "../util/aiApi";
 import { LevelMenu } from "./ai/LevelPicker";
 import { PROTOCOL_ICON, USUAL_PORT, TAB_DOT, avatarStyle, protocolOf } from "../util/serverLook";
 import { IS_IOS } from "../util/platform";
+import { localShellLabel, type LocalShell } from "../util/localShells";
 import { RowMenu, type MenuPlace } from "../ui/rowMenu";
 
 // The servers as a grid of cards or as a list, kept on this device.
@@ -17,7 +18,7 @@ const VIEW_KEY = "submarine-servers-view";
 // The list's columns: name, address, type, the open tab, the buttons.
 const LIST_COLS = "grid grid-cols-[minmax(0,1.3fr)_minmax(0,1.6fr)_4.5rem_minmax(0,9rem)_7rem] items-center gap-3";
 
-export const NodeGrid = ({ servers, folders, credentials, serverTabs, recentServers, onForgetRecent, activeFolderId: activeFolderIdProp, onActiveFolderChange, onOpenServer, onEditServer, onAddClick, onQuickConnect, onRemoveServer, onRemoveFolder, onRenameFolder, onCreateFolder, onMoveServer, onMoveFolder, onCloneServer, onReorderServers, onAllowHeld, keyChange, onAcceptKey, shareGrant, onUnlockSharing, heldDeletions, onResolveDeletions, isMobile }: any) => {
+export const NodeGrid = ({ servers, folders, credentials, serverTabs, recentServers, onForgetRecent, localShells, onOpenLocal, activeFolderId: activeFolderIdProp, onActiveFolderChange, onOpenServer, onEditServer, onAddClick, onQuickConnect, onRemoveServer, onRemoveFolder, onRenameFolder, onCreateFolder, onMoveServer, onMoveFolder, onCloneServer, onReorderServers, onAllowHeld, keyChange, onAcceptKey, shareGrant, onUnlockSharing, heldDeletions, onResolveDeletions, isMobile }: any) => {
   const t = useT();
   const [search, setSearch] = useState("");
   const searchRef = useRef<HTMLInputElement>(null);
@@ -216,6 +217,9 @@ export const NodeGrid = ({ servers, folders, credentials, serverTabs, recentServ
     });
   }, [servers, recentServers]);
   const showRecent = recent.length > 0 && !isSearching && !!onForgetRecent;
+  // This computer's shells (#442): found by themselves, on Windows (util/localShells).
+  const thisPc: LocalShell[] = localShells || [];
+  const showThisPc = thisPc.length > 0 && !isSearching && !!onOpenLocal;
   // The ends of the row with chips out of sight fade, as a phone's own
   // sideways lists do: a row cut just between two chips still shows that
   // there are more. Measured again when the row or a chip changes size.
@@ -1259,6 +1263,44 @@ export const NodeGrid = ({ servers, folders, credentials, serverTabs, recentServ
           </div>
         )}
       </div>
+
+      {/* This PC (#442): PowerShell, Command Prompt and the WSL
+          distributions on this computer, found by themselves. Each click
+          opens a tab of its own. Nothing here is stored or synced. */}
+      {showThisPc && (
+        <section aria-label={t("This PC")} className="shrink-0 flex items-center gap-2 pt-3 border-t border-white/5">
+          <span aria-hidden className="flex items-center gap-1.5 shrink-0 text-[11px] font-semibold text-zinc-500">
+            <Monitor size={13} />
+            {!isMobile && t("This PC")}
+          </span>
+          <ul className="flex-1 min-w-0 flex items-center gap-1.5 p-0.5 overflow-x-auto no-scrollbar">
+            {thisPc.map((shell) => {
+              const label = localShellLabel(shell, t);
+              const Icon = shell.kind === "wsl" ? Terminal : TerminalSquare;
+              const about = shell.kind === "wsl"
+                ? [t("WSL {version}", { version: shell.version ?? "" }).trim(), shell.default ? t("Default WSL distribution") : ""]
+                : [];
+              return (
+                <li key={shell.id} className="shrink-0">
+                  <button
+                    type="button"
+                    data-local-shell={shell.id}
+                    onClick={() => onOpenLocal(shell)}
+                    title={[label, ...about, t("Opens a terminal on this computer in a new tab")].filter(Boolean).join("\n")}
+                    className="flex items-center gap-2 h-10 sm:h-8 max-w-[12rem] pl-1.5 pr-3 rounded-lg border border-white/5 bg-shade-17171c hover:border-primary/40 text-[12px] font-semibold text-zinc-200 transition-colors outline-none focus-visible:ring-2 focus-visible:ring-primary/60"
+                  >
+                    <span className="w-6 h-6 sm:w-5 sm:h-5 rounded-md border border-white/10 bg-white/[0.04] flex items-center justify-center shrink-0 text-zinc-300">
+                      <Icon size={isMobile ? 12 : 11} />
+                    </span>
+                    <span className="truncate">{label}</span>
+                    {shell.kind === "wsl" && <span className="shrink-0 text-[10px] font-semibold text-zinc-500">WSL</span>}
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      )}
 
       {/* Recent, under the list and outside its scroll, so it is at hand at
           every folder level however long the list. One row: what doesn't

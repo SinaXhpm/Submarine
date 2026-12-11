@@ -22,7 +22,7 @@ import {
   CUSTOM_THEME_ID, DEFAULT_THEME_ID, SCHEMES, TerminalScheme, XTERM_ANSI,
   parseWindowsTerminalScheme, schemeToWindowsTerminalJson,
 } from "../util/terminalTheme";
-import { IS_ANDROID, IS_IOS, IS_MOBILE } from "../util/platform";
+import { IS_ANDROID, IS_IOS, IS_MOBILE, IS_WINDOWS } from "../util/platform";
 import { LANGUAGES, languageSetting, setLanguageSetting, systemLanguage, tk, tx, useLanguage, useT } from "../i18n";
 import { translationIssueUrl } from "../util/links";
 import {
@@ -237,6 +237,34 @@ function ServerCopySetting({ settings, setSettings }: any) {
           aria-checked={on}
           aria-label={t("Let programs on the server copy to the clipboard")}
           onClick={() => setSettings((s: any) => ({ ...s, serverCopy: !s.serverCopy }))}
+          className={`relative shrink-0 w-11 h-6 rounded-full transition-colors ${on ? 'bg-primary' : 'bg-zinc-700'}`}
+        >
+          <span className={`absolute top-0.5 h-5 w-5 rounded-full bg-knob transition-all ${on ? 'left-[22px]' : 'left-0.5'}`} />
+        </button>
+      </div>
+    </div>
+  );
+}
+
+// "Show this PC's terminals" (util/localShells, #442). On by default; on
+// Windows only, where they are.
+function ThisPcSetting({ settings, setSettings }: any) {
+  const t = useT();
+  const on = settings.showThisPc !== false;
+  return (
+    <div className="bg-shade-121215 border border-white/5 rounded-2xl p-6 shadow-xl">
+      <div className="flex items-center justify-between gap-4">
+        <div className="min-w-0">
+          <div className="text-sm font-semibold text-zinc-100">{t("Show this PC's terminals")}</div>
+          <p className="text-[12px] text-zinc-400 leading-relaxed mt-1">
+            {t("A row on the Servers page with PowerShell, Command Prompt and the WSL distributions on this computer. A click opens a terminal in a new tab.")}
+          </p>
+        </div>
+        <button
+          role="switch"
+          aria-checked={on}
+          aria-label={t("Show this PC's terminals")}
+          onClick={() => setSettings((s: any) => ({ ...s, showThisPc: !(s.showThisPc !== false) }))}
           className={`relative shrink-0 w-11 h-6 rounded-full transition-colors ${on ? 'bg-primary' : 'bg-zinc-700'}`}
         >
           <span className={`absolute top-0.5 h-5 w-5 rounded-full bg-knob transition-all ${on ? 'left-[22px]' : 'left-0.5'}`} />
@@ -1190,6 +1218,7 @@ const SettingsPanel = ({ settings, setSettings, onOpenLogs, onOpenAiChats, onOpe
 
           <SessionKeepSettings settings={settings} setSettings={setSettings} />
           <RecentServersSetting settings={settings} setSettings={setSettings} />
+          {IS_WINDOWS && <ThisPcSetting settings={settings} setSettings={setSettings} />}
         </section>
 
         {/* Not on a phone or tablet, which has no ssh-agent or ~/.ssh/config to use. */}

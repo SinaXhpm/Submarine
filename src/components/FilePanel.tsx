@@ -282,6 +282,9 @@ export interface FilePanelProps {
    * icon), which says how much such a control should spell out at this width.
    */
   headerExtra?: React.ReactNode;
+  /// A pane on its own, with no other pane to send to (a WSL tab's files,
+  /// #442): no Upload. Its folder opens in the system's file manager instead.
+  standalone?: boolean;
   /** A line of its own under the header's buttons (remote: why sudo failed). */
   headerNote?: React.ReactNode;
   /** File operations in this pane run as root — tint the header so it's unmistakable. */
@@ -336,6 +339,7 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
   onPathChange,
   getOppositeDir,
   headerExtra,
+  standalone = false,
   headerNote,
   rootMode = false,
   bookmarksKey,
@@ -2366,7 +2370,7 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
               <Download size={10} /> {t("Download")}
             </button>
           )}
-          {!isRemote && (
+          {!isRemote && !standalone && (
             <button
               onClick={(ev) => { if (ev.detail < 2) uploadItems(selectedEntries); }}
               title={getOppositeDir?.()
@@ -2503,7 +2507,7 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
               <Download size={11} className="text-emerald-400" />
               <span>{multi ? t("Download ({count})", { count: acting.length }) : t("Download…")}</span>
             </button>
-          ) : (
+          ) : standalone ? null : (
             <button onClick={() => { setContextMenu(null); uploadItems(acting); }}
               disabled={!uploadDir}
               title={uploadDir ? t("Upload to {dir}", { dir: uploadDir }) : t("Open a remote directory first…")}

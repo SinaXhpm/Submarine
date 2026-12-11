@@ -12,6 +12,7 @@ export { default as ProfilePanel } from "./components/ProfilePanel";
 export { SessionView } from "./components/SessionView";
 export { default as RdpSessionView } from "./components/RdpSessionView";
 export { default as TelnetSessionView } from "./components/TelnetSessionView";
+export { default as LocalSessionView } from "./components/LocalSessionView";
 export { default as FtpSessionView } from "./components/FtpSessionView";
 export { default as VncSessionView } from "./components/VncSessionView";
 export { default as MonitoringPanel } from "./components/MonitoringPanel";

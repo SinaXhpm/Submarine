@@ -280,6 +280,7 @@ const TerminalView = ({
   serverUuid,
   attachOnly = false,
   telnet = false,
+  localShell,
   ownLogin = false,
   quickAuth = null,
   onFolder,
@@ -338,6 +339,10 @@ const TerminalView = ({
   /// made (`telnet_open_terminal`) instead of a shell over SSH. The rest —
   /// keys, sizes, the saved-password button — works the same.
   telnet?: boolean;
+  /// A shell on this computer (#442): its id from `local_shells`. It opens
+  /// with `local_open_terminal` instead of a shell over SSH; the rest works
+  /// the same.
+  localShell?: string;
   /// Bumped by the parent SessionView on every successful reconnect.
   /// When the value changes we re-open a fresh PTY against the new SSH
   /// handle WITHOUT disposing xterm — the user keeps their scroll-back
@@ -777,7 +782,15 @@ const TerminalView = ({
       setTimeout(() => { if (!disabledRef.current && xtermRef.current === term) term.writeln(`\x1b[31m${text}\x1b[0m`); }, 500);
     };
     const ce = containerExecRef.current;
-    if (telnet) {
+    if (localShell) {
+      invoke('local_open_terminal', {
+        shellId: localShell,
+        terminalId,
+        cols: term.cols || 80,
+        rows: term.rows || 24,
+        sessionLog: logRequest(),
+      }).then(syncSize, e => failed(e, t('Reconnect failed: {error}', { error: String(e) })));
+    } else if (telnet) {
       invoke('telnet_open_terminal', {
         sessionId,
         terminalId,
@@ -1349,7 +1362,18 @@ const TerminalView = ({
           resendPtySize(terminalId, term.cols, term.rows);
           return true;
         };
-        if (telnet) {
+        if (localShell) {
+          invoke('local_open_terminal', {
+            shellId: localShell,
+            terminalId,
+            cols: term.cols || 80,
+            rows: term.rows || 24,
+            sessionLog: logRequest(),
+          }).then(syncSize, e => {
+            releaseInput(false);
+            term.writeln(`\x1b[31m${t('Failed to open terminal: {error}', { error: String(e) })}\x1b[0m`);
+          });
+        } else if (telnet) {
           invoke('telnet_open_terminal', {
             sessionId,
             terminalId,
