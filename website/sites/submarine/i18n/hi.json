@@ -180,7 +180,7 @@
         {
           "id": "imports",
           "title": "इम्पोर्ट",
-          "text": "अपने सर्वर PuTTY, MobaXterm, OpenSSH और FileZilla से ले आएँ।"
+          "text": "अपने सर्वर Termius, PuTTY, MobaXterm, OpenSSH और FileZilla से ले आएँ।"
         }
       ]
     },
@@ -228,7 +228,7 @@
         {
           "id": "fits",
           "title": "जो आपके पास पहले से है, उसी के साथ काम करता है",
-          "text": "आपकी ~/.ssh/config फ़ाइल पढ़ता है, और PuTTY, MobaXterm, OpenSSH और FileZilla से इम्पोर्ट करता है।",
+          "text": "आपकी ~/.ssh/config फ़ाइल पढ़ता है, और Termius, PuTTY, MobaXterm, OpenSSH और FileZilla से इम्पोर्ट करता है।",
           "points": [
             "आपका SSH एजेंट इस्तेमाल करता है: Pageant, Windows का OpenSSH एजेंट, 1Password, हार्डवेयर कुंजियाँ।",
             "OpenSSH सर्टिफ़िकेट, जंप होस्ट, और HTTP व SOCKS प्रॉक्सी।",

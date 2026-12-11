@@ -180,7 +180,7 @@
         {
           "id": "imports",
           "title": "Импорт",
-          "text": "Перенесите свои серверы из PuTTY, MobaXterm, OpenSSH и FileZilla."
+          "text": "Перенесите свои серверы из Termius, PuTTY, MobaXterm, OpenSSH и FileZilla."
         }
       ]
     },
@@ -228,7 +228,7 @@
         {
           "id": "fits",
           "title": "Работает с тем, что у вас уже есть",
-          "text": "Читает ваш ~/.ssh/config и импортирует данные из PuTTY, MobaXterm, OpenSSH и FileZilla.",
+          "text": "Читает ваш ~/.ssh/config и импортирует данные из Termius, PuTTY, MobaXterm, OpenSSH и FileZilla.",
           "points": [
             "Использует ваш SSH-агент: Pageant, агент OpenSSH в Windows, 1Password, аппаратные ключи.",
             "Сертификаты OpenSSH, промежуточные хосты, а также HTTP- и SOCKS-прокси.",
