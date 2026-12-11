@@ -13,7 +13,7 @@ const REPO_URL = "https://github.com/SinaXhpm/Submarine";
 const RELEASES_URL = `${REPO_URL}/releases`;
 const ISSUES_URL = `${REPO_URL}/issues`;
 const ECHOES = "https://echoes.sinaxhpm.com";
-const POLICY_DATE = "2026-11-14";
+const POLICY_DATE = "2026-12-10";
 // The date at the top of the terms of use.
 const TERMS_DATE = "2026-11-14";
 
