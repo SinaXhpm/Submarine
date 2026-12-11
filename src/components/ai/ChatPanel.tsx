@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Send, Square, RotateCcw, Flag, ChevronDown, ChevronUp, MoreHorizontal, Pencil, Trash2, Loader2, ArrowLeft, Paperclip, SlidersHorizontal, MessageSquarePlus, Copy, Check, ArrowDown, ServerCog } from "lucide-react";
+import { Send, Square, RotateCcw, Flag, ChevronDown, ChevronUp, MoreHorizontal, Pencil, Trash2, Loader2, ArrowLeft, Paperclip, SlidersHorizontal, MessageSquarePlus, Copy, Check, ArrowDown, ServerCog, ListPlus, X } from "lucide-react";
 import { useConfirm, useTextPrompt } from "../../ui/confirm";
 import { openFeedback } from "../Feedback";
 import { Markdown } from "./Markdown";
@@ -50,9 +50,20 @@ const fmt = (n: number) => (n >= 10000 ? `${Math.round(n / 1000)}k` : n.toLocale
  *  takes 4,000 (MESSAGE_MAX), and the person's own words need room. */
 const REPORT_QUOTE_MAX = 3000;
 
-/** How long the message box's Stop ignores the pointer once an answer
- *  starts: the click or tap that sent the message is still under it. */
+/** How long the message box's Stop ignores the pointer once it takes the
+ *  place of Send or Queue: the click or tap that sent or queued the message
+ *  is still under it. */
 const STOP_GRACE_MS = 400;
+
+/** A message written while the assistant answers. It is sent by itself once
+ *  the answers before it end, however they end. */
+interface Queued {
+  id: number;
+  text: string;
+}
+
+/** Messages, in order, as one text for the message box. */
+const joined = (texts: string[]) => texts.filter((s) => s.trim()).join("\n\n");
 
 /** Text from the user's terminal, for the composer's Attach (AI tab only). */
 export interface Attach {
@@ -96,8 +107,8 @@ interface Props {
   sessions?: Record<string, string>;
   /** "Continue in a new chat" started or ended: the AI tab holds its chat. */
   onContinuing?: (on: boolean) => void;
-  /** This view is answering (a reply, or a summary) or not: the AI page
-   *  doesn't switch chats under it. */
+  /** This view is answering (a reply, or a summary) or holds queued
+   *  messages, or not: the AI page and the AI tab don't switch chats under it. */
   onBusy?: (busy: boolean) => void;
   /** The backend says this chat is answering, in a view that isn't this one. */
   elsewhere?: boolean;
@@ -343,6 +354,11 @@ export const ChatPanel = ({
   const [live, setLive] = useState<Live | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [text, setText] = useState("");
+  // Messages written while the assistant answers, sent one at a time.
+  const [queue, setQueue] = useState<Queued[]>([]);
+  const queueRef = useRef(queue);
+  queueRef.current = queue;
+  const queueSeq = useRef(0);
   const [levels, setLevels] = useState<string[]>([]);
   const [menu, setMenu] = useState(false);
   // The menu hangs left from its button, inside the window: on a phone, with
@@ -401,6 +417,7 @@ export const ChatPanel = ({
     setView(null);
     setLive(null);
     setText("");
+    setQueue([]);
     stick.current = true;
     drafted.current = false;
     void load();
@@ -419,7 +436,8 @@ export const ChatPanel = ({
     return () => window.removeEventListener(AI_CHATS_DELETED_EVENT, onGone);
   }, [chatId]);
 
-  const busyHere = !!live || continuing;
+  // Queued messages hold the view too: between two answers nothing runs.
+  const busyHere = !!live || continuing || queue.length > 0;
 
   // A run in another view ended: its answer shows here too.
   const wasElsewhere = useRef(elsewhere);
@@ -591,6 +609,17 @@ export const ChatPanel = ({
     return "This chat's provider changed meanwhile. Check it, then try again.";
   };
 
+  /** Puts the queued messages back in the message box, after `first` and
+   *  before what is typed there: the queue stops, and nothing is lost. A
+   *  send that never started (a no to the provider's consent dialog, no
+   *  provider, the chat answering elsewhere) does this, so nothing else is
+   *  sent after a no, or into the same failure. */
+  const putBack = (first: string[] = []) => {
+    const queued = queueRef.current.map((q) => q.text);
+    setQueue([]);
+    setText((typed) => joined([...first, ...queued, typed]));
+  };
+
   const start = async (kind: "send" | "retry", body?: string) => {
     setError(null);
     startedAt.current = performance.now();
@@ -632,16 +661,47 @@ export const ChatPanel = ({
         setError(failText(e2));
       }
       setLive(null);
-      if (kind === "send" && body) setText(body);
+      putBack(kind === "send" && body ? [body] : []);
     }
   };
 
+  /** Sends the message, or queues it while an answer runs (or queued
+   *  messages wait: it goes after them). */
   const send = () => {
     const body = text.trim();
-    if (!body || live || continuing) return;
+    if (!body || continuing) return;
     setText("");
+    if (live || queue.length > 0) {
+      // Stop takes the Queue button's place now (see STOP_GRACE_MS).
+      startedAt.current = performance.now();
+      const id = ++queueSeq.current;
+      setQueue((q) => [...q, { id, text: body }]);
+      return;
+    }
     void start("send", body);
   };
+
+  // The next queued message goes once the answer before it ends, however it
+  // ends: Stop stops one answer, and the queue goes on (Remove all empties it).
+  const drain = useRef<() => void>(() => {});
+  drain.current = () => {
+    if (live || continuing || !view || queue.length === 0) return;
+    const [next, ...rest] = queue;
+    setQueue(rest);
+    void start("send", next.text);
+  };
+  useEffect(() => { drain.current(); }, [live, continuing, view, queue]);
+
+  /** A queued message back in the message box, before what is typed there. */
+  const editQueued = (id: number) => {
+    const q = queueRef.current.find((x) => x.id === id);
+    if (!q) return;
+    setQueue((list) => list.filter((x) => x.id !== id));
+    setText((typed) => joined([q.text, typed]));
+    composer.current?.focus();
+  };
+
+  const removeQueued = (id: number) => setQueue((list) => list.filter((x) => x.id !== id));
 
   const stop = () => {
     if (live?.runId) void ai.stop(live.runId);
@@ -1228,63 +1288,105 @@ export const ChatPanel = ({
         )}
       </div>
 
-      <div className="shrink-0 border-t border-white/5 p-2 flex items-end gap-2">
-        {attach && (
-          <div className="relative">
-            <button type="button" aria-label="Attach" title="Attach terminal output" disabled={running} onClick={() => setAttachMenu((m) => !m)}
-              className="h-10 w-10 shrink-0 rounded-xl border border-white/10 text-zinc-400 flex items-center justify-center hover:text-zinc-100 hover:bg-white/5 disabled:opacity-40">
-              <Paperclip size={16} />
-            </button>
-            {attachMenu && (
-              <div className="absolute left-0 bottom-12 z-20 w-60 rounded-xl border border-white/10 bg-shade-16161a shadow-2xl p-1 text-[12px]">
-                <button type="button" className="w-full text-left px-3 py-3 sm:py-2 rounded-lg hover:bg-white/5 text-zinc-200" onClick={() => void addAttachment("selection")}>Terminal selection</button>
-                <button type="button" className="w-full text-left px-3 py-3 sm:py-2 rounded-lg hover:bg-white/5 text-zinc-200" onClick={() => void addAttachment("tail")}>Last 200 lines of the terminal</button>
-              </div>
-            )}
+      <div className="shrink-0 border-t border-white/5">
+        {queue.length > 0 && (
+          <div className="px-2 pt-2 space-y-1">
+            <div className="flex items-center gap-2 px-1">
+              <span className="flex-1 min-w-0 text-[11px] text-zinc-500">
+                {queue.length === 1 ? "Queued: sent when this answer ends" : `Queued: ${queue.length} messages, sent one at a time as each answer ends`}
+              </span>
+              {queue.length > 1 && (
+                <button type="button" onClick={() => setQueue([])}
+                  className="h-10 sm:h-6 px-2 shrink-0 rounded-lg text-[11px] text-zinc-400 hover:text-rose-300 hover:bg-white/5">
+                  Remove all
+                </button>
+              )}
+            </div>
+            <ul aria-label="Queued messages" className="max-h-32 overflow-y-auto space-y-1">
+              {queue.map((q) => (
+                <li key={q.id} className="flex items-center gap-1 rounded-lg border border-white/10 bg-white/[0.03] pl-2.5">
+                  <span className="flex-1 min-w-0 truncate text-[12.5px] text-zinc-300" dir="auto" title={q.text}>{q.text}</span>
+                  <button type="button" aria-label="Edit queued message" title="Back to the message box" onClick={() => editQueued(q.id)}
+                    className={`${barIcon} text-zinc-500 hover:text-zinc-200 hover:bg-white/5`}>
+                    <Pencil size={12} />
+                  </button>
+                  <button type="button" aria-label="Remove from the queue" title="Remove from the queue" onClick={() => removeQueued(q.id)}
+                    className={`${barIcon} text-zinc-500 hover:text-rose-300 hover:bg-white/5`}>
+                    <X size={13} />
+                  </button>
+                </li>
+              ))}
+            </ul>
           </div>
         )}
-        <textarea
-          aria-label="Message"
-          value={text}
-          disabled={running}
-          dir="auto"
-          ref={composer}
-          rows={2}
-          placeholder={running ? "Answering…" : "Message the assistant"}
-          onChange={(e) => setText(e.target.value)}
-          onKeyDown={(e) => {
-            // A phone's keyboard has no Shift+Enter: Enter makes a new line
-            // there and the Send button sends (Ctrl+Enter from a real keyboard).
-            // keyCode 229: Safari's Enter that ends an IME word comes after
-            // the composition, with isComposing already false.
-            if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229 && (!IS_MOBILE || e.ctrlKey || e.metaKey)) {
-              e.preventDefault();
-              send();
-            }
-          }}
-          className="flex-1 resize-none min-h-[3.25rem] max-h-60 bg-zinc-950 border border-white/10 rounded-xl px-3 py-2 text-[13.5px] leading-relaxed text-zinc-100 focus:outline-none focus:border-primary/50 disabled:opacity-50"
-        />
-        {running ? (
-          <button
-            type="button"
-            aria-label="Stop"
-            title="Stop the answer"
-            onClick={stopFromComposer}
-            className="h-10 w-10 shrink-0 rounded-xl bg-rose-500/15 border border-rose-500/40 text-rose-300 flex items-center justify-center hover:bg-rose-500/25 transition-all"
-          >
-            <Square size={14} fill="currentColor" />
-          </button>
-        ) : (
-          <button
-            type="button"
-            aria-label="Send"
-            disabled={!text.trim()}
-            onClick={send}
-            className="h-10 w-10 shrink-0 rounded-xl bg-primary/15 border border-primary/30 text-primary flex items-center justify-center disabled:opacity-40 hover:bg-primary hover:text-zinc-950 transition-all"
-          >
-            <Send size={16} />
-          </button>
-        )}
+        <div className="p-2 flex items-end gap-2">
+          {attach && (
+            <div className="relative">
+              <button type="button" aria-label="Attach" title="Attach terminal output" disabled={continuing} onClick={() => setAttachMenu((m) => !m)}
+                className="h-10 w-10 shrink-0 rounded-xl border border-white/10 text-zinc-400 flex items-center justify-center hover:text-zinc-100 hover:bg-white/5 disabled:opacity-40">
+                <Paperclip size={16} />
+              </button>
+              {attachMenu && (
+                <div className="absolute left-0 bottom-12 z-20 w-60 rounded-xl border border-white/10 bg-shade-16161a shadow-2xl p-1 text-[12px]">
+                  <button type="button" className="w-full text-left px-3 py-3 sm:py-2 rounded-lg hover:bg-white/5 text-zinc-200" onClick={() => void addAttachment("selection")}>Terminal selection</button>
+                  <button type="button" className="w-full text-left px-3 py-3 sm:py-2 rounded-lg hover:bg-white/5 text-zinc-200" onClick={() => void addAttachment("tail")}>Last 200 lines of the terminal</button>
+                </div>
+              )}
+            </div>
+          )}
+          <textarea
+            aria-label="Message"
+            value={text}
+            disabled={continuing}
+            dir="auto"
+            ref={composer}
+            rows={2}
+            placeholder={continuing ? "Answering…" : live ? "Queue a message for after this answer" : "Message the assistant"}
+            onChange={(e) => setText(e.target.value)}
+            onKeyDown={(e) => {
+              // A phone's keyboard has no Shift+Enter: Enter makes a new line
+              // there and the Send button sends (Ctrl+Enter from a real keyboard).
+              // keyCode 229: Safari's Enter that ends an IME word comes after
+              // the composition, with isComposing already false.
+              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229 && (!IS_MOBILE || e.ctrlKey || e.metaKey)) {
+                e.preventDefault();
+                send();
+              }
+            }}
+            className="flex-1 resize-none min-h-[3.25rem] max-h-60 bg-zinc-950 border border-white/10 rounded-xl px-3 py-2 text-[13.5px] leading-relaxed text-zinc-100 focus:outline-none focus:border-primary/50 disabled:opacity-50"
+          />
+          {running && (
+            <button
+              type="button"
+              aria-label="Stop"
+              title={queue.length > 0 ? "Stop this answer. The queued messages still go." : "Stop the answer"}
+              onClick={stopFromComposer}
+              className="h-10 w-10 shrink-0 rounded-xl bg-rose-500/15 border border-rose-500/40 text-rose-300 flex items-center justify-center hover:bg-rose-500/25 transition-all"
+            >
+              <Square size={14} fill="currentColor" />
+            </button>
+          )}
+          {/* While an answer runs, what is typed gets the Send button's place
+              as Queue, and Stop moves left of it: a habit click on the last
+              button never stops the answer. */}
+          {(!running || (!!live && !!text.trim())) && (
+            <button
+              type="button"
+              aria-label={live ? "Add to queue" : "Send"}
+              title={live ? "Send after this answer" : undefined}
+              disabled={!text.trim()}
+              onClick={() => {
+                const queueing = !!live;
+                send();
+                // The Queue button goes with the text: the box keeps the focus.
+                if (queueing && !IS_MOBILE) composer.current?.focus();
+              }}
+              className="h-10 w-10 shrink-0 rounded-xl bg-primary/15 border border-primary/30 text-primary flex items-center justify-center disabled:opacity-40 hover:bg-primary hover:text-zinc-950 transition-all"
+            >
+              {live ? <ListPlus size={16} /> : <Send size={16} />}
+            </button>
+          )}
+        </div>
       </div>
     </div>
   );
