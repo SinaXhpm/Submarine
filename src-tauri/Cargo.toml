@@ -85,6 +85,11 @@ aes-gcm = "0.11"
 # secret (sha2 is already a dep).
 x25519-dalek = { version = "3", features = ["getrandom", "static_secrets"] }
 hkdf = "0.13"
+# Import from Termius (termius/secret.rs): Termius seals its fields with NaCl's
+# secretbox, XSalsa20 then a Poly1305 tag. Both are already in the tree (russh
+# and ssh-key's ssh-cipher use them), so these add no new crate.
+salsa20 = "0.11"
+poly1305 = "0.9"
 rand = "0.10"
 directories = "6.0"
 # russh >= 0.45 is pure Rust for the whole algorithm set (RSA host keys, all
@@ -211,6 +216,10 @@ fontdb = "0.24"
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.18"
 gdk = "0.18"
+# The Secret Service over D-Bus, where Termius keeps the key to its data
+# (termius/secret.rs, import from Termius). Already in the build through
+# tauri-plugin-opener, with the same features.
+zbus = "5"
 
 # ---------------------------------------------------------------------------
 # Windows-only. Windows Hello, to open a profile without typing its password
@@ -225,7 +234,9 @@ gdk = "0.18"
 # process on the pipe's other end, its program file and what started it.
 # And the clipboard as a list of files, for the built-in RDP client's file
 # copy (file_clipboard.rs). And the network adapters, for a server's network
-# card, and IP_UNICAST_IF, which ties a connection to one (netcard.rs).
+# card, and IP_UNICAST_IF, which ties a connection to one (netcard.rs). And
+# Credential Manager, read for the key to Termius's data when the user imports
+# from Termius (termius/secret.rs).
 # ---------------------------------------------------------------------------
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
@@ -239,6 +250,7 @@ windows = { version = "0.62", features = [
     "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_Security_Authorization",
+    "Win32_Security_Credentials",
     "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_System_DataExchange",
