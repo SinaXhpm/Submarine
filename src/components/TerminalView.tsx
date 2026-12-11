@@ -23,8 +23,8 @@ import { readUseSshAgent } from '../util/sshAgent';
 import { readSendKeepalives } from '../util/sessionKeep';
 import { IS_MOBILE, IS_ANDROID, IS_IOS, IS_MAC } from '../util/platform';
 import {
-  TERMINAL_SHORTCUTS, comboOf, isWebviewEditKey, leftToWebview, matchShortcut, reachesTerminal, shortcutFor,
-  type ShortcutAction,
+  TERMINAL_SHORTCUTS, comboOf, isWebviewEditKey, leftToWebview, matchClick, matchShortcut, reachesTerminal,
+  shortcutFor, type Combo, type ShortcutAction,
 } from '../util/shortcuts';
 import { lastInputWasTouch } from '../util/lastInput';
 import { allText, cellCount, isBefore, ordered, wordAt, type Cell, type CellRange } from '../util/touchSelect';
@@ -2324,7 +2324,13 @@ const TerminalView = ({
         return undefined;
       }
       if (leftToWebview(action, combo)) return true;
-      const first = !ev.repeat;
+      if (!runAction(action, combo, !ev.repeat)) return true;
+      ev.preventDefault();
+      return false;
+    };
+    // An action, on its keys or its click. False when it leaves them to the
+    // terminal after all (copy, with nothing selected).
+    const runAction = (action: ShortcutAction, combo: Combo, first: boolean): boolean => {
       switch (action) {
         case 'closeTerminal':
           if (first) onCloseRef.current?.();
@@ -2356,7 +2362,7 @@ const TerminalView = ({
           // After a copy on such keys the selection goes, so the next press
           // reaches the program again.
           if (!selectedText().trim()) {
-            if (reachesTerminal(combo)) return true;
+            if (reachesTerminal(combo)) return false;
           } else if (first) {
             void copySelectionIfAny();
             if (reachesTerminal(combo)) term.clearSelection();
@@ -2367,8 +2373,40 @@ const TerminalView = ({
           if (first) void pasteClipboard(false);
           break;
       }
+      return true;
+    };
+    // A middle click set for one of these actions (none by default): on the
+    // terminal under the pointer, even one without the keyboard (a split's
+    // other pane). Taken in the capture phase, before xterm sends it to a
+    // program that takes the mouse (htop, vim) or, on Linux, pastes the
+    // selected text with it; the wheel button's own scrolling doesn't start,
+    // and the focus stays where it was. It acts on the button's release, as a
+    // browser's middle click does, and not at all when the pointer left the
+    // terminal before. Copy with nothing selected leaves the click to the
+    // terminal, as it does its keys.
+    let clickTaken = false;
+    const clickAction = (ev: MouseEvent): ShortcutAction | null => {
+      const action = matchClick(ev, TERMINAL_SHORTCUTS);
+      return action === 'copy' && !selectedText().trim() ? null : action;
+    };
+    const onMiddleDown = (ev: MouseEvent) => {
+      clickTaken = ev.button === 1 && !!clickAction(ev);
+      if (!clickTaken) return;
       ev.preventDefault();
-      return false;
+      ev.stopPropagation();
+    };
+    const onMiddleUp = (ev: MouseEvent) => {
+      if (ev.button !== 1 || !clickTaken) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+    };
+    const onMiddleClick = (ev: MouseEvent) => {
+      if (ev.button !== 1 || !clickTaken) return;
+      clickTaken = false;
+      ev.preventDefault();
+      ev.stopPropagation();
+      const action = clickAction(ev);
+      if (action) runAction(action, { ctrl: ev.ctrlKey, alt: ev.altKey, shift: ev.shiftKey, meta: ev.metaKey, key: 'Middle' }, true);
     };
     term.attachCustomKeyEventHandler((ev) => {
       // A held key's repeats (see noKeySinceFocus).
@@ -2408,6 +2446,9 @@ const TerminalView = ({
     // on (htop, vim) those send the click to the program and stop it there.
     // The new-terminal click goes first, so it can keep the copy out.
     terminalRef.current.addEventListener('mousedown', onNewTerminalClick, true);
+    terminalRef.current.addEventListener('mousedown', onMiddleDown, true);
+    terminalRef.current.addEventListener('mouseup', onMiddleUp, true);
+    terminalRef.current.addEventListener('auxclick', onMiddleClick, true);
     terminalRef.current.addEventListener('mousedown', onMouseDown, true);
     document.addEventListener('mouseup', onDocMouseUp, true);
     window.addEventListener('blur', onWindowBlur);
@@ -2746,6 +2787,9 @@ const TerminalView = ({
       window.clearTimeout(drawnTimer);
       if (container) {
         container.removeEventListener('mousedown', onNewTerminalClick, true);
+        container.removeEventListener('mousedown', onMiddleDown, true);
+        container.removeEventListener('mouseup', onMiddleUp, true);
+        container.removeEventListener('auxclick', onMiddleClick, true);
         container.removeEventListener('mousedown', onMouseDown, true);
         container.removeEventListener('pointerdown', onPointerDown, true);
         container.removeEventListener('contextmenu', onContextMenu, true);

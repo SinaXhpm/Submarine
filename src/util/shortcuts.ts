@@ -10,8 +10,10 @@
 // without Latin letters, the one at that place on a US keyboard), "Plus",
 // F1–F24, a named key ("Tab", "Insert", "ArrowUp"…), or for the other keys,
 // whose character changes with Shift and with the layout, the key's place
-// ("Minus", "BracketLeft"…, as KeyboardEvent.code says).
+// ("Minus", "BracketLeft"…, as KeyboardEvent.code says). A middle click is
+// kept the same way, as the key "Middle": "Middle", "Ctrl+Middle".
 import { useSyncExternalStore } from "react";
+import { t } from "../i18n";
 import { IS_ANDROID, IS_IOS, IS_LINUX, IS_MAC, IS_MOBILE, IS_WINDOWS } from "./platform";
 
 /** An Apple keyboard: ⌘ is the shortcut key, and keys are written ⌃⌥⇧⌘. */
@@ -22,6 +24,7 @@ export type ShortcutAction =
   | "nextTab"
   | "previousTab"
   | "detachTab"
+  | "closeTab"
   | "newTerminal"
   | "closeTerminal"
   | "find"
@@ -29,18 +32,49 @@ export type ShortcutAction =
   | "clear"
   | "copy"
   | "paste"
-  | "selectAll";
+  | "selectAll"
+  | "copyPath";
 
 /** Shortcuts that work anywhere in the window (DesktopApp). A tab gets a
  *  window of its own on a computer only (util/detach). */
 export const APP_SHORTCUTS: readonly ShortcutAction[] = IS_MOBILE
-  ? ["openServer", "nextTab", "previousTab"]
-  : ["openServer", "nextTab", "previousTab", "detachTab"];
+  ? ["openServer", "nextTab", "previousTab", "closeTab"]
+  : ["openServer", "nextTab", "previousTab", "closeTab", "detachTab"];
 /** Shortcuts that work in the terminal that has the keyboard (TerminalView). */
 export const TERMINAL_SHORTCUTS: readonly ShortcutAction[] = [
   "newTerminal", "closeTerminal", "find", "history", "clear", "copy", "paste", "selectAll",
 ];
-export const SHORTCUT_ACTIONS: readonly ShortcutAction[] = [...APP_SHORTCUTS, ...TERMINAL_SHORTCUTS];
+/** Shortcuts in a file list that has the keyboard (FilePanel). */
+export const FILE_SHORTCUTS: readonly ShortcutAction[] = ["copyPath"];
+export const SHORTCUT_ACTIONS: readonly ShortcutAction[] = [...APP_SHORTCUTS, ...TERMINAL_SHORTCUTS, ...FILE_SHORTCUTS];
+
+/** The middle mouse button, kept as a key (see the top of this file). */
+export const MIDDLE = "Middle";
+export const isClick = (c: Combo): boolean => c.key === MIDDLE;
+
+// A click works on what is under the pointer: a tab, a terminal, a file list's
+// row. So it is one action's in each of those places, and the same click can
+// close a tab and copy a file's path. An action that has no such place (the
+// next tab, say) takes keys only.
+type ClickPlace = "tab" | "terminal" | "files";
+const CLICK_PLACES: Partial<Record<ShortcutAction, ClickPlace>> = {
+  closeTab: "tab",
+  detachTab: "tab",
+  newTerminal: "terminal",
+  closeTerminal: "terminal",
+  find: "terminal",
+  history: "terminal",
+  clear: "terminal",
+  copy: "terminal",
+  paste: "terminal",
+  selectAll: "terminal",
+  copyPath: "files",
+};
+/** The actions a middle click on a tab can be set for (on a phone or a
+ *  tablet, closing it only). */
+export const TAB_CLICKS: readonly ShortcutAction[] = APP_SHORTCUTS.filter((a) => CLICK_PLACES[a] === "tab");
+/** Whether a click can be the action's shortcut. */
+export const takesClick = (action: ShortcutAction): boolean => !!CLICK_PLACES[action];
 
 export interface Combo {
   ctrl: boolean;
@@ -61,6 +95,8 @@ const DEFAULTS: Record<ShortcutAction, string[]> = {
   // As Windows Terminal's new window. In a tab's own window, the same keys
   // take it back.
   detachTab: ctrlShift("N"),
+  // A middle click on a tab, as in a browser; it asks first while connected.
+  closeTab: [MIDDLE],
   newTerminal: ctrlShift("Plus"),
   closeTerminal: ctrlShift("W"),
   find: ctrlShift("F"),
@@ -69,6 +105,8 @@ const DEFAULTS: Record<ShortcutAction, string[]> = {
   copy: APPLE_KEYS ? ["Meta+C", "Ctrl+Shift+C"] : ["Ctrl+Shift+C", "Ctrl+Insert"],
   paste: APPLE_KEYS ? ["Meta+V"] : ["Ctrl+Shift+V", "Shift+Insert"],
   selectAll: APPLE_KEYS ? ["Meta+A", "Ctrl+Shift+A"] : ["Ctrl+Shift+A"],
+  // A middle click on a file, as in MobaXterm (#437).
+  copyPath: [MIDDLE],
 };
 
 // Keys the webview copies, pastes or selects with by itself in a terminal. Set
@@ -129,6 +167,12 @@ export function keyOf(ev: KeyboardEvent): string | null {
   return null;
 }
 
+/** The middle click of a mouse event, with the keys held, or null for
+ *  another button. */
+export function clickOf(ev: MouseEvent): Combo | null {
+  return ev.button === 1 ? { ctrl: ev.ctrlKey, alt: ev.altKey, shift: ev.shiftKey, meta: ev.metaKey, key: MIDDLE } : null;
+}
+
 /** The keys of a key event, or null when it is no shortcut. A character typed
  *  with AltGr (Ctrl+Alt on Windows) is text, not a shortcut. */
 export function comboOf(ev: KeyboardEvent): Combo | null {
@@ -146,7 +190,7 @@ export function comboText(c: Combo): string {
 
 const KNOWN_KEY = (key: string) =>
   /^[A-Z0-9]$/.test(key) || key === "Plus" || key === "Space" || /^F([1-9]|1[0-9]|2[0-4])$/.test(key) ||
-  NAMED_KEYS.has(key) || PLACE_KEYS.has(key);
+  NAMED_KEYS.has(key) || PLACE_KEYS.has(key) || key === MIDDLE;
 
 export function parseCombo(text: unknown): Combo | null {
   if (typeof text !== "string") return null;
@@ -198,6 +242,7 @@ const KEY_LABELS: Record<string, string> = {
 };
 
 export function keyLabel(key: string): string {
+  if (key === MIDDLE) return t("Middle click");
   if (/^Numpad[0-9]$/.test(key)) return `Num ${key.slice(6)}`;
   if (PLACE_KEYS.has(key)) {
     const printed = layoutMap?.get(key);
@@ -219,7 +264,9 @@ export function modifiersLabel(m: { ctrl: boolean; alt: boolean; shift: boolean;
 
 /** The combination as this system writes it: "Ctrl+Shift+T", or "⇧⌘T" on a Mac. */
 export function comboLabel(c: Combo): string {
-  return modifiersLabel(c) + keyLabel(c.key);
+  const held = modifiersLabel(c);
+  // "⇧⌘ Middle click": ⌃⌥⇧⌘ go before a key's letter without a space.
+  return held + (APPLE_KEYS && held && isClick(c) ? " " : "") + keyLabel(c.key);
 }
 
 /** The same, from its text (for a combination named in a sentence). */
@@ -234,7 +281,7 @@ export const comboTextLabel = (text: string): string => {
  *  is needed for typing: a shortcut takes Ctrl, Alt or ⌘, except F1–F24 and
  *  Shift+Insert (a paste key on Windows and Linux). */
 export function usableCombo(c: Combo): boolean {
-  if (c.ctrl || c.alt || c.meta) return true;
+  if (c.ctrl || c.alt || c.meta || isClick(c)) return true;
   return /^F\d+$/.test(c.key) || (c.key === "Insert" && c.shift);
 }
 
@@ -242,6 +289,8 @@ export function usableCombo(c: Combo): boolean {
  *  (as xterm 5.3 does): a shortcut on them takes them from it. Ctrl+Shift and
  *  a letter, ⌘ (or the Windows key) and anything give the program nothing. */
 export function reachesTerminal(c: Combo): boolean {
+  // A program that takes the mouse (htop, vim) gets every click.
+  if (isClick(c)) return true;
   if (c.meta) return false;
   if (/^F\d+$/.test(c.key)) return true;
   if (c.key === "Insert") return !c.ctrl && !c.shift;
@@ -249,6 +298,15 @@ export function reachesTerminal(c: Combo): boolean {
   if (c.alt) return true;
   if (c.ctrl) return !c.shift;
   return true;
+}
+
+/** Whether setting these keys (or this click) for the action takes them from
+ *  the programs in a terminal: the app's and the terminal's keys, a click in a
+ *  terminal. A file list's keys work only there, and a click on a tab or a
+ *  file is on neither. */
+export function takenFromTerminal(action: ShortcutAction, c: Combo): boolean {
+  if (isClick(c)) return CLICK_PLACES[action] === "terminal";
+  return !FILE_SHORTCUTS.includes(action) && reachesTerminal(c);
 }
 
 /** Whether the webview leaves the action to itself on these keys, as before
@@ -294,29 +352,36 @@ function writeChanges(changes: Partial<Record<ShortcutAction, string[]>>) {
   notify();
 }
 
+// Where keys or a click are one action's: keys anywhere, a click in its place.
+const slotOf = (action: ShortcutAction, c: Combo) => (isClick(c) ? `${CLICK_PLACES[action]}:` : "") + comboText(c);
+
 /** Every action's keys. The changed ones come first: a key given to one
- *  action is no longer another's by default. A key kept twice counts once. */
+ *  action is no longer another's by default. A key kept twice counts once. A
+ *  click counts once in each place, and not at all for an action that has
+ *  no place for it. */
 export function readShortcuts(): ShortcutTable {
   if (cache) return cache;
   const changes = readChanges();
   const taken = new Set<string>();
   const table = {} as Record<ShortcutAction, Combo[]>;
-  const take = (list: unknown[]): Combo[] => {
+  const take = (action: ShortcutAction, list: unknown[]): Combo[] => {
     const out: Combo[] = [];
     for (const text of list) {
       const c = parseCombo(text);
-      if (!c || !usableCombo(c) || taken.has(comboText(c))) continue;
-      taken.add(comboText(c));
+      if (!c || !usableCombo(c) || (isClick(c) && !takesClick(action))) continue;
+      const slot = slotOf(action, c);
+      if (taken.has(slot)) continue;
+      taken.add(slot);
       out.push(c);
     }
     return out;
   };
   for (const a of SHORTCUT_ACTIONS) {
     const list = changes[a];
-    if (Array.isArray(list)) table[a] = take(list);
+    if (Array.isArray(list)) table[a] = take(a, list);
   }
   for (const a of SHORTCUT_ACTIONS) {
-    if (!table[a]) table[a] = take(DEFAULTS[a]);
+    if (!table[a]) table[a] = take(a, DEFAULTS[a]);
   }
   cache = table;
   return table;
@@ -348,10 +413,15 @@ export function resetShortcuts(action?: ShortcutAction): void {
   writeChanges(changes);
 }
 
-/** The action that has these keys, if any. */
-export function shortcutOwner(c: Combo): ShortcutAction | null {
+/** The action that has these keys, if any; for a click, the one in the place
+ *  where it would work for `action`. */
+export function shortcutOwner(c: Combo, action?: ShortcutAction): ShortcutAction | null {
   const table = readShortcuts();
-  for (const a of SHORTCUT_ACTIONS) if (table[a].some((k) => sameCombo(k, c))) return a;
+  const slot = action ? slotOf(action, c) : null;
+  for (const a of SHORTCUT_ACTIONS) {
+    if (!table[a].some((k) => sameCombo(k, c))) continue;
+    if (!isClick(c) || !slot || slotOf(a, c) === slot) return a;
+  }
   return null;
 }
 
@@ -365,7 +435,7 @@ export function shortcutFor(
 ): ShortcutAction | null {
   const table = readShortcuts();
   for (const a of actions) if (table[a].some((k) => sameCombo(k, c))) return a;
-  if (c.shift || withoutShift.length === 0 || shortcutOwner(c)) return null;
+  if (c.shift || isClick(c) || withoutShift.length === 0 || shortcutOwner(c)) return null;
   for (const a of withoutShift) if (table[a].some((k) => k.shift && sameCombo({ ...k, shift: false }, c))) return a;
   return null;
 }
@@ -373,6 +443,13 @@ export function shortcutFor(
 /** The action among `actions` that a key event is a shortcut for, if any. */
 export function matchShortcut(ev: KeyboardEvent, actions: readonly ShortcutAction[]): ShortcutAction | null {
   const c = comboOf(ev);
+  return c ? shortcutFor(c, actions) : null;
+}
+
+/** The action among `actions` (the ones of one place) that a middle click
+ *  is set for, if any. */
+export function matchClick(ev: MouseEvent, actions: readonly ShortcutAction[]): ShortcutAction | null {
+  const c = clickOf(ev);
   return c ? shortcutFor(c, actions) : null;
 }
 
