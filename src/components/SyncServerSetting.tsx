@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Server, AlertTriangle, ChevronRight } from "lucide-react";
+import { Server, AlertTriangle, ChevronRight, ShieldCheck } from "lucide-react";
 import { useConfirm } from "../ui/confirm";
 import { tk, useT } from "../i18n";
 
@@ -18,6 +18,8 @@ export interface CloudConfigView {
   default_server: string;
   is_custom: boolean;
   proxy: ProxyConfig;
+  /** The certificate accepted for the server in use ("SHA256:<base64>"), or "". */
+  cert: string;
   /** Why the saved settings couldn't be used, when they couldn't. */
   load_error: string | null;
 }
@@ -26,6 +28,24 @@ export interface CloudConfigView {
 export const hostOf = (url: string) => {
   try { return new URL(url).host || url; } catch { return url; }
 };
+
+// "SHA256:<base64>" → "AB:CD:…", the form `openssl x509 -noout -fingerprint
+// -sha256` prints, for comparing with the server's own.
+export const fingerprintHex = (fingerprint: string) => {
+  try {
+    const b64 = fingerprint.replace(/^SHA256:/, "");
+    const bytes = atob(b64 + "=".repeat((4 - (b64.length % 4)) % 4));
+    return [...bytes].map((c) => c.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0")).join(":");
+  } catch {
+    return fingerprint;
+  }
+};
+
+// A self-hosted https server's certificate that no public certificate
+// authority vouches for comes back from the check as one of these, with its
+// fingerprint, for the user to compare and accept (cloud_config.rs).
+const CERT_REFUSED = /^\[CLOUD\] (UNTRUSTED_CERT|CERT_CHANGED): (SHA256:[A-Za-z0-9+/]+)/;
+const SERVER_CERT_COMMAND = "openssl x509 -in cert.pem -noout -fingerprint -sha256";
 
 interface Props {
   view: CloudConfigView;
@@ -57,6 +77,34 @@ const SyncServerSetting = ({ view, signedIn, onChanged }: Props) => {
     setEditing(true);
   };
 
+  // The user compares a certificate no public authority vouches for with the
+  // server's own, and accepts it or not. A changed one is asked about as a
+  // possible attack.
+  const acceptCert = (host: string, fingerprint: string, changed: boolean) => {
+    const hex = fingerprintHex(fingerprint);
+    return changed
+      ? confirm({
+          title: t("Certificate has CHANGED"),
+          message: [
+            t("The host '{host}' is presenting a different certificate than the one you trusted before. This is what a man-in-the-middle attack looks like — but it can also mean the server admin renewed the certificate.", { host }),
+            t("New {keyType} fingerprint: {fingerprint}", { keyType: "SHA-256", fingerprint: hex }),
+            `${t("Verify the new fingerprint out-of-band (call the admin, check the server console) before accepting.")}\n${SERVER_CERT_COMMAND}`,
+          ].join("\n\n"),
+          okLabel: t("Accept new certificate"),
+          destructive: true,
+          safeDefault: true,
+        })
+      : confirm({
+          title: t("Trust this certificate?"),
+          message: [
+            `${t("The authenticity of host '{host}' can't be established.", { host })}\n${t("{keyType} fingerprint is {fingerprint}.", { keyType: "SHA-256", fingerprint: hex })}`,
+            `${t("No public certificate authority vouches for it. Compare the fingerprint with the server's own before you trust it: from then on, only this certificate is taken for this server. On the server, this shows it:")}\n${SERVER_CERT_COMMAND}`,
+          ].join("\n\n"),
+          okLabel: t("Trust"),
+          safeDefault: true,
+        });
+  };
+
   // A self-hosted server has to answer before it is saved, and then the user
   // confirms where their password will go. Back to the default only asks when
   // it signs this device out.
@@ -66,14 +114,29 @@ const SyncServerSetting = ({ view, signedIn, onChanged }: Props) => {
     const changing = custom
       ? custom.replace(/\/+$/, "").toLowerCase() !== view.server.toLowerCase()
       : view.is_custom;
+    // The certificate accepted for this server so far, if it stays.
+    let cert = custom && !changing ? view.cert : "";
     if (custom) {
       setBusy(true);
-      try {
-        await invoke<number>("cloud_test_connection", { server: custom, proxy });
-      } catch (e) {
-        setError(t("{host} didn't answer: {error}", { host: hostOf(custom), error: String(e) }));
-        setBusy(false);
-        return;
+      // At most one certificate to accept: one that changes again right after
+      // is an error, not a second question.
+      for (let asked = false; ; asked = true) {
+        try {
+          await invoke<number>("cloud_test_connection", { server: custom, proxy, cert });
+          break;
+        } catch (e) {
+          const refused = CERT_REFUSED.exec(String(e));
+          if (refused && !asked) {
+            setBusy(false);
+            if (!(await acceptCert(hostOf(custom), refused[2], refused[1] === "CERT_CHANGED"))) return;
+            cert = refused[2];
+            setBusy(true);
+            continue;
+          }
+          setError(t("{host} didn't answer: {error}", { host: hostOf(custom), error: String(e) }));
+          setBusy(false);
+          return;
+        }
       }
       setBusy(false);
     }
@@ -93,7 +156,7 @@ const SyncServerSetting = ({ view, signedIn, onChanged }: Props) => {
     }))) return;
     setBusy(true);
     try {
-      const saved = await invoke<CloudConfigView>("cloud_set_config", { server: custom, proxy });
+      const saved = await invoke<CloudConfigView>("cloud_set_config", { server: custom, proxy, cert });
       setEditing(false);
       onChanged(saved, saved.server !== view.server);
     } catch (e) {
@@ -123,6 +186,15 @@ const SyncServerSetting = ({ view, signedIn, onChanged }: Props) => {
             {hostOf(view.server)}
           </span>
           {view.is_custom && <span className="text-zinc-600 shrink-0">{t("(custom)")}</span>}
+          {view.cert && (
+            <span
+              className="shrink-0 text-zinc-500"
+              title={t("Accepted certificate: {fingerprint}", { fingerprint: fingerprintHex(view.cert) })}
+              aria-label={t("Accepted certificate: {fingerprint}", { fingerprint: fingerprintHex(view.cert) })}
+            >
+              <ShieldCheck size={12} />
+            </span>
+          )}
           <button onClick={startEdit} className="ml-auto shrink-0 hover:text-primary">
             {t("Change")}
           </button>
