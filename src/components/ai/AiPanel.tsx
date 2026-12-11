@@ -63,7 +63,10 @@ export const AiPanel = ({ sessionId, serverUuid, serverName, connected, active, 
   const [running, setRunning] = useState(false);
   // "Continue in a new chat" is writing its summary: the tab stays too.
   const [continuing, setContinuing] = useState(false);
-  const busyTab = running || continuing;
+  // The chat holds messages queued for after its answer: between two answers
+  // nothing runs, and the tab stays on it too.
+  const [held, setHeld] = useState(false);
+  const busyTab = running || continuing || held;
   const [error, setError] = useState<string | null>(null);
   // What the store has to say (set aside, nearly full). It is told once, to
   // this tab or the AI page, whichever asks first.
@@ -409,6 +412,7 @@ export const AiPanel = ({ sessionId, serverUuid, serverName, connected, active, 
         banner={banner}
         onContinued={(id) => { setChatId(id); void refreshChats(); }}
         onContinuing={setContinuing}
+        onBusy={setHeld}
         elsewhere={!running && current?.state === "running"}
       />
     );
