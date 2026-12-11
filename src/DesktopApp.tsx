@@ -47,7 +47,7 @@ import { DEFAULT_VNC_OPTIONS, forgetVncOptions, readVncOptions, writeVncOptions 
 import { readServerNetworkCard, writeServerNetworkCard, type NetworkCardChoice } from "./util/networkCards";
 import { Sidebar } from "./components/Sidebar";
 import { OpenServerMenu } from "./components/OpenServerMenu";
-import { APP_SHORTCUTS, matchShortcut } from "./util/shortcuts";
+import { APP_SHORTCUTS, TAB_CLICKS, matchClick, matchShortcut } from "./util/shortcuts";
 import { accentOf } from "./util/serverLook";
 import { folderTree } from "./util/folderTree";
 import { CommandScope, describeScope, parseCommandScope, scopeToJson } from "./util/commandScope";
@@ -1894,7 +1894,8 @@ function DesktopApp() {
     question: (opened) => unsavedQuestion("key", !opened.id, opened.name),
   });
 
-  // Closing a tab, from its ×, a middle click, its menu or the phone's list:
+  // Closing a tab, from its ×, its keys or click (a middle click by default;
+  // Settings → Keyboard shortcuts), its menu or the phone's list:
   // the connection goes, with the tab's name and its broadcast, split and
   // Wall places. With `ask`, a live connection is asked about first.
   const closeTab = async (sid: string, ask: boolean) => {
@@ -1920,6 +1921,9 @@ function DesktopApp() {
     unpinSessionFromWall(sid);
     setActiveView(prev => (prev === sid ? "nodes" : prev));
   };
+
+  const closeTabRef = useRef(closeTab);
+  closeTabRef.current = closeTab;
 
   // A tab whose window was lost (a crash, a reload) opens here again, in
   // front, and connects anew: what its window showed is gone with it. Its
@@ -2122,11 +2126,12 @@ function DesktopApp() {
   }, []);
 
   // The shortcuts that work anywhere in the window (util/shortcuts; Settings →
-  // Keyboard shortcuts): open a server (the + after the last tab), the open
-  // tab into a window of its own, and the next or the previous tab (Ctrl+Tab
-  // and Ctrl+Shift+Tab by default; a terminal gets Ctrl+Tab as a plain Tab,
-  // so the shell loses nothing). In the
-  // capture phase, before a terminal turns the keys into input. Left alone:
+  // Keyboard shortcuts): open a server (the + after the last tab), close the
+  // open tab (asking first while it is connected; no keys by default), the
+  // open tab into a window of its own, and the next or the previous tab
+  // (Ctrl+Tab and Ctrl+Shift+Tab by default; a terminal gets Ctrl+Tab as a
+  // plain Tab, so the shell loses nothing). In the capture phase, before a
+  // terminal turns the keys into input. Left alone:
   // keys in a remote desktop, which are the remote's own (switching its
   // windows, say), keys while a dialog or a form is open, and the keys
   // Settings is taking for a shortcut. In the open-a-server menu, its key
@@ -2152,12 +2157,14 @@ function DesktopApp() {
         if (!e.repeat) setOpenServerAnchor(plus);
         return;
       }
-      if (action === "detachTab") {
+      if (action === "detachTab" || action === "closeTab") {
         const id = activeViewRef.current;
         if (!orderedSessionsRef.current.some((s) => s.id === id)) return;
         e.preventDefault();
         e.stopPropagation();
-        if (!e.repeat) void detachTabRef.current(id, false);
+        if (e.repeat) return;
+        if (action === "detachTab") void detachTabRef.current(id, false);
+        else void closeTabRef.current(id, true);
         return;
       }
       const list = orderedSessionsRef.current;
@@ -2535,14 +2542,18 @@ function DesktopApp() {
                 if (!mergedSessionIds.includes(s.id)) setMergedSessionIds([]);
                 setActiveView(s.id);
               }}
-              // A middle click closes the tab, as in a browser, asking first
-              // for a live connection. The wheel button's own scrolling
-              // doesn't start.
+              // A middle click (Settings → Keyboard shortcuts) closes the
+              // tab by default, as in a browser, asking first for a live
+              // connection; or it moves the tab into a window of its own.
+              // The wheel button's own scrolling never starts on a tab, set
+              // or not: it would take the next click to end it.
               onMouseDown={(e) => { if (e.button === 1) e.preventDefault(); }}
               onAuxClick={(e) => {
-                if (e.button !== 1) return;
+                const action = matchClick(e.nativeEvent, TAB_CLICKS);
+                if (!action) return;
                 e.preventDefault();
-                void closeTab(s.id, true);
+                if (action === "closeTab") void closeTab(s.id, true);
+                else void detachTab(s.id, false);
               }}
               onContextMenu={(e) => {
                 e.preventDefault();

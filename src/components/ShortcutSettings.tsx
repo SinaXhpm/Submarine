@@ -1,15 +1,17 @@
 // Settings → Keyboard shortcuts (util/shortcuts): the keys for the app's own
 // actions, in a table. The + beside an action takes the next keys pressed for
-// it, an × drops a key, and the arrow puts a row's keys back to the default.
-// A key can belong to one action only. Per device, like the rest of Settings.
-import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+// it (or a middle click, where one works), an × drops a key, and the arrow
+// puts a row's keys back to the default. A key can belong to one action only;
+// a click, to one on a tab, one in a terminal and one in a file list. Per
+// device, like the rest of Settings.
+import { useEffect, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
 import { Keyboard, Plus, RotateCcw, X } from "lucide-react";
 import { tk, useT } from "../i18n";
 import { useConfirm } from "../ui/confirm";
 import {
-  APPLE_KEYS, APP_SHORTCUTS, SHORTCUT_ACTIONS, TERMINAL_SHORTCUTS, comboLabel, comboOf, comboText, comboTextLabel,
-  modifiersLabel, reachesTerminal, refreshKeyboardLayout, resetShortcuts, setShortcuts, shortcutChanged,
-  shortcutOwner, usableCombo, useShortcuts, type ShortcutAction,
+  APPLE_KEYS, APP_SHORTCUTS, FILE_SHORTCUTS, SHORTCUT_ACTIONS, TERMINAL_SHORTCUTS, clickOf, comboLabel, comboOf, comboText,
+  comboTextLabel, modifiersLabel, refreshKeyboardLayout, resetShortcuts, setShortcuts, shortcutChanged, shortcutOwner,
+  takenFromTerminal, takesClick, usableCombo, useShortcuts, type Combo, type ShortcutAction,
 } from "../util/shortcuts";
 
 const LABELS: Record<ShortcutAction, string> = {
@@ -17,6 +19,7 @@ const LABELS: Record<ShortcutAction, string> = {
   nextTab: tk("Next tab"),
   previousTab: tk("Previous tab"),
   detachTab: tk("Open the tab in a new window"),
+  closeTab: tk("Close tab"),
   newTerminal: tk("New terminal"),
   closeTerminal: tk("Close terminal"),
   find: tk("Find"),
@@ -25,19 +28,23 @@ const LABELS: Record<ShortcutAction, string> = {
   copy: tk("Copy"),
   paste: tk("Paste"),
   selectAll: tk("Select all"),
+  copyPath: tk("Copy path"),
 };
 
 // A line under an action's name, where the name alone says too little.
 const NOTES: Partial<Record<ShortcutAction, string>> = {
   openServer: tk("The + after the last tab: find a saved server and open it."),
   detachTab: tk("The open tab moves into a window of its own, still connected. In that window, the same keys take it back."),
+  closeTab: tk("Keys close the open tab; a click closes the tab under the pointer. A connected tab asks first."),
   newTerminal: tk("Another terminal on the same server."),
   copy: tk("With nothing selected, a key the terminal uses, such as {keys}, still goes to it."),
+  copyPath: tk("Keys copy the paths of the selected files; a click copies the path of the file under the pointer."),
 };
 
 const GROUPS: { title: string; actions: readonly ShortcutAction[] }[] = [
   { title: tk("Anywhere in the app"), actions: APP_SHORTCUTS },
   { title: tk("In a terminal"), actions: TERMINAL_SHORTCUTS },
+  { title: tk("In a file list"), actions: FILE_SHORTCUTS },
 ];
 
 // Keys the system or the app's menu takes before the page sees them: a Mac's
@@ -98,6 +105,22 @@ export function ShortcutSettings() {
       setHeld(modifiersLabel({ ctrl: e.ctrlKey, alt: e.altKey, shift: e.shiftKey, meta: e.metaKey }));
       return;
     }
+    take(action, combo);
+  };
+  // A middle click on the field, with the keys held then. The wheel button's
+  // own scrolling doesn't start, and the field keeps the focus.
+  const onRecordClick = (e: MouseEvent<HTMLInputElement>) => {
+    const combo = clickOf(e.nativeEvent);
+    if (!recording || !combo) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (!takesClick(recording)) {
+      setMessage({ action: recording, tone: "error", text: t("Only keys work for this action.") });
+      return;
+    }
+    take(recording, combo);
+  };
+  const take = (action: ShortcutAction, combo: Combo) => {
     setHeld("");
     const keys = comboLabel(combo);
     if (!usableCombo(combo)) {
@@ -114,7 +137,7 @@ export function ShortcutSettings() {
       setMessage({ action, tone: "error", text: t("{keys} belongs to the system, so it can't be a shortcut here.", { keys }) });
       return;
     }
-    const owner = shortcutOwner(combo);
+    const owner = shortcutOwner(combo, action);
     if (owner && owner !== action) {
       setMessage({ action, tone: "error", text: t("{keys} is already the shortcut for “{action}”. Remove it there first.", { keys, action: t(LABELS[owner]) }) });
       return;
@@ -122,7 +145,7 @@ export function ShortcutSettings() {
     if (!owner) {
       setShortcuts(action, [...table[action], combo]);
       // Copy says it in its note: with nothing selected the key goes on.
-      if (action !== "copy" && reachesTerminal(combo)) {
+      if (action !== "copy" && takenFromTerminal(action, combo)) {
         setMessage({ action, tone: "note", text: t("Programs in a terminal no longer get {keys}.", { keys }) });
       }
     }
@@ -153,7 +176,8 @@ export function ShortcutSettings() {
       </div>
       <div className="bg-shade-121215 border border-white/5 rounded-2xl p-6 shadow-xl space-y-3" data-shortcut-table="">
         <p className="text-[12px] text-zinc-400 leading-relaxed">
-          {t("Click + beside an action, then press the keys you want for it. An action can have several keys; × removes one.")}
+          {t("Click + beside an action, then press the keys you want for it. An action can have several keys; × removes one.")}{" "}
+          {t("Actions on a tab, in a terminal or in a file list can also take a middle click. It acts on what is under the pointer.")}
         </p>
         <table className="w-full border-collapse text-left">
           {GROUPS.map((group) => (
@@ -212,10 +236,12 @@ export function ShortcutSettings() {
                             readOnly
                             data-shortcut-recorder=""
                             value={held}
-                            placeholder={t("Press the keys…")}
+                            placeholder={takesClick(action) ? t("Press the keys or middle-click…") : t("Press the keys…")}
                             aria-label={t("New keys for {action}", { action: name })}
                             onKeyDown={onRecordKey}
                             onKeyUp={onRecordKeyUp}
+                            onMouseDown={onRecordClick}
+                            onAuxClick={(e) => { if (e.button === 1) e.preventDefault(); }}
                             onBlur={() => stop(false)}
                             className="w-36 h-7 rounded-md bg-black border border-primary/60 px-2 text-[11.5px] font-mono text-zinc-100 placeholder:text-zinc-500 outline-none"
                           />
