@@ -180,7 +180,7 @@
         {
           "id": "imports",
           "title": "İçe aktarma",
-          "text": "Sunucularınızı PuTTY, MobaXterm, OpenSSH ve FileZilla yapılandırmalarından içe aktarın."
+          "text": "Sunucularınızı Termius, PuTTY, MobaXterm, OpenSSH ve FileZilla yapılandırmalarından içe aktarın."
         }
       ]
     },
@@ -228,7 +228,7 @@
         {
           "id": "fits",
           "title": "Zaten kullandıklarınızla çalışır",
-          "text": "~/.ssh/config dosyanızı okur; PuTTY, MobaXterm, OpenSSH ve FileZilla yapılandırmalarını içe aktarır.",
+          "text": "~/.ssh/config dosyanızı okur; Termius, PuTTY, MobaXterm, OpenSSH ve FileZilla yapılandırmalarını içe aktarır.",
           "points": [
             "SSH ajanınızı kullanır: Pageant, Windows'un OpenSSH ajanı, 1Password, donanım anahtarları.",
             "OpenSSH sertifikaları, atlama sunucuları (jump host) ile HTTP ve SOCKS proxy'leri.",

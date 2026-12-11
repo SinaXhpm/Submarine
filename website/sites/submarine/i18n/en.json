@@ -180,7 +180,7 @@
         {
           "id": "imports",
           "title": "Imports",
-          "text": "Bring your servers over from PuTTY, MobaXterm, OpenSSH and FileZilla."
+          "text": "Bring your servers over from Termius, PuTTY, MobaXterm, OpenSSH and FileZilla."
         }
       ]
     },
@@ -228,7 +228,7 @@
         {
           "id": "fits",
           "title": "Works with what you already have",
-          "text": "Reads your ~/.ssh/config and imports from PuTTY, MobaXterm, OpenSSH and FileZilla.",
+          "text": "Reads your ~/.ssh/config and imports from Termius, PuTTY, MobaXterm, OpenSSH and FileZilla.",
           "points": [
             "Uses your SSH agent: Pageant, the Windows OpenSSH agent, 1Password, hardware keys.",
             "OpenSSH certificates, jump hosts, and HTTP and SOCKS proxies.",

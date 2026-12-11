@@ -180,7 +180,7 @@
         {
           "id": "imports",
           "title": "インポート",
-          "text": "PuTTY、MobaXterm、OpenSSH、FileZillaからサーバーを取り込めます。"
+          "text": "Termius、PuTTY、MobaXterm、OpenSSH、FileZillaからサーバーを取り込めます。"
         }
       ]
     },
@@ -228,7 +228,7 @@
         {
           "id": "fits",
           "title": "今ある環境でそのまま使える",
-          "text": "~/.ssh/configを読み込み、PuTTY、MobaXterm、OpenSSH、FileZillaからのインポートにも対応しています。",
+          "text": "~/.ssh/configを読み込み、Termius、PuTTY、MobaXterm、OpenSSH、FileZillaからのインポートにも対応しています。",
           "points": [
             "お使いのSSHエージェントを使えます：Pageant、WindowsのOpenSSHエージェント、1Password、ハードウェアキー。",
             "OpenSSHの証明書、踏み台ホスト、HTTPプロキシとSOCKSプロキシ。",

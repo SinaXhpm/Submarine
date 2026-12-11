@@ -180,7 +180,7 @@
         {
           "id": "imports",
           "title": "Import",
-          "text": "Importez vos serveurs depuis PuTTY, MobaXterm, OpenSSH et FileZilla."
+          "text": "Importez vos serveurs depuis Termius, PuTTY, MobaXterm, OpenSSH et FileZilla."
         }
       ]
     },
@@ -228,7 +228,7 @@
         {
           "id": "fits",
           "title": "Fonctionne avec ce que vous avez déjà",
-          "text": "Lit votre ~/.ssh/config et importe depuis PuTTY, MobaXterm, OpenSSH et FileZilla.",
+          "text": "Lit votre ~/.ssh/config et importe depuis Termius, PuTTY, MobaXterm, OpenSSH et FileZilla.",
           "points": [
             "Utilise votre agent SSH : Pageant, l’agent OpenSSH de Windows, 1Password, clés matérielles.",
             "Certificats OpenSSH, hôtes de rebond, et proxys HTTP et SOCKS.",
