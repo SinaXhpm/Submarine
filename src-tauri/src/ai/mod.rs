@@ -19,6 +19,7 @@ pub mod shape;
 pub mod sse;
 pub mod store;
 pub mod tools;
+pub mod workspace;
 
 use provider::{Kind, Settings, Usage};
 use serde::{Deserialize, Serialize};
@@ -1046,6 +1047,105 @@ pub fn servers_note_due(s: &mut Store, chat_id: i64, sessions: &HashMap<String, 
     Ok(Some(text))
 }
 
+/// The note about the chat's workspace folder, when the model hasn't been
+/// told about it as it is now: a folder picked, changed or taken away. Only
+/// for a chat that has the workspace tools.
+pub fn workspace_note_due(s: &mut Store, chat_id: i64) -> Result<Option<String>, String> {
+    use sha2::Digest;
+    let tools = s.chat(chat_id)?.tools;
+    if !workspace::in_list(&tools) {
+        return Ok(None);
+    }
+    let folder = s.meta(&format!("workspace:{chat_id}"))?;
+    let key = format!("workspace_told:{chat_id}");
+    let told = s.meta(&key)?;
+    if folder.is_none() && told.is_none() {
+        return Ok(None);
+    }
+    let name = folder.as_deref().map(workspace::folder_name);
+    // A chat with no server has no copy tools, and no level.
+    let copies = workspace::has(&tools, workspace::FETCH);
+    let text = prompt::workspace_note(name.as_deref(), copies, note_tag(s, chat_id)?.as_deref());
+    let digest = hex::encode(sha2::Sha256::digest(text.as_bytes()));
+    if told.as_deref() == Some(digest.as_str()) {
+        return Ok(None);
+    }
+    s.set_meta(&key, &digest)?;
+    Ok(Some(text))
+}
+
+/// Sets the folder on this computer a chat may use as its workspace, or
+/// none (`folder` null). Desktop only. In a chat about servers their level
+/// decides what may run, and files can be copied to and from them; a chat
+/// with no server can list, read and write in the folder, every write asking
+/// first. The first folder adds the workspace tools to the chat's list,
+/// which keeps them after (a chat with no server gets a system prompt that
+/// tells of them too): the next message is read without the provider's
+/// cache, once.
+#[tauri::command]
+pub async fn ai_chat_workspace(db: tauri::State<'_, crate::DbState>, chat_id: i64, folder: Option<String>) -> Result<ChatView, String> {
+    #[cfg(mobile)]
+    {
+        let _ = (&db, chat_id, &folder);
+        Err("[AI] DESKTOP_ONLY: a workspace folder works on a computer only".into())
+    }
+    #[cfg(desktop)]
+    {
+        let keys = profile_keys(&db)?;
+        let generation = keys.generation;
+        const BUSY: &str = "[AI] RUNNING: wait for the answer, or stop it, before changing the chat's folder";
+        if shared().running_chat(chat_id, generation) {
+            return Err(BUSY.into());
+        }
+        let folder = folder.map(|f| workspace::check_folder(&f)).transpose()?;
+        with_store(keys, move |s| {
+            if shared().running_chat(chat_id, generation) {
+                return Err(BUSY.into());
+            }
+            let chat = s.chat(chat_id)?;
+            let kind = if chat.multi {
+                workspace::ChatKind::Multi
+            } else if chat.server_uuid.is_some() {
+                workspace::ChatKind::One
+            } else {
+                workspace::ChatKind::Plain
+            };
+            match &folder {
+                Some(f) => {
+                    let list = workspace::with_tools(&chat.tools, kind);
+                    if list != chat.tools {
+                        // A chat with no server: its prompt said it reaches
+                        // nothing; the new one tells of the folder, and of
+                        // the chat's number for Submarine's notes.
+                        let system = if kind == workspace::ChatKind::Plain {
+                            let tag = match note_tag(s, chat_id)? {
+                                Some(t) => t,
+                                None => {
+                                    let t = prompt::new_tag();
+                                    s.set_meta(&format!("note_tag:{chat_id}"), &t)?;
+                                    t
+                                }
+                            };
+                            Some(prompt::plain_workspace(&tag))
+                        } else {
+                            None
+                        };
+                        s.set_chat_tools(chat_id, system.as_deref(), &list)?;
+                        if !s.turns(chat_id)?.is_empty() {
+                            s.add_note(chat_id, "workspace", "This chat can use a folder on this computer now. The next message is read again without the provider's cache, so it costs more.")?;
+                        }
+                    }
+                    s.set_meta(&format!("workspace:{chat_id}"), f)?;
+                }
+                None => s.del_meta(&format!("workspace:{chat_id}"))?,
+            }
+            s.save()?;
+            s.chat_view(chat_id)
+        })
+        .await
+    }
+}
+
 /// Sets which servers a chat with several works with: `servers` is the
 /// whole list. A chat about one server, or a plain one, becomes a chat with
 /// several (its server the first of them): its prompt and tools change once,
@@ -1092,7 +1192,9 @@ pub async fn ai_chat_servers(app: tauri::AppHandle, db: tauri::State<'_, crate::
                     t
                 }
             };
-            s.make_multi(chat_id, &prompt::multi(&tag), &tools::multi_definitions())?;
+            // A chat that has the workspace tools keeps them, in their form for several servers.
+            let list = if workspace::in_list(&chat.tools) { workspace::with_tools(&tools::multi_definitions(), workspace::ChatKind::Multi) } else { tools::multi_definitions() };
+            s.make_multi(chat_id, &prompt::multi(&tag), &list)?;
             if let Some(uuid) = &legacy {
                 let fj = old_facts.as_ref().map(serde_json::to_string).transpose().map_err(|e| e.to_string())?;
                 s.add_member(chat_id, uuid, chat.server_label.as_deref().unwrap_or("Server"), legacy_ftp, fj.as_deref())?;
@@ -1253,6 +1355,11 @@ pub async fn ai_send(app: tauri::AppHandle, db: tauri::State<'_, crate::DbState>
             if let Some(note) = level_note_due(s, chat_id, uuid, sid.as_deref())? {
                 turn.blocks.insert(0, canon::Block::Text { text: note });
             }
+        }
+        // Right before the user's words, after any note above.
+        if let Some(note) = workspace_note_due(s, chat_id)? {
+            let at = turn.blocks.len().saturating_sub(1);
+            turn.blocks.insert(at, canon::Block::Text { text: note });
         }
         if hidden > 0 {
             s.add_note(chat_id, "hidden", &hidden_note(hidden))?;

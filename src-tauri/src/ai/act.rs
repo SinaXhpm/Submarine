@@ -8,6 +8,7 @@ use super::exec::{self, Facts, Stream};
 use super::files::{self, Fs, Stamp};
 use super::gate::{self, Call, Ctx, Decision, How, Level};
 use super::tools::{self, Tool};
+use super::workspace::{self, WsTool};
 use super::{shape, shared, with_store_at, AiEvent};
 use crate::ssh_manager::SshState;
 use serde::{Deserialize, Serialize};
@@ -230,7 +231,9 @@ impl Server {
             let written = written_all.iter().filter_map(|k| k.strip_prefix(&prefix).map(str::to_string)).collect();
             (stamps, written)
         } else {
-            (all, written_all)
+            // The workspace's files are kept apart (`Workspace`).
+            let ws = |k: &String| k.starts_with(workspace::KEY_PREFIX);
+            (all.into_iter().filter(|(k, _)| !ws(k)).collect(), written_all.into_iter().filter(|k| !ws(k)).collect())
         };
         let conn = match &session_id {
             Some(sid) => connection(app, sid).await,
@@ -392,6 +395,8 @@ async fn wait_answer(run_id: u64, call_id: &str, stop: &tokio::sync::watch::Rece
 }
 
 pub const STOPPED: &str = "stopped by the user before this ran";
+/// A server call in a chat that has no server (its workspace folder only).
+const NO_SERVER: &str = "this chat has no server; only the workspace tools that list, read and write files in the folder on the user's computer work here";
 const MAX_SESSIONS_HELP: &str = "The server refused another session on this connection (its MaxSessions limit). Close a terminal of this tab, or turn on Dedicated session for files.";
 pub const SKIPPED: &str = "skipped: the user denied an earlier call in this step";
 pub const REPEATED_ID: &str = "not run: an earlier call had the same id";
@@ -436,11 +441,23 @@ pub struct Crew {
     /// never runs: an answer to a card could otherwise reach another call
     /// than the one it showed.
     ids: HashSet<String>,
+    /// The folder on this computer the chat may use, for a chat whose tools
+    /// have the workspace ones.
+    workspace: Option<Workspace>,
 }
 
 impl Crew {
     pub fn one(server: Server) -> Crew {
-        Crew { servers: vec![server], multi: false, handles: Vec::new(), gone: Vec::new(), ids: HashSet::new() }
+        Crew { servers: vec![server], multi: false, handles: Vec::new(), gone: Vec::new(), ids: HashSet::new(), workspace: None }
+    }
+
+    /// A chat with no server: only its workspace folder (`set_workspace`).
+    pub fn local() -> Crew {
+        Crew { servers: Vec::new(), multi: false, handles: Vec::new(), gone: Vec::new(), ids: HashSet::new(), workspace: None }
+    }
+
+    pub fn set_workspace(&mut self, w: Workspace) {
+        self.workspace = Some(w);
     }
 
     /// The servers of a chat with several, by handle, and the handles of
@@ -452,7 +469,7 @@ impl Crew {
             handles.push((h.to_ascii_lowercase(), servers.len()));
             servers.push(s);
         }
-        Crew { servers, multi: true, handles, gone: gone.into_iter().map(|h| h.to_ascii_lowercase()).collect(), ids: HashSet::new() }
+        Crew { servers, multi: true, handles, gone: gone.into_iter().map(|h| h.to_ascii_lowercase()).collect(), ids: HashSet::new(), workspace: None }
     }
 
     /// Which server a call is for, and its input as its tool takes it. In a
@@ -460,6 +477,9 @@ impl Crew {
     /// name is never taken for another server.
     fn pick(&self, input: &Value) -> (Result<usize, String>, Value) {
         if !self.multi {
+            if self.servers.is_empty() {
+                return (Err(NO_SERVER.to_string()), input.clone());
+            }
             return (Ok(0), input.clone());
         }
         pick_server(&self.handles, &self.gone, input)
@@ -496,6 +516,12 @@ pub async fn run_calls(step: &Step<'_>, crew: &mut Crew, calls: &[(String, Strin
     // Per server: each one's limit is its own.
     let mut told_max_sessions: HashSet<usize> = HashSet::new();
     for (id, name, input) in calls {
+        if workspace::is_tool(name) {
+            let r = ws_call(step, crew, id, name, input, &mut skip_rest).await;
+            (step.emit)(AiEvent::ToolResult { call_id: r.id.clone(), record: r.clone() });
+            out.push(r);
+            continue;
+        }
         let (which, rest) = crew.pick(input);
         // A call that named no server of the chat keeps what it asked for, on its card.
         let mut base = record(id, name, if which.is_ok() { &rest } else { input });
@@ -785,6 +811,698 @@ async fn one(step: &Step<'_>, server: &mut Server, mut r: CallRecord, undo: &mut
         }
     };
     r
+}
+
+/// The workspace side of a run: the folder on this computer the chat may use
+/// (`None` when the user took it away), and what the chat saw of each file
+/// it read or wrote there, by workspace path.
+pub struct Workspace {
+    folder: Option<String>,
+    chat_id: i64,
+    generation: u64,
+    stamps: HashMap<String, Stamp>,
+}
+
+impl Workspace {
+    pub async fn load(chat_id: i64, generation: u64) -> Result<Workspace, String> {
+        let (folder, (all, _)) = with_store_at(generation, move |s| Ok((s.meta(&format!("workspace:{chat_id}"))?, s.file_states(chat_id)?))).await?;
+        let stamps = all.into_iter().filter_map(|(k, v)| k.strip_prefix(workspace::KEY_PREFIX).map(|p| (p.to_string(), v))).collect();
+        Ok(Workspace { folder, chat_id, generation, stamps })
+    }
+
+    async fn remember(&mut self, rel: &str, stamp: Stamp, written: bool) {
+        self.stamps.insert(rel.to_string(), stamp.clone());
+        let (chat_id, key) = (self.chat_id, format!("{}{rel}", workspace::KEY_PREFIX));
+        let _ = with_store_at(self.generation, move |s| s.set_file_state(chat_id, &key, &stamp, written)).await;
+    }
+}
+
+/// Runs a local file call off the async threads: a folder on a slow or
+/// network drive can take a while to answer.
+async fn local<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    tokio::task::spawn_blocking(f).await.unwrap_or_else(|_| Err("the call on the user's computer stopped unexpectedly".into()))
+}
+
+/// How strict a level is, from the strictest.
+fn strictness(l: Level) -> u8 {
+    match l {
+        Level::Suggest => 0,
+        Level::AskAll => 1,
+        Level::Ask => 2,
+        Level::Auto => 3,
+        Level::Full => 4,
+    }
+}
+
+/// The level a workspace call is decided at, and the server (by place) whose
+/// level that is, where its activity row goes. A copy names its server; a
+/// call in the workspace alone goes by the strictest level among the chat's
+/// servers (the one server of a chat about one). A chat with no server has
+/// no level and no activity log: there listing and reading run by
+/// themselves (a file that may hold secrets asks), and every write asks, as
+/// at Ask.
+async fn ws_level(servers: &[Server], at: Option<usize>) -> Result<(Option<usize>, Level), String> {
+    if let Some(i) = at {
+        return Ok((Some(i), level_now(&servers[i]).await?));
+    }
+    if servers.is_empty() {
+        return Ok((None, Level::Ask));
+    }
+    let mut best: Option<(usize, Level)> = None;
+    for (i, s) in servers.iter().enumerate() {
+        let l = level_now(s).await?;
+        best = match best {
+            Some((_, b)) if strictness(b) <= strictness(l) => best,
+            _ => Some((i, l)),
+        };
+    }
+    Ok(best.map(|(i, l)| (Some(i), l)).unwrap_or((None, Level::Ask)))
+}
+
+/// The gate's answer for a path in the workspace: its rules for a home
+/// folder's files apply there (`workspace::GATE_HOME`), and Windows' Startup
+/// folder runs its files at login.
+fn local_decision(level: Level, base: &str, rel: &str, write: bool) -> Decision {
+    let path = workspace::gate_path(base, rel);
+    let ctx = Ctx { connected: true, posix: true, linux: false, home: workspace::GATE_HOME, written: &[], always_run: &[], files_only: true };
+    let tool = if write { Tool::Write { path: path.clone(), content: String::new() } } else { Tool::Read { path: path.clone(), start_line: 1, max_lines: 1 } };
+    let d = decide_strictest(level, &tool, &[path.as_str()], &[workspace::GATE_HOME], ctx);
+    if write && workspace::runs_at_login(&path) && d == Decision::Allow(How::Auto) {
+        return Decision::Ask { reason: "This file runs at login".into(), red: None };
+    }
+    d
+}
+
+fn stricter(a: Decision, b: Decision) -> Decision {
+    if rank(&b) > rank(&a) {
+        b
+    } else {
+        a
+    }
+}
+
+/// What a denied card says to the model.
+fn denied(note: Option<String>) -> String {
+    // The user's own words, as a message of theirs: without what can't be
+    // seen in them.
+    let note = note.map(|n| shape::strip_tags(&n).trim().to_string()).filter(|n| !n.is_empty());
+    match &note {
+        Some(n) => format!("denied by the user: {}", shape::cut(n, 2000)),
+        None => "denied by the user".to_string(),
+    }
+}
+
+/// One workspace call of a step, from its card to its activity row.
+async fn ws_call(step: &Step<'_>, crew: &mut Crew, id: &str, name: &str, input: &Value, skip_rest: &mut bool) -> CallRecord {
+    let copy = name == workspace::FETCH || name == workspace::SEND;
+    // A copy names its server like any server call; the rest act on this
+    // computer only.
+    let (which, rest) = if copy {
+        let (w, rest) = crew.pick(input);
+        (w.map(Some), rest)
+    } else {
+        (Ok(None), input.clone())
+    };
+    let mut base = record(id, name, if which.is_ok() { &rest } else { input });
+    if crew.multi {
+        base.server = which.as_ref().ok().copied().flatten().map(|i| crew.servers[i].uuid.clone());
+    }
+    let stop_now = *step.stop.borrow();
+    let card = |r: &CallRecord| {
+        (step.emit)(AiEvent::ToolCall {
+            call_id: r.id.clone(),
+            tool: r.tool.clone(),
+            input: r.input.clone(),
+            needs: "none".into(),
+            reason: None,
+            red: None,
+            path: None,
+            preview: None,
+            server: r.server.clone(),
+        })
+    };
+    match (next(&mut crew.ids, id, stop_now, *skip_rest), which) {
+        (Next::Stopped, _) => unrun(base, "stopped", STOPPED),
+        (Next::Skipped, _) => unrun(base, "skipped", SKIPPED),
+        (Next::Repeated, _) => {
+            card(&base);
+            unrun(base, "failed", REPEATED_ID)
+        }
+        (Next::Run, Err(why)) => {
+            card(&base);
+            unrun(base, "failed", &why)
+        }
+        (Next::Run, Ok(at)) => {
+            let mut undo = None;
+            let (r, log_on) = ws_one(step, &mut crew.servers, &mut crew.workspace, at, base, &mut undo).await;
+            let r = match log_on {
+                Some(i) => log_action(&crew.servers[i], r, undo).await,
+                None => r,
+            };
+            if r.state == "denied" {
+                *skip_rest = true;
+            }
+            r
+        }
+    }
+}
+
+/// A server path of a copy, as the server resolved it.
+struct Remote {
+    at: usize,
+    path: String,
+    as_written: String,
+    exists: bool,
+    size: u64,
+    home: String,
+    facts: Facts,
+}
+
+async fn ws_one(step: &Step<'_>, servers: &mut [Server], ws: &mut Option<Workspace>, at: Option<usize>, mut r: CallRecord, undo: &mut Option<Undo>) -> (CallRecord, Option<usize>) {
+    let emit = step.emit;
+    let call_event = |r: &CallRecord, needs: &str, reason: Option<String>, red: Option<String>| {
+        emit(AiEvent::ToolCall { call_id: r.id.clone(), tool: r.tool.clone(), input: r.input.clone(), needs: needs.into(), reason, red, path: r.path.clone(), preview: r.preview.clone(), server: r.server.clone() });
+    };
+    let not_run = |r: CallRecord, state: &str, why: &str| {
+        call_event(&r, "none", None, None);
+        unrun(r, state, why)
+    };
+    let tool = match workspace::parse(&r.tool, &r.input) {
+        Ok(t) => t,
+        Err(e) => return (not_run(r, "failed", &e), None),
+    };
+    let (log_on, level) = match ws_level(servers, at).await {
+        Ok(x) => x,
+        Err(e) => return (not_run(r, "failed", &e), None),
+    };
+    r.level = Some(level.as_str().to_string());
+    if level == Level::Suggest {
+        return (not_run(r, "refused", gate::SUGGEST_ONLY), log_on);
+    }
+    let Some(w) = ws.as_mut() else { return (not_run(r, "refused", workspace::NONE_SHARED), log_on) };
+    let Some(folder) = w.folder.clone() else { return (not_run(r, "refused", workspace::NONE_SHARED), log_on) };
+    // With the folder, where it sits in the user's home folder, for the gate.
+    let (root, base) = match local({
+        let f = folder.clone();
+        move || Ok((workspace::Root::open(&f)?, workspace::place_in_home(&f, crate::ssh_config::home_dir().as_deref())))
+    })
+    .await
+    {
+        Ok((root, base)) => (std::sync::Arc::new(root), base),
+        Err(e) => return (not_run(r, "failed", &e), log_on),
+    };
+    let shown = |rel: &str| workspace::shown(&folder, rel);
+
+    // The server side of a copy: its path resolved, as the file tools do it.
+    let mut remote: Option<Remote> = None;
+    if let (WsTool::Fetch { from: p, .. } | WsTool::Send { to: p, .. }, Some(i)) = (&tool, at) {
+        let server = &mut servers[i];
+        if !server.connected() {
+            return (not_run(r, "refused", gate::NOT_CONNECTED), log_on);
+        }
+        let facts = match server.facts(&step.stop).await {
+            Ok(f) => f,
+            Err(_) if *step.stop.borrow() => return (not_run(r, "stopped", STOPPED), log_on),
+            Err(e) => return (not_run(r, "failed", &e), log_on),
+        };
+        let home = match server.home(&step.stop).await {
+            Ok(h) => h,
+            Err(_) if *step.stop.borrow() => return (not_run(r, "stopped", STOPPED), log_on),
+            Err(e) => return (not_run(r, "failed", &e), log_on),
+        };
+        let abs = tools::absolute(p, &home);
+        let as_written = tools::lexical(p, &home);
+        let found = or_stop(&step.stop, async {
+            let fs = server.fs().await?;
+            let res = fs.resolve(&abs).await?;
+            // What is there must be a regular file (a link, a folder or a
+            // device is refused), and a copy from the server needs one.
+            let st = if res.exists { fs.stat(&res.path).await? } else { None };
+            Ok::<_, String>((res, st))
+        })
+        .await;
+        let (res, st) = match found {
+            None => return (not_run(r, "stopped", STOPPED), log_on),
+            Some(Err(e)) => return (not_run(r, "failed", &e), log_on),
+            Some(Ok(x)) => x,
+        };
+        remote = Some(Remote { at: i, path: res.path, as_written, exists: st.is_some(), size: st.map(|s| s.size).unwrap_or(0), home, facts });
+    }
+
+    // What the call needs before anyone is asked: the paths checked, a
+    // write's diff, a copy's sizes and what it would replace.
+    let mut planned_new: Option<Vec<u8>> = None;
+    let mut expect = workspace::Expect::Any;
+    let mut existed = false;
+    let pre = match &tool {
+        WsTool::List { rel } | WsTool::Read { rel, .. } => {
+            r.path = Some(shown(rel));
+            Ok(())
+        }
+        WsTool::Write { rel, content } => {
+            r.path = Some(shown(rel));
+            let seen = w.stamps.get(rel).cloned();
+            let (root2, rel2) = (root.clone(), rel.clone());
+            let cur = local(move || {
+                let spot = root2.locate(&rel2)?;
+                if spot.is_dir {
+                    return Err("that is a folder".to_string());
+                }
+                if !spot.exists {
+                    return Ok(None);
+                }
+                let seen = seen.ok_or("read the file first")?;
+                let (cur, _) = root2.read_all(&rel2, files::MAX_EDIT).map_err(|e| if e.contains("more than") { "the file is larger than 1 MiB; it can't be replaced with workspace_write".to_string() } else { e })?;
+                if seen.sha256.as_deref() != Some(files::sha256(&cur).as_str()) {
+                    return Err("the file changed since you read it; read it again".to_string());
+                }
+                Ok(Some(cur))
+            })
+            .await;
+            match cur {
+                Err(e) => Err(e),
+                Ok(old) => {
+                    let new = content.clone().into_bytes();
+                    // The model saw a private key as this marker; written
+                    // back, it would stand where the real key was.
+                    let marker = shape::KEY_REMOVED.as_bytes();
+                    let count = |b: &[u8]| b.windows(marker.len()).filter(|x| *x == marker).count();
+                    if count(&new) > old.as_deref().map_or(0, count) {
+                        Err(format!("the new content holds \"{}\", the text that stands in for a private key when a file is read; leave that part out, or ask the user to change it", shape::KEY_REMOVED))
+                    } else {
+                        existed = old.is_some();
+                        expect = match &old {
+                            Some(o) => workspace::Expect::Seen(files::sha256(o)),
+                            None => workspace::Expect::New,
+                        };
+                        r.preview = Some(Preview { old: old.as_ref().map(|o| String::from_utf8_lossy(o).into_owned()), new: content.clone() });
+                        planned_new = Some(new);
+                        Ok(())
+                    }
+                }
+            }
+        }
+        WsTool::Fetch { to, replace, .. } => {
+            r.path = Some(shown(to));
+            let rm = remote.as_ref().expect("a copy has its server side");
+            let (root2, to2, replace) = (root.clone(), to.clone(), *replace);
+            if !rm.exists {
+                Err("no such file on the server".to_string())
+            } else {
+                match local(move || root2.locate(&to2)).await {
+                    Err(e) => Err(e),
+                    Ok(spot) if spot.is_dir => Err("that workspace path is a folder; give the file's name too".to_string()),
+                    Ok(spot) if spot.exists && !replace => Err("a file is already at that path in the workspace; set replace to true to replace it, or pick another name".to_string()),
+                    Ok(spot) => {
+                        existed = spot.exists;
+                        expect = if spot.exists { workspace::Expect::Any } else { workspace::Expect::New };
+                        Ok(())
+                    }
+                }
+            }
+        }
+        WsTool::Send { from, replace, .. } => {
+            let rm = remote.as_ref().expect("a copy has its server side");
+            r.path = Some(rm.path.clone());
+            let (root2, from2) = (root.clone(), from.clone());
+            if rm.exists && !replace {
+                Err("a file is already at that path on the server; set replace to true to replace it, or pick another name".to_string())
+            } else {
+                existed = rm.exists;
+                local(move || root2.file_size(&from2)).await.map(|_| ())
+            }
+        }
+    };
+    if let Err(e) = pre {
+        return (not_run(r, "failed", &e), log_on);
+    }
+
+    // The level again, as it is now, then the gate: each side of a copy by
+    // its own rules, and the stricter answer counts.
+    let level = match ws_level(servers, at).await {
+        Ok((_, l)) => l,
+        Err(e) => return (not_run(r, "failed", &e), log_on),
+    };
+    r.level = Some(level.as_str().to_string());
+    if level == Level::Suggest {
+        return (not_run(r, "refused", gate::SUGGEST_ONLY), log_on);
+    }
+    let remote_decision = |write: bool| -> Option<Decision> {
+        let rm = remote.as_ref()?;
+        let server = &servers[rm.at];
+        let written = server.written.clone();
+        let always: Vec<String> = Vec::new();
+        let ctx = Ctx { connected: true, posix: rm.facts.posix, linux: rm.facts.linux, home: &rm.home, written: &written, always_run: &always, files_only: rm.facts.files_only || server.is_ftp() };
+        let homes = home_forms(&rm.home, &rm.facts);
+        let paths = if rm.as_written.is_empty() || rm.as_written == rm.path { vec![rm.path.as_str()] } else { vec![rm.path.as_str(), rm.as_written.as_str()] };
+        let t = if write { Tool::Write { path: rm.path.clone(), content: String::new() } } else { Tool::Read { path: rm.path.clone(), start_line: 1, max_lines: 1 } };
+        Some(decide_strictest(level, &t, &paths, &homes, ctx))
+    };
+    let decision = match &tool {
+        WsTool::List { .. } => {
+            let ctx = Ctx { connected: true, posix: true, linux: false, home: workspace::GATE_HOME, written: &[], always_run: &[], files_only: true };
+            gate::decide(level, &Call::List, &ctx)
+        }
+        WsTool::Read { rel, .. } => local_decision(level, &base, rel, false),
+        WsTool::Write { rel, .. } => local_decision(level, &base, rel, true),
+        WsTool::Fetch { to, .. } => stricter(remote_decision(false).unwrap_or_else(|| Decision::Refuse(gate::NOT_CONNECTED.into())), local_decision(level, &base, to, true)),
+        WsTool::Send { from, .. } => stricter(local_decision(level, &base, from, false), remote_decision(true).unwrap_or_else(|| Decision::Refuse(gate::NOT_CONNECTED.into()))),
+    };
+    let how = match decision {
+        Decision::Refuse(why) => {
+            call_event(&r, "none", None, None);
+            return (unrun(r, "refused", &why), log_on);
+        }
+        Decision::Allow(how) => {
+            call_event(&r, "none", None, None);
+            if *step.stop.borrow() {
+                return (unrun(r, "stopped", STOPPED), log_on);
+            }
+            how_name(how).to_string()
+        }
+        Decision::Ask { reason, red } => {
+            r.red = red.clone();
+            call_event(&r, "approval", Some(reason), red.clone());
+            match wait_answer(step.run_id, &r.id, &step.stop).await {
+                None => return (unrun(r, "stopped", STOPPED), log_on),
+                Some(Answer::Deny { note }) => return (unrun(r, "denied", &denied(note)), log_on),
+                Some(Answer::Edit { .. }) => return (unrun(r, "failed", "only a command can be changed"), log_on),
+                Some(Answer::Allow { .. }) => {}
+            }
+            // The level may have changed while the card waited.
+            let now = match ws_level(servers, at).await {
+                Ok((_, l)) => l,
+                Err(e) => return (unrun(r, "failed", &e), log_on),
+            };
+            if let Err(why) = after_yes(level, now, false, red.is_some()) {
+                r.level = Some(now.as_str().to_string());
+                return (unrun(r, "refused", why), log_on);
+            }
+            "approved".to_string()
+        }
+    };
+    let asked = how == "approved";
+    r.how = Some(how.clone());
+    emit(AiEvent::ToolRunning { call_id: r.id.clone(), how, command: None });
+
+    let r = match tool {
+        WsTool::List { rel } => {
+            let (root2, shown2) = (root.clone(), shown(&rel));
+            match local(move || root2.list(&rel, &shown2)).await {
+                Ok(text) => {
+                    r.state = "done".into();
+                    r.summary = text.lines().next().unwrap_or("").to_string();
+                    r.result = text;
+                    r
+                }
+                Err(e) => unrun(r, "failed", &e),
+            }
+        }
+        WsTool::Read { rel, start_line, max_lines } => {
+            let (root2, rel2, shown2) = (root.clone(), rel.clone(), shown(&rel));
+            match local(move || root2.read_lines(&rel2, &shown2, start_line, max_lines)).await {
+                Ok((text, stamp)) => {
+                    w.remember(&rel, stamp, false).await;
+                    r.state = "done".into();
+                    r.summary = text.lines().next().unwrap_or("").to_string();
+                    r.result = text;
+                    r
+                }
+                Err(e) => unrun(r, "failed", &e),
+            }
+        }
+        WsTool::Write { rel, .. } => {
+            let new = planned_new.unwrap_or_default();
+            let size = shape::thousands(new.len() as u64);
+            let (root2, rel2, expect2) = (root.clone(), rel.clone(), expect.clone());
+            match local(move || root2.write(&rel2, &new, &expect2)).await {
+                Ok(stamp) => {
+                    w.remember(&rel, stamp, true).await;
+                    let at = shown(&rel);
+                    r.state = "done".into();
+                    r.summary = if existed { format!("Wrote {size} bytes to {at}") } else { format!("Created {at} ({size} bytes)") };
+                    r.result = format!("Wrote {size} bytes to {}", shape::one_line(&at));
+                    r
+                }
+                Err(e) => unrun(r, "failed", &e),
+            }
+        }
+        WsTool::Fetch { to, .. } => {
+            let rm = remote.take().expect("a copy has its server side");
+            let server = &mut servers[rm.at];
+            let mut prog = Progress::new(emit, &r.id);
+            let copied = match or_stop(&step.stop, server.fs()).await {
+                None => Err(CopyEnd::Stopped),
+                Some(Err(e)) => Err(CopyEnd::Failed(e)),
+                Some(Ok(fs)) => fetch(&step.stop, fs, &rm.path, root.clone(), &to, expect.clone(), asked, &mut prog).await,
+            };
+            match copied {
+                Err(CopyEnd::Stopped) => unrun(r, "stopped", STOPPED_COPYING),
+                Err(CopyEnd::Failed(e)) => unrun(r, "failed", &e),
+                Ok((stamp, bytes)) => {
+                    w.remember(&to, stamp, true).await;
+                    let size = files::human(bytes).trim().to_string();
+                    let at = shown(&to);
+                    r.state = "done".into();
+                    r.summary = format!("Copied {size} from {} to {at}", rm.path);
+                    r.result = format!("Copied {size} from {} on the server to {} in the workspace{}", shape::one_line(&rm.path), shape::one_line(&at), if existed { ", replacing the file there" } else { "" });
+                    r
+                }
+            }
+        }
+        WsTool::Send { from, .. } => {
+            let rm = remote.take().expect("a copy has its server side");
+            let server = &mut servers[rm.at];
+            // What it replaces, kept for Undo when it is at most 1 MiB.
+            let old = if rm.exists && rm.size <= files::MAX_EDIT {
+                match or_stop(&step.stop, async { server.fs().await?.read_small(&rm.path).await }).await {
+                    None => return (unrun(r, "stopped", STOPPED), log_on),
+                    Some(Ok((d, _))) => Some(d),
+                    Some(Err(_)) => None,
+                }
+            } else {
+                None
+            };
+            let mut prog = Progress::new(emit, &r.id);
+            let copied = match or_stop(&step.stop, server.fs()).await {
+                None => Err(CopyEnd::Stopped),
+                Some(Err(e)) => Err(CopyEnd::Failed(e)),
+                Some(Ok(fs)) => send(&step.stop, fs, root.clone(), &from, &rm.path, rm.exists, asked, &mut prog).await,
+            };
+            match copied {
+                Err(CopyEnd::Stopped) => unrun(r, "stopped", STOPPED_COPYING),
+                Err(CopyEnd::Failed(e)) => unrun(r, "failed", &e),
+                Ok((stamp, bytes)) => {
+                    let after_sha = stamp.sha256.clone().unwrap_or_default();
+                    remember(server, &rm.path, stamp, true).await;
+                    if !rm.as_written.is_empty() && rm.as_written != rm.path {
+                        remember_unread(server, std::slice::from_ref(&rm.as_written)).await;
+                    }
+                    // A new file can be undone (removed); a replaced one only
+                    // when its old content was kept.
+                    *undo = if !rm.exists || old.is_some() { Some(Undo { path: rm.path.clone(), before: old, after_sha }) } else { None };
+                    let size = files::human(bytes).trim().to_string();
+                    let from_shown = shown(&from);
+                    r.state = "done".into();
+                    r.summary = format!("Copied {size} from {from_shown} to {}", rm.path);
+                    r.result = format!("Copied {size} from {} in the workspace to {} on the server{}", shape::one_line(&from_shown), shape::one_line(&rm.path), if rm.exists { ", replacing the file there" } else { "" });
+                    r
+                }
+            }
+        }
+    };
+    (r, log_on)
+}
+
+/// How long a copy waits for one piece to move before it gives up: a copy
+/// has no time limit, but one where nothing moves has stalled.
+const STALL: Duration = Duration::from_secs(120);
+const STOPPED_COPYING: &str = "stopped by the user while copying; the file at the target was left as it was";
+
+/// How a streamed copy ended without finishing.
+enum CopyEnd {
+    Stopped,
+    Failed(String),
+}
+
+/// One step of a copy, which Stop ends at once and a stall after `STALL`.
+async fn piece<T>(stop: &tokio::sync::watch::Receiver<bool>, f: impl std::future::Future<Output = Result<T, String>>) -> Result<T, CopyEnd> {
+    match or_stop(stop, tokio::time::timeout(STALL, f)).await {
+        None => Err(CopyEnd::Stopped),
+        Some(Err(_)) => Err(CopyEnd::Failed("the copy stalled: nothing moved for two minutes".into())),
+        Some(Ok(Err(e))) => Err(CopyEnd::Failed(e)),
+        Some(Ok(Ok(v))) => Ok(v),
+    }
+}
+
+/// A copy's progress, on its card and in the AI terminal: at most once a
+/// second.
+struct Progress<'a> {
+    emit: &'a (dyn Fn(AiEvent) + Send + Sync),
+    id: String,
+    total: u64,
+    done: u64,
+    last: std::time::Instant,
+}
+
+impl<'a> Progress<'a> {
+    fn new(emit: &'a (dyn Fn(AiEvent) + Send + Sync), id: &str) -> Progress<'a> {
+        Progress { emit, id: id.to_string(), total: 0, done: 0, last: std::time::Instant::now() }
+    }
+
+    fn add(&mut self, n: usize) {
+        self.done += n as u64;
+        if self.last.elapsed() >= Duration::from_secs(1) {
+            self.last = std::time::Instant::now();
+            let text = format!("{} of {}\n", files::human(self.done).trim(), files::human(self.total).trim());
+            (self.emit)(AiEvent::ToolOutput { call_id: self.id.clone(), stream: "out".into(), text });
+        }
+    }
+}
+
+/// Copies the server file `from` (resolved) into the workspace at `to`, in
+/// pieces: into a new file beside the target, which takes its place only
+/// when the whole file is there (`Root::finish`). On Stop or a failure the
+/// new file goes. `moved`: the folders on the way are resolved once more
+/// first (the user took a while to answer). The file's stamp, and how many
+/// bytes came.
+#[allow(clippy::too_many_arguments)]
+async fn fetch(
+    stop: &tokio::sync::watch::Receiver<bool>,
+    fs: &Fs,
+    from: &str,
+    root: std::sync::Arc<workspace::Root>,
+    to: &str,
+    expect: workspace::Expect,
+    moved: bool,
+    prog: &mut Progress<'_>,
+) -> Result<(Stamp, u64), CopyEnd> {
+    use sha2::Digest;
+    use tokio::io::AsyncWriteExt;
+    if moved {
+        piece(stop, unmoved(fs, from)).await?;
+    }
+    let (mut src, total) = piece(stop, fs.open_read(from)).await?;
+    prog.total = total;
+    let begun = local({
+        let (root, to) = (root.clone(), to.to_string());
+        move || root.begin(&to, &expect)
+    })
+    .await;
+    let (pending, file) = match begun {
+        Ok(x) => x,
+        Err(e) => {
+            let _ = tokio::time::timeout(Duration::from_secs(10), fs.close(&mut src)).await;
+            return Err(CopyEnd::Failed(e));
+        }
+    };
+    let mut out = tokio::fs::File::from_std(file);
+    let mut hash = sha2::Sha256::new();
+    let mut buf = vec![0u8; workspace::PIECE];
+    let mut bytes = 0u64;
+    let copied = async {
+        loop {
+            let n = piece(stop, fs.read_piece(&mut src, &mut buf)).await?;
+            if n == 0 {
+                break;
+            }
+            piece(stop, async { out.write_all(&buf[..n]).await.map_err(|e| workspace::io_why(&e)) }).await?;
+            hash.update(&buf[..n]);
+            bytes += n as u64;
+            prog.add(n);
+        }
+        piece(stop, async { out.flush().await.map_err(|e| workspace::io_why(&e)) }).await
+    }
+    .await;
+    let _ = tokio::time::timeout(Duration::from_secs(10), fs.close(&mut src)).await;
+    if let Err(end) = copied {
+        drop(out);
+        let _ = local(move || {
+            pending.abort();
+            Ok(())
+        })
+        .await;
+        return Err(end);
+    }
+    let file = out.into_std().await;
+    let sha = hex::encode(hash.finalize());
+    let stamp = local(move || root.finish(pending, file, sha)).await.map_err(CopyEnd::Failed)?;
+    Ok((stamp, bytes))
+}
+
+/// Copies the workspace file `from` to the server at `to` (resolved), in
+/// pieces from the open local file: into a new file beside the target,
+/// which takes its place only when the whole file is there
+/// (`Fs::put_in_place`); until then a file it replaces stays whole. On Stop
+/// or a failure the new file is removed, if the server still answers.
+/// `existed`: a file was at `to` when the call was checked. The new file's
+/// stamp, and how many bytes went.
+#[allow(clippy::too_many_arguments)]
+async fn send(
+    stop: &tokio::sync::watch::Receiver<bool>,
+    fs: &Fs,
+    root: std::sync::Arc<workspace::Root>,
+    from: &str,
+    to: &str,
+    existed: bool,
+    moved: bool,
+    prog: &mut Progress<'_>,
+) -> Result<(Stamp, u64), CopyEnd> {
+    use sha2::Digest;
+    use tokio::io::AsyncReadExt;
+    let (file, total) = local({
+        let from = from.to_string();
+        move || root.open_read(&from)
+    })
+    .await
+    .map_err(CopyEnd::Failed)?;
+    prog.total = total;
+    if moved {
+        piece(stop, unmoved(fs, to)).await?;
+    }
+    let mut src = tokio::fs::File::from_std(file);
+    let mode = if existed { fs.mode(to).await } else { None };
+    let (tmp, mut dst) = piece(stop, fs.create_beside(to)).await?;
+    let mut hash = sha2::Sha256::new();
+    let mut buf = vec![0u8; workspace::PIECE];
+    let mut bytes = 0u64;
+    let copied = async {
+        loop {
+            let n = piece(stop, async { src.read(&mut buf).await.map_err(|e| workspace::io_why(&e)) }).await?;
+            if n == 0 {
+                break;
+            }
+            piece(stop, fs.write_piece(&mut dst, &buf[..n])).await?;
+            hash.update(&buf[..n]);
+            bytes += n as u64;
+            prog.add(n);
+        }
+        piece(stop, fs.close(&mut dst)).await?;
+        // The last look before it takes the target's place.
+        piece(stop, async {
+            unmoved(fs, to).await?;
+            match (fs.stat(to).await?, existed) {
+                (Some(_), false) => Err(files::APPEARED.to_string()),
+                (None, true) => Err("the file on the server is gone; list its folder again".to_string()),
+                _ => Ok(()),
+            }
+        })
+        .await
+    }
+    .await;
+    let placed = match copied {
+        Ok(()) => fs.put_in_place(&tmp, to, existed, mode).await.map_err(CopyEnd::Failed),
+        Err(end) => Err(end),
+    };
+    if let Err(end) = placed {
+        let quick = Duration::from_secs(10);
+        let _ = tokio::time::timeout(quick, fs.close(&mut dst)).await;
+        let _ = tokio::time::timeout(quick, fs.remove(&tmp)).await;
+        return Err(end);
+    }
+    let st = fs.stat(to).await.ok().flatten();
+    let stamp = Stamp { size: st.as_ref().map_or(bytes, |s| s.size), mtime: st.and_then(|s| s.mtime), sha256: Some(hex::encode(hash.finalize())) };
+    Ok((stamp, bytes))
 }
 
 /// After the user's yes to a card decided at `decided`, with the server at

@@ -1,6 +1,6 @@
 import { memo, useCallback, useDeferredValue, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
-  ChevronDown, FileEdit, FilePlus, FileText, FolderOpen, History, Loader2, MessageSquare, RefreshCw, Search, Server, Terminal, Trash2, Undo2, Wrench, X,
+  ChevronDown, Download, FileEdit, FilePlus, FileText, FolderOpen, History, Loader2, MessageSquare, RefreshCw, Search, Server, Terminal, Trash2, Undo2, Upload, Wrench, X,
   type LucideIcon,
 } from "lucide-react";
 import { useConfirm } from "../../ui/confirm";
@@ -34,6 +34,12 @@ const TOOLS: Record<string, { label: string; Icon: LucideIcon }> = {
   read_file: { label: "Read file", Icon: FileText },
   write_file: { label: "Write file", Icon: FilePlus },
   edit_file: { label: "Edit file", Icon: FileEdit },
+  // The workspace folder on this computer.
+  workspace_list: { label: "List workspace folder", Icon: FolderOpen },
+  workspace_read: { label: "Read workspace file", Icon: FileText },
+  workspace_write: { label: "Write workspace file", Icon: FilePlus },
+  copy_to_workspace: { label: "Copy to workspace", Icon: Download },
+  copy_from_workspace: { label: "Copy to server", Icon: Upload },
   // Only an outside agent's (the agent gateway).
   server_facts: { label: "Server facts", Icon: Server },
   delete_file: { label: "Delete file", Icon: Trash2 },

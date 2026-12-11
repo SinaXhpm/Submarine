@@ -246,6 +246,8 @@ export interface ChatView {
   draft: string | null;
   /** The activity entries of this chat whose change was undone. */
   undone: number[];
+  /** The folder on this computer the chat may use as its workspace (desktop only). */
+  workspace: string | null;
 }
 
 export interface ContextUse {
@@ -427,6 +429,11 @@ export const ai = {
    * server, or a plain one, becomes a chat with several.
    */
   setChatServers: (chatId: number, servers: ServerPick[]) => invoke<ChatView>("ai_chat_servers", { chatId, servers: servers.map(pick) }),
+  /**
+   * Sets the folder on this computer a chat may use as its workspace, or
+   * none. The first folder adds the workspace tools to the chat.
+   */
+  setChatWorkspace: (chatId: number, folder: string | null) => invoke<ChatView>("ai_chat_workspace", { chatId, folder }),
   lastChat: (serverUuid: string) => invoke<number | null>("ai_last_chat", { serverUuid }),
   loadChat: (chatId: number) => invoke<ChatView>("ai_chat_load", { chatId }),
   setChatSettings: (chatId: number, settings: ChatSettings) => invoke<ChatSettings>("ai_chat_settings", { chatId, settings }),

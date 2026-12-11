@@ -235,7 +235,14 @@ const callMarkdown = (c: CallRecord, where: string): string => {
     const f = fenceFor(cmd);
     return `Command${on} (${end}):\n\n${f}sh\n${cmd}\n${f}`;
   }
-  const verb: Record<string, string> = { list_directory: "Listed", read_file: "Read", write_file: "Wrote", edit_file: "Edited" };
+  if (c.tool === "copy_to_workspace" || c.tool === "copy_from_workspace") {
+    const [a, b] = c.tool === "copy_to_workspace" ? ["the server", "the workspace"] : ["the workspace", "the server"];
+    return `Copied${on} from ${a}: \`${String(c.input.from ?? "")}\` to ${b}: \`${c.path || String(c.input.to ?? "")}\` (${end})`;
+  }
+  const verb: Record<string, string> = {
+    list_directory: "Listed", read_file: "Read", write_file: "Wrote", edit_file: "Edited",
+    workspace_list: "Listed in the workspace", workspace_read: "Read in the workspace", workspace_write: "Wrote in the workspace",
+  };
   return `${verb[c.tool] ?? c.tool}${on}: \`${c.path || String(c.input.path ?? "")}\` (${end})`;
 };
 
@@ -699,6 +706,24 @@ export const ChatPanel = ({
     }
   };
 
+  /** Sets the chat's workspace folder on this computer, or takes it away
+   *  (`pick` false). The folder comes from the system's folder picker. */
+  const setWorkspace = async (pick: boolean) => {
+    setError(null);
+    try {
+      let folder: string | null = null;
+      if (pick) {
+        folder = await invoke<string | null>("pick_local_directory");
+        if (!folder) return;
+      }
+      const v = await ai.setChatWorkspace(chatId, folder);
+      if (alive.current) setView(v);
+      onChanged();
+    } catch (e) {
+      if (alive.current) setError(errText(e));
+    }
+  };
+
   const change = async (patch: Partial<ChatSettings>) => {
     if (!settings) return;
     try {
@@ -1004,6 +1029,24 @@ export const ChatPanel = ({
                   </div>
                 )}
               </div>
+              {/* A folder on this computer for the chat: desktop only. */}
+              {!IS_MOBILE && (
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5 pt-1 border-t border-white/5">
+                  <span className="text-[11px] font-semibold text-zinc-500">Workspace folder</span>
+                  {view.workspace ? (
+                    <>
+                      <span className="flex-1 min-w-[8rem] truncate font-mono text-[11.5px] text-zinc-300" dir="ltr" title={view.workspace}>{view.workspace}</span>
+                      <button type="button" disabled={running} onClick={() => void setWorkspace(true)} className="h-10 sm:h-7 px-2 rounded-lg text-[11.5px] border border-white/10 text-zinc-300 hover:bg-white/5 disabled:opacity-40">Change</button>
+                      <button type="button" disabled={running} onClick={() => void setWorkspace(false)} className="h-10 sm:h-7 px-2 rounded-lg text-[11.5px] border border-white/10 text-zinc-300 hover:bg-white/5 disabled:opacity-40">Remove</button>
+                    </>
+                  ) : (
+                    <button type="button" disabled={running} onClick={() => void setWorkspace(true)} className="h-10 sm:h-7 px-2 rounded-lg text-[11.5px] border border-white/10 text-zinc-300 hover:bg-white/5 disabled:opacity-40">Choose a folder</button>
+                  )}
+                  <p className="basis-full text-[10.5px] text-zinc-500 leading-snug">
+                    A folder on this computer the assistant can list, read and write; in a chat with servers it can also copy files between the folder and a server. There, writes and copies follow the server's permission level; in a chat without a server, every write asks first. The provider gets the folder's name and the files the assistant reads, nothing else from this computer.
+                  </p>
+                </div>
+              )}
               {drawerExtra}
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 pt-1 border-t border-white/5">
                 <p className="flex-1 min-w-[12rem] text-[10.5px] text-zinc-500 leading-snug">A new model or provider re-reads the whole chat without the provider's cache, so the next message costs more.</p>
