@@ -602,8 +602,17 @@ async fn answer(
             Some(act::Crew::many(live, gone))
         }
         (None, Some(uuid), false) => Some(act::Crew::one(act::Server::new(app, uuid.clone(), session_id.clone(), chat_id, generation, facts).await?)),
+        // A chat with no server whose tools are the workspace folder's.
+        (None, None, false) => Some(act::Crew::local()),
         _ => None,
     };
+    // The folder on this computer the chat may use, when its tools have the
+    // workspace ones: as it is when the run starts.
+    if let Some(c) = crew.as_mut() {
+        if super::workspace::in_list(&tools) {
+            c.set_workspace(act::Workspace::load(chat_id, generation).await?);
+        }
+    }
     // A chat with several servers and none now sends no tools: it can't use
     // them. Its tool list itself stays as it was made. One whose history holds
     // a call sends them anyway: providers refuse such a history without them
@@ -785,6 +794,9 @@ async fn answer(
                 if let Some(note) = super::level_note_due(s, chat_id, uuid, sid.as_deref())? {
                     turn.blocks.push(canon::Block::Text { text: note });
                 }
+            }
+            if let Some(note) = super::workspace_note_due(s, chat_id)? {
+                turn.blocks.push(canon::Block::Text { text: note });
             }
             let entries = canon::render(&turn, target);
             let seq = s.append_turn(chat_id, &turn, None, None, &json!({"results": true}))?;

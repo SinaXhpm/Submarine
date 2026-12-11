@@ -50,6 +50,11 @@ const lineFor = (tool: string, input: Record<string, unknown>, path: string | nu
     case "read_file": return `read ${p}`;
     case "write_file": return `write ${p}`;
     case "edit_file": return `edit ${p}`;
+    case "workspace_list": return `list (this computer) ${p}`;
+    case "workspace_read": return `read (this computer) ${p}`;
+    case "workspace_write": return `write (this computer) ${p}`;
+    case "copy_to_workspace": return `copy ${exactLine(typeof input.from === "string" ? input.from : "")} -> (this computer) ${p}`;
+    case "copy_from_workspace": return `copy (this computer) ${exactLine(typeof input.from === "string" ? input.from : "")} -> ${p}`;
     default: return exactLine(tool);
   }
 };

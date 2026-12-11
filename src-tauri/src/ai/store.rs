@@ -34,7 +34,7 @@ pub const MAX_IMAGE: usize = 64 * 1024 * 1024;
 const NEAR_FULL: usize = 48 * 1024 * 1024;
 
 /// The `meta` keys kept per chat, each followed by the chat's id.
-const CHAT_META: [&str; 6] = ["level_told:", "strip_thinking:", "context:", "draft:", "note_tag:", "servers_told:"];
+const CHAT_META: [&str; 8] = ["level_told:", "strip_thinking:", "context:", "draft:", "note_tag:", "servers_told:", "workspace:", "workspace_told:"];
 
 /// The most servers one chat works with.
 pub const MAX_CHAT_SERVERS: usize = 12;
@@ -562,6 +562,20 @@ impl Store {
         Ok(())
     }
 
+    /// A chat's tool list from now on (the workspace tools added to it), and
+    /// its system prompt when `system` is given (a chat with no server that
+    /// gains the workspace folder).
+    pub fn set_chat_tools(&mut self, chat_id: i64, system: Option<&str>, tools: &Value) -> Result<(), String> {
+        match system {
+            Some(p) => self
+                .conn
+                .execute("UPDATE chats SET tools_json = ?2, system_prompt = ?3, updated_at = ?4 WHERE id = ?1", params![chat_id, tools.to_string(), p, now()])
+                .map_err(db_err)?,
+            None => self.conn.execute("UPDATE chats SET tools_json = ?2, updated_at = ?3 WHERE id = ?1", params![chat_id, tools.to_string(), now()]).map_err(db_err)?,
+        };
+        Ok(())
+    }
+
     /// The servers each chat has now, by chat: for the chat list.
     fn member_tags(&self) -> Result<HashMap<i64, Vec<ServerTag>>, String> {
         let mut st = self.conn.prepare("SELECT chat_id, server_uuid, label FROM chat_servers WHERE removed = 0 ORDER BY chat_id, pos").map_err(db_err)?;
@@ -779,6 +793,7 @@ impl Store {
         let facts_sent = facts.as_deref().is_some_and(|f| chat.system_prompt.contains(f));
         let context = self.meta(&format!("context:{id}"))?.and_then(|v| serde_json::from_str(&v).ok());
         let draft = self.meta(&format!("draft:{id}"))?;
+        let workspace = self.meta(&format!("workspace:{id}"))?;
         let mut st = self.conn.prepare("SELECT id FROM actions WHERE chat_id = ?1 AND undone = 1").map_err(db_err)?;
         let undone = st.query_map([id], |r| r.get(0)).map_err(db_err)?.collect::<Result<Vec<i64>, _>>().map_err(db_err)?;
         let servers = self
@@ -800,6 +815,7 @@ impl Store {
             context,
             draft,
             undone,
+            workspace,
         })
     }
 
@@ -1451,6 +1467,9 @@ pub struct ChatView {
     pub draft: Option<String>,
     /// The activity entries of this chat whose change was undone.
     pub undone: Vec<i64>,
+    /// The folder on this device the chat may use (desktop only), as the
+    /// user picked it.
+    pub workspace: Option<String>,
 }
 
 pub struct TurnRow {

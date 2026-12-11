@@ -16,7 +16,7 @@ pub const MAX_ENTRIES: usize = 500;
 /// What one read returns at most.
 const MAX_READ: usize = 256 * 1024;
 /// How far a read goes to reach the lines asked for.
-const MAX_SCAN: u64 = 8 * 1024 * 1024;
+pub(super) const MAX_SCAN: u64 = 8 * 1024 * 1024;
 /// A NUL byte in this much of the start makes a file binary.
 const BINARY_PROBE: usize = 8 * 1024;
 /// Edits, diffs and Undo work on files up to this size.
@@ -442,50 +442,10 @@ impl Fs {
     pub async fn read_lines(&self, path: &str, start: u64, max: u64) -> Result<(String, Stamp), String> {
         let before = self.stat(path).await?.ok_or("no such file or folder")?;
         let data = self.read_start(path, MAX_SCAN).await?;
-        if data[..data.len().min(BINARY_PROBE)].contains(&0) {
-            return Err("not a text file".into());
-        }
         let whole = (data.len() as u64) >= before.size && (data.len() as u64) < MAX_SCAN;
-        if data.iter().filter(|b| **b == b'\n').count() > MAX_LINES {
-            return Err("the file has more lines than can be paged through here; use sed -n, grep or tail through run_command".into());
-        }
-        let text = String::from_utf8_lossy(&data);
-        let all: Vec<&str> = text.split_inclusive('\n').collect();
-        let total = all.len() as u64;
-        if start > total.max(1) {
-            if whole {
-                return Err(format!("the file has {total} lines; start_line {start} is past its end"));
-            }
-            return Err("that line is more than 8 MiB into the file; use sed -n, grep or tail through run_command".into());
-        }
-        let keys = key_lines(&all);
-        let first = start.saturating_sub(1) as usize;
-        let mut body = String::new();
-        let mut last = start.saturating_sub(1);
-        for (k, line) in all.iter().enumerate().skip(first).take(max as usize) {
-            if body.len() + line.len() > MAX_READ {
-                // Not even the first line fits: said, not shown as "no lines",
-                // which reads as an empty file. No stamp: nothing was read.
-                if k == first {
-                    let size = super::shape::thousands(line.len() as u64);
-                    return Err(format!("line {start} alone is {size} bytes, more than a read shows; read parts of it with cut -c or head -c through run_command"));
-                }
-                break;
-            }
-            push_shown(&mut body, &all, &keys, k, k == first);
-            last += 1;
-        }
-        let of = if whole { format!("of {total}") } else { "of more (the file is larger than 8 MiB)".into() };
-        let lines = if last >= start { format!("lines {start}–{last} {of}") } else { "no lines".into() };
-        // The path on one line, whatever its name holds: a line break in it
-        // would start a line of its own right under the header. The body
-        // loses only its hidden Tag characters (a way to hide instructions
-        // for the model), as command output does. Not shape::clean: it turns
-        // CRLF into LF, which would break edit_file matching.
-        let shown = super::shape::one_line(path);
-        let header = format!("{shown} · {} bytes · {lines}", super::shape::thousands(before.size));
+        let text = page(&data, before.size, whole, path, start, max, false)?;
         let stamp = Stamp { size: before.size, mtime: before.mtime, sha256: whole.then(|| sha256(&data)) };
-        Ok((format!("{header}\n{}", super::shape::strip_tags(&body)), stamp))
+        Ok((text, stamp))
     }
 
     /// The whole content of a file of at most `MAX_EDIT` bytes, with its stamp.
@@ -540,6 +500,99 @@ impl Fs {
     pub async fn remove(&self, path: &str) -> Result<(), String> {
         self.sftp.remove_file(path).await.map_err(|e| self.failed(e))
     }
+
+    // --- copies, in pieces (the workspace folder's copy tools) ---------------
+
+    /// Opens the regular file at `path` (resolved) for a copy, read in
+    /// pieces, with its size.
+    pub async fn open_read(&self, path: &str) -> Result<(OpenFile, u64), String> {
+        let st = self.stat(path).await?.ok_or("no such file or folder")?;
+        let f = self.open_file(path, OpenFlags::READ).await.map_err(|e| self.failed(e))?;
+        Ok((f, st.size))
+    }
+
+    /// A new file beside `path` for a copy to be written into, hidden and
+    /// with a random part in its name. Made with EXCLUDE: never a file that
+    /// is there, nor a link. `put_in_place` gives it `path`'s place.
+    pub async fn create_beside(&self, path: &str) -> Result<(String, OpenFile), String> {
+        let tmp = beside(path, "tmp");
+        let flags = OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::TRUNCATE;
+        let f = self.open_file(&tmp, flags).await.map_err(|e| self.failed(e))?;
+        Ok((tmp, f))
+    }
+
+    /// Up to `buf.len()` bytes of a copy; 0 at the end.
+    pub async fn read_piece(&self, f: &mut OpenFile, buf: &mut [u8]) -> Result<usize, String> {
+        f.read(buf).await.map_err(|e| self.io_failed(e))
+    }
+
+    pub async fn write_piece(&self, f: &mut OpenFile, data: &[u8]) -> Result<(), String> {
+        f.write_all(data).await.map_err(|e| self.io_failed(e))
+    }
+
+    /// Closes a copy's file, and waits for the server to say so.
+    pub async fn close(&self, f: &mut OpenFile) -> Result<(), String> {
+        f.shutdown().await.map_err(|e| self.io_failed(e))
+    }
+
+    /// The permission bits of the file at `path`, when the server says them.
+    pub async fn mode(&self, path: &str) -> Option<u32> {
+        self.sftp.symlink_metadata(path).await.ok()?.permissions.map(|p| p & 0o7777)
+    }
+
+    /// Gives `tmp`, a finished copy (`create_beside`), the place of `path`.
+    /// A new file: renamed there, refused if a file turned up there
+    /// meanwhile. One that replaces a file: SFTP's rename doesn't replace,
+    /// so the old file is first renamed aside, the copy takes its place, and
+    /// the old one is removed; if the copy can't take its place, the old one
+    /// goes back. `mode`: the replaced file's permissions, given to the copy
+    /// first (the owner can't be kept: the copy is the login user's). The
+    /// old file is never cut short: until the end it is whole, in its place
+    /// or aside.
+    pub async fn put_in_place(&self, tmp: &str, path: &str, existed: bool, mode: Option<u32>) -> Result<(), String> {
+        if let Some(m) = mode {
+            let attrs = FileAttributes { permissions: Some(m), ..FileAttributes::empty() };
+            let _ = self.sftp.set_metadata(tmp, attrs).await;
+        }
+        if !existed {
+            return match self.sftp.rename(tmp, path).await {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    let e = self.failed(e);
+                    if !self.stuck() && self.sftp.symlink_metadata(path).await.is_ok() {
+                        Err(APPEARED.into())
+                    } else {
+                        Err(e)
+                    }
+                }
+            };
+        }
+        let aside = beside(path, "old");
+        if let Err(e) = self.sftp.rename(path, &aside).await {
+            return Err(format!("the old file couldn't be moved aside: {}", self.failed(e)));
+        }
+        if let Err(e) = self.sftp.rename(tmp, path).await {
+            let e = self.failed(e);
+            let back = !self.stuck() && self.sftp.rename(&aside, path).await.is_ok();
+            return Err(if back { e } else { format!("{e}; the old file is kept as {}", super::shape::one_line(&aside)) });
+        }
+        let _ = self.sftp.remove_file(&aside).await;
+        Ok(())
+    }
+}
+
+/// A file a copy reads or writes in pieces.
+pub type OpenFile = russh_sftp::client::fs::File;
+
+/// A hidden name beside `path` for a copy's own files: `.name.submarine-
+/// <random>.<what>`.
+pub fn beside(path: &str, what: &str) -> String {
+    let trimmed = path.trim_end_matches('/');
+    let (dir, name) = match trimmed.rfind('/') {
+        Some(i) => (&trimmed[..i], &trimmed[i + 1..]),
+        None => ("", trimmed),
+    };
+    format!("{dir}/.{name}.submarine-{}.{what}", super::prompt::new_tag())
 }
 
 impl Look for Fs {
@@ -564,6 +617,60 @@ impl Look for Fs {
             Err(_) => Ok(Seen::Other),
         }
     }
+}
+
+/// Lines `start..start+max` of a text file's first bytes (`data`, at most
+/// `MAX_SCAN`), with the header the model gets: what `read_file` sends, and
+/// a read in the workspace folder (`local`, whose hints name no
+/// run_command). `size`: the file's whole size; `whole`: `data` is all of it.
+pub(super) fn page(data: &[u8], size: u64, whole: bool, path: &str, start: u64, max: u64, local: bool) -> Result<String, String> {
+    let (more, part) = if local {
+        ("read it in parts with start_line", "read the start of that line some other way, or ask the user")
+    } else {
+        ("use sed -n, grep or tail through run_command", "read parts of it with cut -c or head -c through run_command")
+    };
+    if data[..data.len().min(BINARY_PROBE)].contains(&0) {
+        return Err("not a text file".into());
+    }
+    if data.iter().filter(|b| **b == b'\n').count() > MAX_LINES {
+        return Err(if local { "the file has more lines than can be paged through here".to_string() } else { format!("the file has more lines than can be paged through here; {more}") });
+    }
+    let text = String::from_utf8_lossy(data);
+    let all: Vec<&str> = text.split_inclusive('\n').collect();
+    let total = all.len() as u64;
+    if start > total.max(1) {
+        if whole {
+            return Err(format!("the file has {total} lines; start_line {start} is past its end"));
+        }
+        return Err(if local { "that line is more than 8 MiB into the file, past what a read reaches".to_string() } else { format!("that line is more than 8 MiB into the file; {more}") });
+    }
+    let keys = key_lines(&all);
+    let first = start.saturating_sub(1) as usize;
+    let mut body = String::new();
+    let mut last = start.saturating_sub(1);
+    for (k, line) in all.iter().enumerate().skip(first).take(max as usize) {
+        if body.len() + line.len() > MAX_READ {
+            // Not even the first line fits: said, not shown as "no lines",
+            // which reads as an empty file. No stamp: nothing was read.
+            if k == first {
+                let size = super::shape::thousands(line.len() as u64);
+                return Err(format!("line {start} alone is {size} bytes, more than a read shows; {part}"));
+            }
+            break;
+        }
+        push_shown(&mut body, &all, &keys, k, k == first);
+        last += 1;
+    }
+    let of = if whole { format!("of {total}") } else { "of more (the file is larger than 8 MiB)".into() };
+    let lines = if last >= start { format!("lines {start}–{last} {of}") } else { "no lines".into() };
+    // The path on one line, whatever its name holds: a line break in it
+    // would start a line of its own right under the header. The body
+    // loses only its hidden Tag characters (a way to hide instructions
+    // for the model), as command output does. Not shape::clean: it turns
+    // CRLF into LF, which would break edit_file matching.
+    let shown = super::shape::one_line(path);
+    let header = format!("{shown} · {} bytes · {lines}", super::shape::thousands(size));
+    Ok(format!("{header}\n{}", super::shape::strip_tags(&body)))
 }
 
 /// Which lines of a file belong to a private key, which `read_file` shows
@@ -735,7 +842,7 @@ fn without_tags(text: &str) -> (String, Vec<usize>) {
     (bare, back)
 }
 
-fn human(n: u64) -> String {
+pub(super) fn human(n: u64) -> String {
     const U: [&str; 5] = ["B", "K", "M", "G", "T"];
     let mut v = n as f64;
     let mut i = 0;
@@ -751,7 +858,7 @@ fn human(n: u64) -> String {
 }
 
 /// A Unix time as `2026-11-03 21:14` (UTC).
-fn date(t: i64) -> String {
+pub(super) fn date(t: i64) -> String {
     let days = t.div_euclid(86_400);
     let secs = t.rem_euclid(86_400);
     // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
