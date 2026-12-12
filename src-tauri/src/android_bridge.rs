@@ -49,10 +49,10 @@ struct SaveFileResult {
     name: Option<String>,
 }
 
-/// Export `src` (a vault, still encrypted) as `file_name` wherever the user
-/// picks. The copy is staged in cache/export/, the only folder the plugin
-/// reads from, and removed again whatever happens. Returns the saved
-/// document's name, or None if the user cancelled.
+/// Export `src` (a vault, still encrypted, or the Library's commands) as
+/// `file_name` wherever the user picks. The copy is staged in cache/export/, the
+/// only folder the plugin reads from, and removed again whatever happens. Returns
+/// the saved document's name, or None if the user cancelled.
 pub async fn save_export(app: &AppHandle, src: &Path, file_name: &str) -> Result<Option<String>, String> {
     let dir = app
         .path()

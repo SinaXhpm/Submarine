@@ -1,11 +1,13 @@
-import { Fragment, useState, useEffect, useRef, type ReactNode } from "react";
+import { Fragment, useState, useEffect, useMemo, useRef, type ReactNode } from "react";
 import { parseCommandScope, scopeMatches, scopeToJson, serverScopeIds } from "../util/commandScope";
 import { invoke } from "@tauri-apps/api/core";
-import { Play, Plus, RefreshCw, Search, X, Terminal, StickyNote, ClipboardCopy, ChevronDown, ChevronRight, Pencil, Check, Server, Lock, Tag, FileCode2 } from "lucide-react";
+import { Play, Plus, RefreshCw, Search, X, Terminal, StickyNote, ClipboardCopy, ChevronDown, ChevronRight, Pencil, Check, Server, Lock, Folder, FileCode2 } from "lucide-react";
 import { useConfirm } from "../ui/confirm";
 import { writeToTerminal } from "../util/pasteText";
 import SecretTextarea from "./SecretTextarea";
-import { splitTags, tagKey, tagsProblem } from "../util/commandTags";
+import { splitTags, tagsProblem } from "../util/commandTags";
+import { commandFolders, inFolder } from "../util/commandFolders";
+import { useShowMore } from "../hooks/useShowMore";
 import { serverRowChanged } from "../util/serverJson";
 import { useT } from "../i18n";
 import { copyText } from "../util/clipboard";
@@ -62,10 +64,11 @@ export const CmdsPanel = ({ activeTab, onClose, headerActions, serverId, serverN
   const [commands, setCommands] = useState<CommandItem[]>([]);
   const [notes, setNotes] = useState<NoteItem[]>([]);
   const [searchQuery, setSearchQuery] = useState("");
-  // Visible filters for the commands list: one tag at a time, and/or
-  // secrets only. Typing a tag in the search box already matches it, but
-  // the chips make filtering discoverable without knowing the tag names.
-  const [selectedTag, setSelectedTag] = useState<string | null>(null);
+  // Visible filters for the commands list: one folder at a time (a folder is a
+  // tag, util/commandFolders; its key), and/or secrets only. Typing a tag in
+  // the search box already matches it, but the chips make filtering
+  // discoverable without knowing the names.
+  const [folder, setFolder] = useState<string | null>(null);
   const [secretsOnly, setSecretsOnly] = useState(false);
   // Scope for a command being added from this panel: this server (the
   // session's server, so it lands under "For this server") or all servers.
@@ -290,7 +293,8 @@ export const CmdsPanel = ({ activeTab, onClose, headerActions, serverId, serverN
   // panel has one) so it lands under "For this server" once saved.
   const beginAddCommand = () => {
     setNewScope(scopeIds?.server ? "this" : "all");
-    setEdit({ kind: "command", id: null, title: "", body: "", is_secret: false, tags: "" });
+    // Into the folder whose chip is on.
+    setEdit({ kind: "command", id: null, title: "", body: "", is_secret: false, tags: here?.path ?? "" });
   };
 
   // Persist one command draft: add when id is null, edit otherwise. For a
@@ -364,7 +368,7 @@ export const CmdsPanel = ({ activeTab, onClose, headerActions, serverId, serverN
       }
       // Something was just created: clear the search and filters so it
       // is visible in the list instead of hidden behind them.
-      if (isNew) { setSearchQuery(""); setSelectedTag(null); setSecretsOnly(false); }
+      if (isNew) { setSearchQuery(""); setFolder(null); setSecretsOnly(false); }
       setEdit(null);
       fetchAll();
     } catch (e) {
@@ -390,35 +394,31 @@ export const CmdsPanel = ({ activeTab, onClose, headerActions, serverId, serverN
   };
 
   const q = searchQuery.toLowerCase();
-  // Distinct tags across all loaded commands, for the filter chips below.
-  // Each command's tags are unique (normalize_command_tags), but two
-  // commands can spell one tag differently ("Docker", "docker"): one chip.
-  const allTags = splitTags(commands.map((c) => c.tags || "").join(","))
-    .sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
+  // The folders for the filter chips below: the open one after the ones it is
+  // in, then the ones inside it. One that is gone (its tag was renamed away)
+  // filters nothing, and neither does "Secrets" without a secret left: an empty
+  // list would have no way back.
+  const tree = useMemo(() => commandFolders(commands), [commands]);
+  const here = folder !== null && tree.byKey.has(folder) ? tree.byKey.get(folder)! : null;
+  const chain = here ? here.key.split("/").map((_, i, parts) => tree.byKey.get(parts.slice(0, i + 1).join("/"))!) : [];
+  const inside = here ? here.children : tree.folders;
   const hasSecrets = commands.some((c) => !!c.is_secret);
-  // A filter whose chip is gone (its tag was renamed away, or the last
-  // secret was unmarked) would leave an empty list with no way back.
-  // Clear it as soon as the chip row no longer carries it.
-  useEffect(() => {
-    if (selectedTag && !allTags.includes(selectedTag)) setSelectedTag(null);
-    if (secretsOnly && !hasSecrets) setSecretsOnly(false);
-    // allTags is rebuilt every render, so this runs often; the guards
-    // above only fire when a filter is actually stale.
-  }, [allTags, hasSecrets, selectedTag, secretsOnly]);
+  const onlySecrets = secretsOnly && hasSecrets;
   // Commands for this server first (#22), then those for every server; the
   // ones for other servers aren't shown. A session that isn't a saved server
   // (quick connect) shows those for every server.
   const matching = commands.filter((c) => {
     const matchesQuery = c.title.toLowerCase().includes(q) || c.content.toLowerCase().includes(q) || (c.tags || "").toLowerCase().includes(q);
-    const matchesTag = !selectedTag || splitTags(c.tags).some((tag) => tagKey(tag) === tagKey(selectedTag));
-    const matchesSecret = !secretsOnly || !!c.is_secret;
-    return matchesQuery && matchesTag && matchesSecret;
+    const matchesFolder = !here || inFolder(c.tags, here.key);
+    const matchesSecret = !onlySecrets || !!c.is_secret;
+    return matchesQuery && matchesFolder && matchesSecret;
   });
   const forThisServer = matching.filter((c) => {
     const s = parseCommandScope(c.scope);
     return !!s && !!scopeIds && scopeMatches(s, scopeIds);
   });
   const filteredCommands = [...forThisServer, ...matching.filter((c) => !parseCommandScope(c.scope))];
+  const [commandsShown, commandsEndRef] = useShowMore(`${here?.key ?? ""}\n${onlySecrets}\n${q}`, filteredCommands.length);
   const headingAt = (i: number) =>
     forThisServer.length === 0 ? null : i === 0 ? t("For this server") : i === forThisServer.length ? t("All servers") : null;
   const filteredNotes = notes.filter(
@@ -490,6 +490,7 @@ export const CmdsPanel = ({ activeTab, onClose, headerActions, serverId, serverN
           value={target.tags}
           onChange={(e) => setEdit({ ...target, tags: e.target.value })}
           placeholder={t("Tags (comma separated)")}
+          title={t("Each tag is a folder in the Library. Use / for a folder inside another: WordPress/Plugins")}
           className="flex-1 min-w-0 h-10 sm:h-7 px-2 bg-black/40 border border-white/10 rounded text-[11px] text-white placeholder-zinc-600 focus:outline-none focus:border-primary/50"
         />
       </div>
@@ -696,40 +697,45 @@ export const CmdsPanel = ({ activeTab, onClose, headerActions, serverId, serverN
             />
           </div>
           {/* Filter chips — commands tab only. "All" clears both filters;
-              "Secrets" shows only secret commands; a tag chip shows only
-              commands carrying that tag. The tag and secrets filters
-              combine (a tagged secret shows under both). */}
-          {tab === "commands" && (allTags.length > 0 || hasSecrets) && (
-            <div className="flex gap-1.5 mt-2 overflow-x-auto no-scrollbar">
+              "Secrets" shows only secret commands; a folder's chip shows only
+              the commands in it, and then the folders inside it have chips
+              too. A click on the open one goes back up. The two filters
+              combine (a secret in a folder shows under both). */}
+          {tab === "commands" && (tree.folders.length > 0 || hasSecrets) && (
+            <div className="flex gap-1.5 mt-2 overflow-x-auto no-scrollbar" data-command-folders>
               <button
                 type="button"
-                aria-pressed={!selectedTag && !secretsOnly}
-                onClick={() => { setSelectedTag(null); setSecretsOnly(false); }}
-                className={`shrink-0 h-6 px-2.5 rounded-full border text-[10px] font-bold transition-all ${!selectedTag && !secretsOnly ? "bg-primary/15 text-primary border-primary/40" : "bg-white/5 border-white/10 text-zinc-400 hover:text-white"}`}
+                aria-pressed={!here && !onlySecrets}
+                onClick={() => { setFolder(null); setSecretsOnly(false); }}
+                className={`shrink-0 h-6 px-2.5 rounded-full border text-[10px] font-bold transition-all ${!here && !onlySecrets ? "bg-primary/15 text-primary border-primary/40" : "bg-white/5 border-white/10 text-zinc-400 hover:text-white"}`}
               >
                 {t("All")}
               </button>
               {hasSecrets && (
                 <button
                   type="button"
-                  aria-pressed={secretsOnly}
-                  onClick={() => setSecretsOnly((s) => !s)}
-                  className={`shrink-0 h-6 px-2.5 rounded-full border text-[10px] font-bold transition-all flex items-center gap-1 ${secretsOnly ? "bg-amber-500/15 text-amber-300 border-amber-500/40" : "bg-white/5 border-white/10 text-zinc-400 hover:text-white"}`}
+                  aria-pressed={onlySecrets}
+                  onClick={() => setSecretsOnly(!onlySecrets)}
+                  className={`shrink-0 h-6 px-2.5 rounded-full border text-[10px] font-bold transition-all flex items-center gap-1 ${onlySecrets ? "bg-amber-500/15 text-amber-300 border-amber-500/40" : "bg-white/5 border-white/10 text-zinc-400 hover:text-white"}`}
                 >
                   <Lock size={10} /> {t("Secrets")}
                 </button>
               )}
-              {allTags.map((tag) => (
-                <button
-                  key={tag}
-                  type="button"
-                  aria-pressed={selectedTag === tag}
-                  onClick={() => setSelectedTag((prev) => (prev === tag ? null : tag))}
-                  className={`shrink-0 h-6 px-2.5 rounded-full border text-[10px] font-bold transition-all flex items-center gap-1 ${selectedTag === tag ? "bg-primary/15 text-primary border-primary/40" : "bg-white/5 border-white/10 text-zinc-400 hover:text-white"}`}
-                >
-                  <Tag size={10} /> {tag}
-                </button>
-              ))}
+              {[...chain, ...inside].map((f, i) => {
+                const open = i < chain.length;
+                return (
+                  <button
+                    key={f.key}
+                    type="button"
+                    title={f.path}
+                    aria-pressed={open}
+                    onClick={() => setFolder(f !== here ? f.key : chain[chain.length - 2]?.key ?? null)}
+                    className={`shrink-0 h-6 px-2.5 rounded-full border text-[10px] font-bold transition-all flex items-center gap-1 ${open ? "bg-primary/15 text-primary border-primary/40" : "bg-white/5 border-white/10 text-zinc-400 hover:text-white"}`}
+                  >
+                    <Folder size={10} /> {f.name} <span className="font-medium opacity-60">{f.count}</span>
+                  </button>
+                );
+              })}
             </div>
           )}
         </div>
@@ -796,7 +802,7 @@ export const CmdsPanel = ({ activeTab, onClose, headerActions, serverId, serverN
               </div>
             )}
             {filteredCommands.length > 0 ? (
-            filteredCommands.map((c, i) => {
+            filteredCommands.slice(0, commandsShown).map((c, i) => {
               // Narrowed to the command being edited (or null): the editor
               // reads is_secret/tags, which only the command variant has.
               const cmdEdit = edit?.kind === "command" && edit.id === c.id ? edit : null;
@@ -829,7 +835,7 @@ export const CmdsPanel = ({ activeTab, onClose, headerActions, serverId, serverN
                             <div className="mt-1.5 flex flex-wrap gap-1">
                               {splitTags(c.tags).map((tag) => (
                                 <span key={tag} className="inline-flex items-center gap-0.5 h-4 px-1.5 rounded-full bg-white/5 border border-white/10 text-[9px] font-semibold text-zinc-400">
-                                  <Tag size={8} /> {tag}
+                                  <Folder size={8} /> {tag}
                                 </span>
                               ))}
                             </div>
@@ -876,10 +882,11 @@ export const CmdsPanel = ({ activeTab, onClose, headerActions, serverId, serverN
               <Terminal size={32} className="opacity-20 mb-2" />
               <span className="text-xs font-bold text-zinc-500">{t("No commands found")}</span>
               <p className="text-[10px] mt-1 text-zinc-600 max-w-[200px]">
-                {searchQuery || selectedTag || secretsOnly ? t("No matches for your search or filters.") : t("Save commands in the main app to surface them here.")}
+                {searchQuery || here || onlySecrets ? t("No matches for your search or filters.") : t("Save commands in the main app to surface them here.")}
               </p>
             </div>
             )}
+            <div ref={commandsEndRef} aria-hidden />
           </>
         ) : (
           <>
