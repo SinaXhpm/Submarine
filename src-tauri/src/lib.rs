@@ -1031,7 +1031,7 @@ const ENTITIES: &[EntitySpec] = &[
     EntitySpec { table: "credentials", cols: &["name", "auth_type", "username", "password", "edited_by"], fks: &[Fk { key: "key_uuid", col: "key_id", ref_table: "ssh_keys", required: false }] },
     EntitySpec {
         table: "servers",
-        cols: &["name", "host", "port", "username", "password", "proxy_type", "proxy_host", "proxy_port", "tunnels", "auth_type", "autostart", "auto_open", "mirrors", "color", "notes", "run_on_connect", "run_on_connect_every", "protocol", "serial", "position", "edited_by"],
+        cols: &["name", "host", "port", "username", "password", "proxy_type", "proxy_host", "proxy_port", "tunnels", "auth_type", "autostart", "auto_open", "mirrors", "color", "notes", "run_on_connect", "run_on_connect_every", "protocol", "serial", "start_dir", "position", "edited_by"],
         fks: &[
             Fk { key: "credential_uuid", col: "credential_id", ref_table: "credentials", required: false },
             Fk { key: "folder_uuid", col: "folder_id", ref_table: "folders", required: false },
@@ -1552,6 +1552,8 @@ fn apply_entity(conn: &Connection, key: &[u8; 32], spec: &EntitySpec, rec: &Sync
     // And for a serial port's line settings (#451): a peer from before them
     // would otherwise clear them whenever it edits the node.
     let preserve_local_serial = spec.table == "servers" && !obj.contains_key("serial");
+    // And for the folder a server's files open in (#463).
+    let preserve_local_start_dir = spec.table == "servers" && !obj.contains_key("start_dir");
     // The same for a command's `scope` (#22): a peer from before it would
     // otherwise turn a command for some servers into one for all of them.
     let preserve_local_scope = spec.table == "commands" && !obj.contains_key("scope");
@@ -1651,6 +1653,8 @@ fn apply_entity(conn: &Connection, key: &[u8; 32], spec: &EntitySpec, rec: &Sync
                 format!("auto_open={}.auto_open", spec.table)
             } else if c.as_str() == "serial" && preserve_local_serial {
                 format!("serial={}.serial", spec.table)
+            } else if c.as_str() == "start_dir" && preserve_local_start_dir {
+                format!("start_dir={}.start_dir", spec.table)
             } else if c.as_str() == "scope" && preserve_local_scope {
                 format!("scope={}.scope", spec.table)
             } else if c.as_str() == "is_secret" && preserve_local_secret {
@@ -4346,7 +4350,7 @@ mod sync_engine_tests {
             "CREATE TABLE folders(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, parent_id INTEGER, color TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
              CREATE TABLE ssh_keys(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, public_key TEXT, private_key TEXT, passphrase TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
              CREATE TABLE credentials(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, auth_type TEXT, username TEXT, password TEXT, key_id INTEGER, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT{});
-             CREATE TABLE servers(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, host TEXT, port INTEGER, username TEXT, password TEXT, credential_id INTEGER, folder_id INTEGER, proxy_type TEXT, proxy_host TEXT, proxy_port INTEGER, tunnels TEXT, auth_type TEXT, key_id INTEGER, autostart INTEGER, auto_open INTEGER, mirrors TEXT, color TEXT, notes TEXT, run_on_connect TEXT, run_on_connect_every INTEGER, jump_host_id INTEGER, protocol TEXT, serial TEXT, position INTEGER NOT NULL DEFAULT 0, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT{});
+             CREATE TABLE servers(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, host TEXT, port INTEGER, username TEXT, password TEXT, credential_id INTEGER, folder_id INTEGER, proxy_type TEXT, proxy_host TEXT, proxy_port INTEGER, tunnels TEXT, auth_type TEXT, key_id INTEGER, autostart INTEGER, auto_open INTEGER, mirrors TEXT, color TEXT, notes TEXT, run_on_connect TEXT, run_on_connect_every INTEGER, jump_host_id INTEGER, protocol TEXT, serial TEXT, start_dir TEXT, position INTEGER NOT NULL DEFAULT 0, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT{});
              CREATE TABLE commands(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, content TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT, scope TEXT, is_secret INTEGER, tags TEXT);
              CREATE TABLE notes(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, body TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
              CREATE TABLE scripts(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, body TEXT, keep_going INTEGER, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
@@ -5025,6 +5029,48 @@ mod sync_engine_tests {
         }
         let _ = apply_remote_records(&b, &KEY, &recs, &hb);
         assert_eq!(got(&b, "web"), Some(0), "the bad record didn't land");
+    }
+
+    // The folder a server's files open in (#463) syncs, a peer from before it
+    // (no key) editing the server doesn't clear it, and one that has it can.
+    #[test]
+    fn the_start_folder_syncs_and_an_older_peers_edit_keeps_it() {
+        let (a, _ha) = device("A");
+        a.execute("INSERT INTO servers(name, host, port, start_dir) VALUES('web', 'h', 22, '/srv/www')", []).unwrap();
+        let (b, hb) = device("B");
+        apply_remote_records(&b, &KEY, &collect_local_records(&a, &KEY, "").unwrap(), &hb).unwrap();
+        let got = |c: &Connection| -> Option<String> { c.query_row("SELECT start_dir FROM servers", [], |r| r.get(0)).unwrap() };
+        assert_eq!(got(&b).as_deref(), Some("/srv/www"), "it syncs");
+
+        let edited = |rec: &SyncRecord, stamp: u64, edit: &dyn Fn(&mut serde_json::Map<String, serde_json::Value>)| {
+            let mut obj: serde_json::Value = serde_json::from_slice(&decrypt_entity(rec.blob.as_deref().unwrap(), &KEY).unwrap()).unwrap();
+            edit(obj.as_object_mut().unwrap());
+            SyncRecord { updated_at: ahead(stamp), blob: Some(encrypt_entity(&serde_json::to_vec(&obj).unwrap(), &KEY).unwrap()), ..rec.clone() }
+        };
+        let recs = collect_local_records(&a, &KEY, "").unwrap();
+        let older = edited(live(&recs, "servers"), 60_000, &|o| {
+            assert!(o.remove("start_dir").is_some(), "a current peer always sends the key");
+            o.insert("host".into(), "h2".into());
+        });
+        apply_remote_records(&b, &KEY, &[older], &hb).unwrap();
+        let host: String = b.query_row("SELECT host FROM servers", [], |r| r.get(0)).unwrap();
+        assert_eq!((host.as_str(), got(&b).as_deref()), ("h2", Some("/srv/www")), "the edit applies, the folder stays");
+
+        let cleared = edited(live(&recs, "servers"), 120_000, &|o| {
+            o.insert("start_dir".into(), serde_json::Value::Null);
+        });
+        apply_remote_records(&b, &KEY, &[cleared], &hb).unwrap();
+        assert_eq!(got(&b), None, "none from a current peer is none");
+    }
+
+    #[test]
+    fn a_start_folder_is_kept_trimmed_and_refused_with_control_characters() {
+        let ok = |d: &str| normalize_start_dir(Some(d)).unwrap();
+        assert_eq!(ok("  /var/www  ").as_deref(), Some("/var/www"));
+        assert_eq!(ok("~/my site").as_deref(), Some("~/my site"));
+        assert_eq!((ok(""), ok("   "), normalize_start_dir(None).unwrap()), (None, None, None));
+        assert!(normalize_start_dir(Some("/a\r\nDELE b")).is_err());
+        assert!(normalize_start_dir(Some(&"a".repeat(5000))).is_err());
     }
 
     // A serial port's line settings (#451) sync, and a peer from before them
@@ -8005,6 +8051,10 @@ async fn setup_master_db_inner(
             // anything else (and the defaults, 9600 8N1). Synced; nullable so
             // a record from an older peer still lands.
             "ALTER TABLE servers ADD COLUMN serial TEXT",
+            // The folder the remote file pane opens in (#463), NULL for the one
+            // it was last in. Synced; nullable so a record from an older peer
+            // still lands.
+            "ALTER TABLE servers ADD COLUMN start_dir TEXT",
         ] {
             if let Err(e) = conn.execute(stmt, []) {
                 let s = e.to_string();
@@ -8051,7 +8101,7 @@ async fn setup_master_db_inner(
             "CREATE TABLE folders (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, parent_id INTEGER, color TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
              CREATE TABLE ssh_keys (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, public_key TEXT, private_key TEXT, passphrase TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
              CREATE TABLE credentials (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, auth_type TEXT, username TEXT, password TEXT, key_id INTEGER, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT, FOREIGN KEY(key_id) REFERENCES ssh_keys(id));
-             CREATE TABLE servers (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, host TEXT, port INTEGER, username TEXT, password TEXT, credential_id INTEGER, folder_id INTEGER, proxy_type TEXT DEFAULT 'none', proxy_host TEXT, proxy_port INTEGER, tunnels TEXT, auth_type TEXT DEFAULT 'vault', key_id INTEGER, autostart INTEGER NOT NULL DEFAULT 0, mirrors TEXT NOT NULL DEFAULT '[]', color TEXT, notes TEXT NOT NULL DEFAULT '', run_on_connect TEXT NOT NULL DEFAULT '', run_on_connect_every INTEGER, jump_host_id INTEGER, protocol TEXT, position INTEGER NOT NULL DEFAULT 0, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT, auto_open INTEGER, serial TEXT, FOREIGN KEY(folder_id) REFERENCES folders(id));
+             CREATE TABLE servers (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, host TEXT, port INTEGER, username TEXT, password TEXT, credential_id INTEGER, folder_id INTEGER, proxy_type TEXT DEFAULT 'none', proxy_host TEXT, proxy_port INTEGER, tunnels TEXT, auth_type TEXT DEFAULT 'vault', key_id INTEGER, autostart INTEGER NOT NULL DEFAULT 0, mirrors TEXT NOT NULL DEFAULT '[]', color TEXT, notes TEXT NOT NULL DEFAULT '', run_on_connect TEXT NOT NULL DEFAULT '', run_on_connect_every INTEGER, jump_host_id INTEGER, protocol TEXT, position INTEGER NOT NULL DEFAULT 0, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT, auto_open INTEGER, serial TEXT, start_dir TEXT, FOREIGN KEY(folder_id) REFERENCES folders(id));
              CREATE TABLE commands (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, content TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT, scope TEXT, is_secret INTEGER, tags TEXT);
              CREATE TABLE notes (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, body TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
              CREATE TABLE scripts (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, body TEXT, keep_going INTEGER, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
@@ -9316,9 +9366,6 @@ async fn set_server_notes(state: tauri::State<'_, DbState>, id: i32, notes: Stri
 /// own command (like set_server_notes) so it doesn't have to be threaded
 /// through add_server / edit_server's positional parameter lists. `every`
 /// left out keeps what the server has.
-/// "At startup: Open the tab" (`auto_open`): the server's tab opens, not
-/// connected, when the profile is unlocked. Its own write, like the
-/// on-connect commands, so add_server and edit_server keep their arguments.
 /// A serial port's line settings (#451): its own write, like auto_open. The
 /// settings are checked (serial::Settings) and kept as JSON; the defaults
 /// are kept as NULL, as every other node has them.
@@ -9340,6 +9387,42 @@ async fn set_server_serial(state: tauri::State<'_, DbState>, id: i32, value: ser
     Ok(())
 }
 
+/// The folder a server's files open in, as kept in `servers.start_dir`: `None`
+/// for none (the file pane opens where it was last). A full path, or one that
+/// starts at the login's home folder (`~/www`, `www`).
+fn normalize_start_dir(dir: Option<&str>) -> Result<Option<String>, String> {
+    let Some(dir) = dir.map(str::trim).filter(|d| !d.is_empty()) else {
+        return Ok(None);
+    };
+    if dir.len() > 4096 || dir.chars().any(char::is_control) {
+        return Err("[INPUT] BAD_START_FOLDER".into());
+    }
+    Ok(Some(dir.to_string()))
+}
+
+/// Where a server's files open (#463, `normalize_start_dir`): its own write,
+/// like the on-connect commands. The folder on this computer isn't synced: the
+/// page keeps it (src/util/startFolders.ts).
+#[tauri::command]
+async fn set_server_start_dir(state: tauri::State<'_, DbState>, id: i32, value: Option<String>, persist: Option<bool>) -> Result<(), String> {
+    let dir = normalize_start_dir(value.as_deref())?;
+    let conn_guard = state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
+    let conn = conn_guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
+    // Written only when it changes: every write stamps the server for sync.
+    let changed = conn.execute(
+        "UPDATE servers SET start_dir=?1 WHERE id=?2 AND start_dir IS NOT ?1",
+        rusqlite::params![dir, id],
+    ).map_err(|e| format!("[DATABASE] SERVER_START_FOLDER_FAILED: {}", e))?;
+    drop(conn_guard);
+    if changed > 0 {
+        save_unless_batched(&state, persist)?;
+    }
+    Ok(())
+}
+
+/// "At startup: Open the tab" (`auto_open`): the server's tab opens, not
+/// connected, when the profile is unlocked. Its own write, like the
+/// on-connect commands, so add_server and edit_server keep their arguments.
 #[tauri::command]
 async fn set_server_auto_open(state: tauri::State<'_, DbState>, id: i32, value: bool, persist: Option<bool>) -> Result<(), String> {
     let conn_guard = state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
@@ -9590,8 +9673,8 @@ async fn clone_server(state: tauri::State<'_, DbState>, id: i32) -> Result<i64, 
     let conn_guard = state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
     let conn = conn_guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
     let affected = conn.execute(
-        "INSERT INTO servers (name, host, port, username, password, credential_id, folder_id, proxy_type, proxy_host, proxy_port, tunnels, auth_type, key_id, autostart, mirrors, color, notes, run_on_connect, run_on_connect_every, jump_host_id, protocol, serial)
-         SELECT name || ' (copy)', host, port, username, password, credential_id, folder_id, proxy_type, proxy_host, proxy_port, tunnels, auth_type, key_id, 0, mirrors, color, notes, run_on_connect, run_on_connect_every, jump_host_id, protocol, serial
+        "INSERT INTO servers (name, host, port, username, password, credential_id, folder_id, proxy_type, proxy_host, proxy_port, tunnels, auth_type, key_id, autostart, mirrors, color, notes, run_on_connect, run_on_connect_every, jump_host_id, protocol, serial, start_dir)
+         SELECT name || ' (copy)', host, port, username, password, credential_id, folder_id, proxy_type, proxy_host, proxy_port, tunnels, auth_type, key_id, 0, mirrors, color, notes, run_on_connect, run_on_connect_every, jump_host_id, protocol, serial, start_dir
          FROM servers WHERE id = ?1",
         rusqlite::params![id],
     ).map_err(|e| format!("[DATABASE] SERVER_CLONE_FAILED: {}", e))?;
@@ -9661,7 +9744,7 @@ async fn get_servers(state: tauri::State<'_, DbState>) -> Result<Vec<serde_json:
     // ORDER BY (position, id): `position` is the manual drag-to-reorder rank
     // (default 0 for never-reordered rows), and id breaks ties so the order is
     // stable and, before any reorder, identical to the old rowid order.
-    let mut stmt = conn.prepare("SELECT id, name, host, port, username, password, credential_id, folder_id, proxy_type, proxy_host, proxy_port, tunnels, auth_type, key_id, autostart, mirrors, color, notes, run_on_connect, jump_host_id, updated_at, edited_by, position, uuid, protocol, run_on_connect_every, auto_open, serial FROM servers ORDER BY position, id")
+    let mut stmt = conn.prepare("SELECT id, name, host, port, username, password, credential_id, folder_id, proxy_type, proxy_host, proxy_port, tunnels, auth_type, key_id, autostart, mirrors, color, notes, run_on_connect, jump_host_id, updated_at, edited_by, position, uuid, protocol, run_on_connect_every, auto_open, serial, start_dir FROM servers ORDER BY position, id")
         .map_err(|e| format!("[DATABASE] PREPARE_FAILED: {}", e))?;
 
     let rows = stmt.query_map([], |row| {
@@ -9694,6 +9777,9 @@ async fn get_servers(state: tauri::State<'_, DbState>) -> Result<Vec<serde_json:
             // A serial port's line settings (#451), each part checked; the
             // defaults (9600 8N1) for any other node.
             "serial": serial::Settings::parse(row.get::<_, Option<String>>(27)?.as_deref()),
+            // Where its files open (#463), empty for the folder used last. A
+            // synced row can hold any text: what the form wouldn't take is none.
+            "start_dir": normalize_start_dir(row.get::<_, Option<String>>(28)?.as_deref()).ok().flatten().unwrap_or_default(),
             "jump_host_id": row.get::<_, Option<i32>>(19)?,
             // Attribution: HLC stamp (encodes last-edit time) + who last edited.
             "updated_at": row.get::<_, Option<String>>(20)?,
@@ -28922,7 +29008,7 @@ pub fn run() {
             accept_share, import_shared_profile, restore_personal_profile, share_set_role, share_revoke, share_leave, share_delete,
             profile_share_status, stop_sharing, profile_sync_stats, share_key_state, accept_share_key, share_replace_key, held_deletions_list, resolve_held_deletions, cloud_resume_profile, profile_copies, restore_profile_copy, folder_copy_status, folder_copy_choose, folder_copy_stop, folder_copy_now,
             set_editor_label,
-            add_server, save_quick_connect_node, edit_server, delete_server, add_mirror_to_server, get_servers, allow_held, get_ssh_keys, set_server_color, set_folder_color, set_server_notes, set_server_run_on_connect, set_server_auto_open, set_server_serial, set_server_jump_host, set_server_protocol, network_cards, get_server_network_card, set_server_network_card, reorder_servers, clone_server, reveal_server_password, reveal_credential_password, reveal_ssh_key,
+            add_server, save_quick_connect_node, edit_server, delete_server, add_mirror_to_server, get_servers, allow_held, get_ssh_keys, set_server_color, set_folder_color, set_server_notes, set_server_run_on_connect, set_server_auto_open, set_server_serial, set_server_start_dir, set_server_jump_host, set_server_protocol, network_cards, get_server_network_card, set_server_network_card, reorder_servers, clone_server, reveal_server_password, reveal_credential_password, reveal_ssh_key,
             get_credentials, generate_ssh_key,
             add_folder, rename_folder, delete_folder, get_folders, move_folder, move_server_to_folder,
             add_command, edit_command, set_command_scope, set_command_secret_tags, delete_command, get_commands,

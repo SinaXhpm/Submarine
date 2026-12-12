@@ -210,7 +210,7 @@ Most SSH clients feel like they were built a decade ago and never updated. Subma
 - **Archive** a selection and **extract** zip or tar files, in both panes
 - **Live edit** — double-click a remote file to open it in your editor; saves upload back automatically
 - **Overwrite confirmation** for uploads and downloads, with "apply to all" for batches
-- Per-pane filter with `*` and `?` wildcards, folder **bookmarks per server**, an **Owner** column, a path bar with clickable parts, chmod / chown (permissions grid)
+- Per-pane filter with `*` and `?` wildcards, folder **bookmarks per server**, a **start folder** for each side in the server's settings (or the folder you used last), columns you can drag wider or narrower, an **Owner** column, a path bar with clickable parts, chmod / chown (permissions grid)
 - **Root mode through sudo** for file operations
 - **Works on servers without SFTP** (OpenWrt's Dropbear, an sshd without the SFTP subsystem): file access runs over ordinary shell commands, and the pane says "Shell"
 

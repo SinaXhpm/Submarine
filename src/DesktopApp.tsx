@@ -23,6 +23,7 @@ import { useConfirm, useTextPrompt } from "./ui/confirm";
 import { useSlideOverFocus } from "./ui/slideOverFocus";
 import { RenameInput } from "./ui/renameInput";
 import { forgetServerBookmarks } from "./util/sftpBookmarks";
+import { forgetStartFolderHere, readStartFolderHere, writeStartFolderHere } from "./util/startFolders";
 import { SHOW_RECENT_KEY, forgetAllRecent, readPinned, readRecent, readShowRecent, withPin, withRecent, writePinned, writeRecent, type RecentServer } from "./util/recentServers";
 import { SHOW_THIS_PC_KEY, listLocalShells, localShellLabel, readShowThisPc, type LocalShell } from "./util/localShells";
 import { useIsNarrow } from "./hooks/useViewport";
@@ -124,7 +125,7 @@ const SESSION_STATUS: Record<string, string> = {
 // `openOnly`: opened when the profile was unlocked, without connecting (the
 // server's "At startup: Open the tab"); the tab waits for Connect
 // (hooks/useWaitToConnect).
-type Session = { id: string; serverId: number; serverName: string; serverUuid?: string | null; protocol?: ServerProtocol; mirrors?: string; runOnConnect?: string; runOnConnectEvery?: boolean; runOnConnectHeld?: boolean; quickAuth?: QuickAuth | null; openOnly?: boolean; local?: LocalTab };
+type Session = { id: string; serverId: number; serverName: string; serverUuid?: string | null; protocol?: ServerProtocol; mirrors?: string; startDir?: string; runOnConnect?: string; runOnConnectEvery?: boolean; runOnConnectHeld?: boolean; quickAuth?: QuickAuth | null; openOnly?: boolean; local?: LocalTab };
 // A tab with a shell on this computer (#442, LocalSessionView): no server behind it.
 type LocalTab = { id: string; name: string; kind: string };
 
@@ -139,6 +140,8 @@ function sessionOf(server: any): Session {
     // MirrorsPanel can pre-populate "Saved on this node" without
     // another round-trip to the backend.
     mirrors: server.mirrors,
+    // Where its files open the first time in the tab (#463).
+    startDir: server.start_dir || "",
     serverUuid: server.uuid ?? null,
     // Commands to auto-run once on the first terminal (see SessionView).
     runOnConnect: server.run_on_connect || "",
@@ -495,6 +498,10 @@ function DesktopApp() {
     autostart: false,
     autoOpen: false,
     mirrors: [] as { local: string, remote: string, soft_delete: boolean, excludes: string[], includes: string[], direction: string, conflict_resolution: string }[],
+    // The folders its files open in (#463): on the server, synced with it, and
+    // on this computer, this device's own (util/startFolders).
+    startDir: "" as string,
+    startDirHere: "" as string,
     color: null as string | null,
     // Free-form per-node description / runbook text. Lives on the server row
     // in the encrypted vault. Empty string by default — the textarea in the
@@ -1161,6 +1168,7 @@ function DesktopApp() {
       forgetSessionKeep(s.uuid);
       forgetServerLogChoice(s.uuid);
       forgetVncOptions(s.uuid);
+      forgetStartFolderHere(s.uuid);
     }
   };
 
@@ -1760,6 +1768,8 @@ function DesktopApp() {
       autostart: !!server.autostart,
       autoOpen: !!server.auto_open,
       mirrors: parseObjectList(server.mirrors).map(normalizeMirror),
+      startDir: server.start_dir || "",
+      startDirHere: readStartFolderHere(server.uuid),
       color: server.color ?? null,
       notes: server.notes || "",
       runOnConnect: server.run_on_connect || "",
@@ -4359,6 +4369,13 @@ function DesktopApp() {
             } catch (e) {
               addLog(`SAVE_SERIAL_FAILED: ${e}`, "error");
             }
+            // Where its files open (#463): an SSH or FTP server's.
+            const hasFiles = !isRdp && !isTelnet && !isVnc && !isSerial;
+            try {
+              await invoke("set_server_start_dir", { id: savedId, value: hasFiles ? newNode.startDir || null : null, persist: false });
+            } catch (e) {
+              addLog(`SAVE_START_FOLDER_FAILED: ${e}`, "error");
+            }
             await invoke("persist_vault");
             // An RDP server's options are this device's own, kept by its sync
             // id (a new server has one once it's saved).
@@ -4384,6 +4401,15 @@ function DesktopApp() {
                 addLog(`SAVE_SESSION_KEEP_FAILED: ${e}`, "error");
               }
             }
+            // Where its files open on this computer: the same, this device's own.
+            if (hasFiles && !IS_MOBILE) {
+              try {
+                const uuid = (await invoke<any[]>("get_servers")).find((s) => s.id === savedId)?.uuid;
+                if (uuid) writeStartFolderHere(uuid, newNode.startDirHere || "");
+              } catch (e) {
+                addLog(`SAVE_START_FOLDER_FAILED: ${e}`, "error");
+              }
+            }
             // An SSH or telnet server's session log: the same, this device's own.
             if (!isRdp && !isVnc && !ftpServer) {
               try {
@@ -4407,11 +4433,13 @@ function DesktopApp() {
             refreshServers();
             bumpSync();
             // A tab open on this server shows its new name (Edit server is in
-            // the tab's own menu). A tab given a name of its own keeps it.
+            // the tab's own menu). A tab given a name of its own keeps it. Its
+            // files, when they haven't opened yet, open where the server says now.
             if (newNode.id) {
               const name = newNode.name;
-              setSessions(prev => prev.some(s => s.serverId === savedId && s.serverName !== name)
-                ? prev.map(s => (s.serverId === savedId ? { ...s, serverName: name } : s))
+              const startDir = hasFiles ? (newNode.startDir || "").trim() : "";
+              setSessions(prev => prev.some(s => s.serverId === savedId && (s.serverName !== name || (s.startDir || "") !== startDir))
+                ? prev.map(s => (s.serverId === savedId ? { ...s, serverName: name, startDir } : s))
                 : prev);
               // And a tab in a window of its own, there.
               for (const d of Object.values(detachedRef.current)) {
