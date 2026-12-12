@@ -1170,8 +1170,9 @@ fn json_to_sql(v: Option<&serde_json::Value>) -> Box<dyn rusqlite::types::ToSql>
 }
 
 /// Serialize every synced entity + tombstone changed since `since` (empty = all)
-/// into encrypted records. FK ints are translated to the referenced row's uuid
-/// via SQL subqueries so the payload is portable across devices.
+/// into encrypted records, one per uuid. FK ints are translated to the
+/// referenced row's uuid via SQL subqueries so the payload is portable across
+/// devices.
 fn collect_local_records(conn: &Connection, key: &[u8; 32], since: &str) -> Result<Vec<SyncRecord>, String> {
     let mut out = Vec::new();
     for spec in ENTITIES {
@@ -1205,8 +1206,16 @@ fn collect_local_records(conn: &Connection, key: &[u8; 32], since: &str) -> Resu
     let rows = stmt
         .query_map([since], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))
         .map_err(|e| format!("[SYNC] SER_TOMB_QUERY: {e}"))?;
+    // A row can come back under the uuid its deletion has: a server's monitoring
+    // turned on again, an edit made elsewhere after the deletion. The deletion
+    // is then over, and only the row goes out.
+    let live: std::collections::HashMap<String, String> =
+        out.iter().map(|r| (r.uuid.clone(), r.updated_at.clone())).collect();
     for row in rows {
         let (uuid, entity_type, updated_at) = row.map_err(|e| format!("[SYNC] SER_TOMB_ROW: {e}"))?;
+        if live.get(&uuid).is_some_and(|row_at| *row_at > updated_at) {
+            continue;
+        }
         out.push(SyncRecord { uuid, entity_type, updated_at, deleted: true, blob: None });
     }
     Ok(out)
@@ -2452,6 +2461,63 @@ struct ProfileSyncStats {
     diff: Option<SyncDiff>,
 }
 
+/// What is left to sync, for the Profile panel: `local` is everything this
+/// device holds, `server` everything the cloud does. Only what a sync would
+/// move counts. What every sync passes by would be a number nothing clears,
+/// and the panel takes that for records this device can't read: it offers to
+/// replace the cloud copy.
+fn sync_diff(
+    local: &[SyncRecord],
+    server: &[SyncRecord],
+    held: &std::collections::HashMap<String, String>,
+    viewer: bool,
+    server_names: &std::collections::HashMap<String, String>,
+) -> SyncDiff {
+    use std::collections::{HashMap, HashSet};
+    // Without the key's escrow, and the types only a newer version knows.
+    fn by_uuid(records: &[SyncRecord]) -> HashMap<&str, &SyncRecord> {
+        records
+            .iter()
+            .filter(|r| SYNCED_TABLES.contains(&r.entity_type.as_str()))
+            .map(|r| (r.uuid.as_str(), r))
+            .collect()
+    }
+    let (local, server) = (by_uuid(local), by_uuid(server));
+    let mut diff = SyncDiff { in_sync: 0, needs_push: 0, needs_pull: 0, out_of_sync_nodes: Vec::new() };
+    let uuids: HashSet<&str> = local.keys().chain(server.keys()).copied().collect();
+    for uuid in uuids {
+        let (here, there) = (local.get(uuid), server.get(uuid));
+        let here_at = here.map_or("", |r| r.updated_at.as_str());
+        let there_at = there.map_or("", |r| r.updated_at.as_str());
+        if here_at == there_at {
+            diff.in_sync += 1;
+            continue;
+        }
+        if here_at > there_at {
+            // A viewer's changes stay on this device (`sync_round`).
+            if viewer {
+                continue;
+            }
+            diff.needs_push += 1;
+        } else {
+            // Deleted before this device had it: there is nothing to delete
+            // here, and the merge doesn't note it (`apply_tombstone`).
+            let never_here = here.is_none() && there.is_some_and(|r| r.deleted);
+            // Here already, waiting for the user's OK (approvals.rs).
+            let waits = held.get(uuid).is_some_and(|at| at.as_str() >= there_at);
+            if never_here || waits {
+                continue;
+            }
+            diff.needs_pull += 1;
+        }
+        let is_server = here.or(there).is_some_and(|r| r.entity_type == "servers");
+        if is_server && diff.out_of_sync_nodes.len() < 20 {
+            diff.out_of_sync_nodes.extend(server_names.get(uuid).cloned());
+        }
+    }
+    diff
+}
+
 /// Read-only sync + activity snapshot for the Profile panel. The recent-edits
 /// list is local and instant; the cloud diff is a best-effort dry run (an empty
 /// push that mutates nothing, then a local comparison) and is omitted on any
@@ -2472,7 +2538,7 @@ async fn profile_sync_stats(
 
     // Local snapshot under the lock: records, DEK, routing, recent edits, and a
     // uuid→name map for servers so the diff can name what's out of sync.
-    let (local, dek, share, cloud_profile, recent_edits, server_names, comparable) = {
+    let (local, dek, share, cloud_profile, recent_edits, server_names, comparable, held, viewer) = {
         let conn_g = db_state.conn.lock().map_err(|_| "[STATE] LOCK_CONN")?;
         let conn = conn_g.as_ref().ok_or("[STATE] DB_NOT_OPEN")?;
         let (dek, _created) = get_or_create_dek(conn)?;
@@ -2541,6 +2607,8 @@ async fn profile_sync_stats(
             recent_edits,
             server_names,
             comparable,
+            approvals::held_stamps(conn),
+            approvals::is_viewer(conn),
         )
     };
 
@@ -2565,49 +2633,7 @@ async fn profile_sync_stats(
             _ => Err(String::new()),
         };
         match pulled {
-            Ok(server) => {
-                use std::collections::HashMap;
-                let local_map: HashMap<&str, (&str, &str)> = local
-                    .iter()
-                    .map(|r| (r.uuid.as_str(), (r.updated_at.as_str(), r.entity_type.as_str())))
-                    .collect();
-                let server_map: HashMap<&str, (&str, &str)> = server
-                    .iter()
-                    // The reserved escrow record is bookkeeping, not user data.
-                    .filter(|r| r.entity_type != ESCROW_ETYPE)
-                    .map(|r| (r.uuid.as_str(), (r.updated_at.as_str(), r.entity_type.as_str())))
-                    .collect();
-
-                let mut in_sync = 0usize;
-                let mut needs_push = 0usize;
-                let mut needs_pull = 0usize;
-                let mut out: Vec<String> = Vec::new();
-
-                let mut uuids: std::collections::HashSet<&str> = std::collections::HashSet::new();
-                uuids.extend(local_map.keys());
-                uuids.extend(server_map.keys());
-                for u in uuids {
-                    let l = local_map.get(u).map(|(ua, _)| *ua).unwrap_or("");
-                    let s = server_map.get(u).map(|(ua, _)| *ua).unwrap_or("");
-                    let is_server = local_map.get(u).map(|(_, et)| *et == "servers").unwrap_or(false)
-                        || server_map.get(u).map(|(_, et)| *et == "servers").unwrap_or(false);
-                    if l == s {
-                        in_sync += 1;
-                    } else {
-                        if l > s {
-                            needs_push += 1;
-                        } else {
-                            needs_pull += 1;
-                        }
-                        if is_server && out.len() < 20 {
-                            if let Some(name) = server_names.get(u) {
-                                out.push(name.clone());
-                            }
-                        }
-                    }
-                }
-                Some(SyncDiff { in_sync, needs_push, needs_pull, out_of_sync_nodes: out })
-            }
+            Ok(server) => Some(sync_diff(&local, &server, &held, viewer, &server_names)),
             Err(_) => None,
         }
     };
@@ -6298,6 +6324,188 @@ mod sync_engine_tests {
         apply_remote_records(&b, &KEY, std::slice::from_ref(&newer), &hb).unwrap();
         let at: String = b.query_row("SELECT updated_at FROM sync_tombstones WHERE uuid=?1", [&uuid], |r| r.get(0)).unwrap();
         assert_eq!(at, newer.updated_at);
+    }
+
+    /// One full sync of `c` with this cloud, as `sync_round` does it: what it
+    /// has goes up (a viewer's doesn't), then the whole answer is merged.
+    fn sync_fully(c: &Connection, h: &hlc::Hlc, cloud: &mut std::collections::HashMap<String, SyncRecord>) {
+        if !approvals::is_viewer(c) {
+            server_takes(cloud, collect_local_records(c, &KEY, "").unwrap());
+        }
+        let answer: Vec<SyncRecord> = cloud.values().cloned().collect();
+        apply_remote_records(c, &KEY, &answer, h).unwrap();
+    }
+
+    /// What the Profile panel says on `c` about this cloud: (to send, to receive).
+    fn left_to_sync(c: &Connection, cloud: &std::collections::HashMap<String, SyncRecord>) -> (usize, usize) {
+        let local = collect_local_records(c, &KEY, "").unwrap();
+        let cloud: Vec<SyncRecord> = cloud.values().cloned().collect();
+        let d = sync_diff(&local, &cloud, &approvals::held_stamps(c), approvals::is_viewer(c), &Default::default());
+        (d.needs_push, d.needs_pull)
+    }
+
+    /// A moment later than anything stamped so far, whatever this machine's speed.
+    fn a_moment_later() {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    // #462. A server's monitoring has an id made from the server's, so turned
+    // off and on again it comes back under the id its deletion has. The old
+    // deletion was then what the panel compared with the cloud: "1 to
+    // receive", which no sync cleared, nor replacing the cloud copy.
+    #[test]
+    fn monitoring_turned_on_again_leaves_nothing_to_sync() {
+        let (a, ha) = device("A");
+        let mut cloud = std::collections::HashMap::new();
+        let turn_on = "INSERT INTO monitor_configs(node_id,enabled_metrics,custom_metrics,paused) SELECT id,'[]','[]',1 FROM servers";
+        a.execute("INSERT INTO servers(name,host,port) VALUES('web','h',22)", []).unwrap();
+        a.execute(turn_on, []).unwrap();
+        sync_fully(&a, &ha, &mut cloud);
+        a.execute("DELETE FROM monitor_configs", []).unwrap();
+        sync_fully(&a, &ha, &mut cloud);
+        assert_eq!(left_to_sync(&a, &cloud), (0, 0));
+
+        a.execute(turn_on, []).unwrap();
+        assert_eq!(left_to_sync(&a, &cloud), (1, 0), "to send, until it's synced");
+        sync_fully(&a, &ha, &mut cloud);
+        assert_eq!(left_to_sync(&a, &cloud), (0, 0));
+
+        cloud.clear(); // "Replace the cloud copy with this device"
+        sync_fully(&a, &ha, &mut cloud);
+        assert_eq!(left_to_sync(&a, &cloud), (0, 0));
+        assert_eq!(collect_local_records(&a, &KEY, "").unwrap().len(), cloud.len(), "one record for one id");
+
+        let (b, hb) = device("B");
+        sync_fully(&b, &hb, &mut cloud);
+        assert_eq!(count(&b, "monitor_configs"), 1, "another device gets the monitoring, not its deletion");
+        assert_eq!(left_to_sync(&b, &cloud), (0, 0));
+    }
+
+    // Rows that stay or come back although they were deleted: edited
+    // elsewhere after that, or kept when a copy of the profile is put back.
+    #[test]
+    fn rows_that_come_back_leave_nothing_to_sync() {
+        let (a, ha) = device("A");
+        let (b, hb) = device("B");
+        let mut cloud = std::collections::HashMap::new();
+        a.execute("INSERT INTO notes(title,body) VALUES('n','1')", []).unwrap();
+        sync_fully(&a, &ha, &mut cloud);
+        sync_fully(&b, &hb, &mut cloud);
+
+        a.execute("DELETE FROM notes", []).unwrap();
+        a_moment_later();
+        b.execute("UPDATE notes SET body='2'", []).unwrap();
+        sync_fully(&b, &hb, &mut cloud);
+        sync_fully(&a, &ha, &mut cloud);
+        assert_eq!((count(&a, "notes"), count(&b, "notes")), (1, 1), "the later edit wins");
+        assert_eq!((left_to_sync(&a, &cloud), left_to_sync(&b, &cloud)), ((0, 0), (0, 0)));
+
+        a_moment_later();
+        a.execute("DELETE FROM notes", []).unwrap();
+        sync_fully(&a, &ha, &mut cloud);
+        let answer: Vec<SyncRecord> = cloud.values().cloned().collect();
+        merge_answer(&b, &KEY, &answer, &hb, Err("no file"), true).unwrap();
+        assert_eq!(count(&b, "notes"), 1, "kept: the copy was just put back");
+        assert_eq!(left_to_sync(&b, &cloud), (1, 0));
+        sync_fully(&b, &hb, &mut cloud);
+        assert_eq!(left_to_sync(&b, &cloud), (0, 0));
+    }
+
+    // The cloud keeps a deletion for the devices that had the row. One set up
+    // later has nothing to delete, so it isn't waiting for anything: it said
+    // "to receive" there for every row ever deleted before it came.
+    #[test]
+    fn deletions_from_before_this_device_are_not_to_receive() {
+        let (a, ha) = device("A");
+        let mut cloud = std::collections::HashMap::new();
+        a.execute("INSERT INTO commands(title,content) VALUES('one','1'),('two','2'),('three','3')", []).unwrap();
+        sync_fully(&a, &ha, &mut cloud);
+        a.execute("DELETE FROM commands WHERE title <> 'three'", []).unwrap();
+        sync_fully(&a, &ha, &mut cloud);
+
+        let (b, hb) = device("B");
+        assert_eq!(left_to_sync(&b, &cloud), (0, 1), "only the command that's left");
+        sync_fully(&b, &hb, &mut cloud);
+        assert_eq!(left_to_sync(&b, &cloud), (0, 0));
+
+        a.execute("DELETE FROM commands", []).unwrap();
+        sync_fully(&a, &ha, &mut cloud);
+        assert_eq!(left_to_sync(&b, &cloud), (0, 1), "a deletion of something it has is to receive");
+        sync_fully(&b, &hb, &mut cloud);
+        assert_eq!((count(&b, "commands"), left_to_sync(&b, &cloud)), (0, (0, 0)));
+    }
+
+    // What this device can't read still counts: that is the number the panel
+    // explains, and offers to replace the cloud copy for. What isn't for this
+    // version (the key's escrow, a type only a newer one knows) doesn't.
+    #[test]
+    fn what_this_device_cannot_read_still_counts() {
+        let (a, ha) = device("A");
+        let mut cloud = std::collections::HashMap::new();
+        a.execute("INSERT INTO notes(title,body) VALUES('mine','1')", []).unwrap();
+        sync_fully(&a, &ha, &mut cloud);
+
+        let (stray, _hs) = device("S");
+        stray.execute("INSERT INTO notes(title,body) VALUES('theirs','1')", []).unwrap();
+        server_takes(&mut cloud, collect_local_records(&stray, &[9u8; 32], "").unwrap());
+        sync_fully(&a, &ha, &mut cloud);
+        assert_eq!((count(&a, "notes"), left_to_sync(&a, &cloud)), (1, (0, 1)));
+
+        let newer_type = SyncRecord {
+            uuid: "00000000000000000000000000000abc".into(),
+            entity_type: "gadgets".into(),
+            updated_at: ahead(0),
+            deleted: false,
+            blob: Some(encrypt_entity(b"{}", &KEY).unwrap()),
+        };
+        server_takes(&mut cloud, vec![newer_type, build_pw_escrow_record(&[1u8; 32], &[2u8; SALT_LEN], &KEY, ESCROW_UAT).unwrap()]);
+        // The newer version noted a deletion of its own in this vault, too.
+        a.execute("INSERT INTO sync_tombstones(uuid,entity_type,updated_at) VALUES('abd','gadgets',?1)", [ahead(0)]).unwrap();
+        sync_fully(&a, &ha, &mut cloud);
+        assert_eq!(left_to_sync(&a, &cloud), (0, 1));
+    }
+
+    // A viewer's changes stay on their device (a password of their own typed
+    // into a shared server), so no sync was ever going to clear "1 to send".
+    #[test]
+    fn a_viewers_own_changes_are_not_to_send() {
+        let (o, ho) = member("O", "owner");
+        let (v, hv) = member("V", "user");
+        let mut cloud = std::collections::HashMap::new();
+        o.execute("INSERT INTO servers(name,host,port) VALUES('web','h',22)", []).unwrap();
+        sync_fully(&o, &ho, &mut cloud);
+        sync_fully(&v, &hv, &mut cloud);
+        v.execute("UPDATE servers SET password='mine'", []).unwrap();
+        assert_eq!(left_to_sync(&v, &cloud), (0, 0));
+
+        v.execute("UPDATE sync_meta SET value='editor' WHERE key='share_role'", []).unwrap();
+        assert_eq!(left_to_sync(&v, &cloud), (1, 0), "an editor's do go up");
+    }
+
+    // A deletion, or an emptied secret, that waits for this device's user has
+    // come already: the panel said these were items it couldn't read.
+    #[test]
+    fn what_waits_for_an_ok_is_not_to_receive() {
+        let (o, ho) = member("O", "owner");
+        let (m, hm) = member("M", "editor");
+        let mut cloud = std::collections::HashMap::new();
+        o.execute("INSERT INTO ssh_keys(name,public_key,private_key) VALUES('k1','pub','priv'),('k2','pub','priv')", []).unwrap();
+        sync_fully(&o, &ho, &mut cloud);
+        sync_fully(&m, &hm, &mut cloud);
+
+        a_moment_later();
+        o.execute("DELETE FROM ssh_keys WHERE name='k1'", []).unwrap();
+        o.execute("UPDATE ssh_keys SET private_key=''", []).unwrap();
+        sync_fully(&o, &ho, &mut cloud);
+        assert_eq!(left_to_sync(&m, &cloud), (0, 2), "to receive, until a sync brings them");
+        sync_fully(&m, &hm, &mut cloud);
+        assert_eq!((count(&m, "ssh_keys"), approvals::held_deletions(&m).len()), (2, 2));
+        assert_eq!(left_to_sync(&m, &cloud), (0, 0));
+
+        resolve_held(&m, &KEY, &hm, false).unwrap();
+        assert_eq!(left_to_sync(&m, &cloud), (2, 0), "kept: they go back up");
+        sync_fully(&m, &hm, &mut cloud);
+        assert_eq!(left_to_sync(&m, &cloud), (0, 0));
     }
 
     // Past the server's own per-record limit: only a broken or hostile server

@@ -675,6 +675,21 @@ pub fn held_wipes(conn: &Connection) -> Vec<crate::SyncRecord> {
     .unwrap_or_default()
 }
 
+/// The stamp of what is held for each row (`hold_deletions`, `hold_wipe`), the
+/// newest where both hold one: it has come, and waits for the user.
+pub fn held_stamps(conn: &Connection) -> HashMap<String, String> {
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT uuid, MAX(updated_at) FROM
+           (SELECT uuid, updated_at FROM held_deletions UNION ALL SELECT uuid, updated_at FROM held_wipes)
+         GROUP BY uuid",
+    ) else {
+        return HashMap::new();
+    };
+    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map(|rows| rows.filter_map(Result::ok).collect())
+        .unwrap_or_default()
+}
+
 /// A held deletion, for the user to decide on: what it would delete. With
 /// `emptied` set, a held record that would empty a key or password in it.
 #[derive(serde::Serialize)]
