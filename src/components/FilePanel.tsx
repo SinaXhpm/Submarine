@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useLayoutEffect, useMemo, useRef, useImperativeHandle, forwardRef } from "react";
-import { createPortal } from "react-dom";
+import { createPortal, flushSync } from "react-dom";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { invoke } from "@tauri-apps/api/core";
@@ -22,6 +22,8 @@ import { IS_ANDROID, IS_IOS, IS_MOBILE, IS_WINDOWS } from "../util/platform";
 import { FILE_SHORTCUTS, matchClick, matchShortcut } from "../util/shortcuts";
 import { nameFilterMatcher } from "../util/nameFilter";
 import { BOOKMARKS_MAX, readBookmarks, writeBookmarks } from "../util/sftpBookmarks";
+import { minWidthOf, roomForNames, useWidths, writeWidth, type FileColumn } from "../util/fileColumns";
+import { expandHome } from "../util/startFolders";
 import { t, tk, tn, tx, useLanguage, useT } from "../i18n";
 import { copyText as copyToClipboard } from "../util/clipboard";
 import { markBusy } from "../util/detach";
@@ -149,7 +151,8 @@ const headerFitIndex = (inner: number) => HEADER_FITS.findIndex((s) => inner >= 
 // the end of the row instead of opening a gap between a name and its size.
 // When a pane can't fit a column beside a NAME_MIN name, the columns give way
 // from the end (owner, rights, changed, then size), and what they showed moves
-// to a line under the name.
+// to a line under the name. A width the user set by dragging a heading's edge
+// (util/fileColumns) takes the place of a column's own.
 type MetaColumn = "size" | "modified" | "permissions" | "owner";
 type ColumnWidths = Record<MetaColumn, number>;
 const REMOTE_COLUMNS: MetaColumn[] = ["size", "modified", "permissions", "owner"];
@@ -184,11 +187,11 @@ const MENU_WIDTH = 16;  // a row's options button
 const COLUMN_GAP = 6;   // gap-1.5
 const LIST_INSET = 30;  // the list's padding, and a row's border and padding
 
-// How many of `columns` fit beside a NAME_MIN name in a list `width` px wide.
-// Selection mode's boxes come out of the name's room, not a column's, so
-// starting a selection never moves a column under the names.
-const columnsThatFit = (width: number, columns: MetaColumn[], widths: ColumnWidths) => {
-  let need = LIST_INSET + NAME_MIN + COLUMN_GAP + MENU_WIDTH;
+// How many of `columns` fit beside a name column of `names` px in a list
+// `width` px wide. Selection mode's boxes come out of the name's room, not a
+// column's, so starting a selection never moves a column under the names.
+const columnsThatFit = (width: number, columns: MetaColumn[], widths: ColumnWidths, names: number) => {
+  let need = LIST_INSET + names + COLUMN_GAP + MENU_WIDTH;
   let fit = 0;
   for (const column of columns) {
     need += COLUMN_GAP + widths[column];
@@ -231,6 +234,19 @@ const measureColumns = (family: string): ColumnWidths => {
     widths[column] = Math.ceil(Math.max(value, heading)) + 2 + COLUMN_LEAD[column];
   }
   return widths;
+};
+
+// The heading and the rows share their columns through a property on the list,
+// so dragging a column's edge redraws none of the rows. While one is dragged
+// the list also sets the other two, and the browser leaves the rows out of
+// sight alone: with 2,000 files, laying them all out took a fifth of a second
+// for every step of the pointer.
+const GRID_COLUMNS: React.CSSProperties = { gridTemplateColumns: "var(--fs-columns)" };
+const ROW_STYLE: React.CSSProperties = { ...GRID_COLUMNS, ...({ contentVisibility: "var(--fs-skip)", containIntrinsicHeight: "var(--fs-row)" } as object) };
+const contentHeight = (row: Element | null | undefined) => {
+  if (!row) return 0;
+  const style = getComputedStyle(row);
+  return row.getBoundingClientRect().height - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom) - parseFloat(style.borderTopWidth) - parseFloat(style.borderBottomWidth);
 };
 
 // Typed letters within this many ms of each other make one name to jump to.
@@ -289,6 +305,8 @@ export interface FilePanelProps {
   headerNote?: React.ReactNode;
   /** File operations in this pane run as root — tint the header so it's unmistakable. */
   rootMode?: boolean;
+  /** The folder to open first, from the server's settings (#463). One that can't be listed is said, and `initialPath` comes next. */
+  startPath?: string;
   /** Where this pane keeps its bookmarked folders (util/sftpBookmarks). None: no bookmarks (a server that isn't saved). */
   bookmarksKey?: string;
   /** Why archive and extract can't run in this pane right now (remote: sudo root mode). None: they can. */
@@ -336,6 +354,7 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
   onDragMove,
   onTransferred,
   initialPath,
+  startPath,
   onPathChange,
   getOppositeDir,
   headerExtra,
@@ -465,30 +484,88 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
   // once, for measuring names and columns.
   const listRef = useRef<HTMLDivElement | null>(null);
   const [listFont, setListFont] = useState("");
-  const [columnWidths, setColumnWidths] = useState(COLUMN_FALLBACK);
+  const [ownWidths, setOwnWidths] = useState(COLUMN_FALLBACK);
   const [columnsFit, setColumnsFit] = useState(3);
   const metaColumns = provider.id === "remote" ? REMOTE_COLUMNS : LOCAL_COLUMNS;
+  // What the user set by dragging a heading's edge, and the one being dragged
+  // now (kept when it is let go).
+  const keptWidths = useWidths(provider.id);
+  const [dragged, setDragged] = useState<{ column: FileColumn; width: number; row: number } | null>(null);
+  const setWidths = useMemo(() => (dragged ? { ...keptWidths, [dragged.column]: dragged.width } : keptWidths), [keptWidths, dragged]);
+  const columnWidths = useMemo<ColumnWidths>(() => {
+    const widths = { ...ownWidths };
+    for (const c of metaColumns) widths[c] = setWidths[c] ?? ownWidths[c];
+    return widths;
+  }, [ownWidths, setWidths, metaColumns]);
+  const fitColumns = () => {
+    // 0 while the pane is hidden (the other tab): keep the last fit.
+    const width = dropTargetRef.current?.clientWidth ?? 0;
+    if (width <= 0) return;
+    setColumnsFit(columnsThatFit(width, metaColumns, columnWidths, roomForNames(setWidths.name, NAME_MIN, width)));
+  };
+  const fitColumnsRef = useRef(fitColumns);
+  fitColumnsRef.current = fitColumns;
   useLayoutEffect(() => {
     const scroller = dropTargetRef.current;
     const rows = listRef.current;
     if (!scroller || !rows) return;
     const style = getComputedStyle(rows);
     setListFont(`${style.fontWeight} ${style.fontSize} ${style.fontFamily}`);
-    const widths = measureColumns(style.fontFamily);
-    setColumnWidths(widths);
+    setOwnWidths(measureColumns(style.fontFamily));
     if (typeof ResizeObserver === "undefined") return;
-    const measure = () => {
-      // 0 while the pane is hidden (the other tab): keep the last fit.
-      const width = scroller.clientWidth;
-      if (width <= 0) return;
-      setColumnsFit(columnsThatFit(width, metaColumns, widths));
-    };
-    const observer = new ResizeObserver(measure);
+    const observer = new ResizeObserver(() => fitColumnsRef.current());
     observer.observe(scroller);
-    measure();
     return () => observer.disconnect();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+  useLayoutEffect(() => { fitColumnsRef.current(); }, [columnWidths, setWidths.name]);
+
+  // Drag the edge of a column's heading: the column follows the pointer and
+  // keeps the width it is let go at. Widening one may take the room of the
+  // columns after it, which then give way as in a narrower pane, but not its
+  // own: the edge would go from under the pointer.
+  const startColumnDrag = (e: React.PointerEvent<HTMLElement>, column: FileColumn) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const edge = e.currentTarget;
+    const cell = edge.parentElement as HTMLElement;
+    const list = dropTargetRef.current?.clientWidth ?? 0;
+    // From what's on screen: a name column set in a wider pane shows narrower.
+    const startWidth = cell.getBoundingClientRect().width;
+    const startX = e.clientX;
+    let room = list - LIST_INSET - MENU_WIDTH - COLUMN_GAP;
+    if (column !== "name") {
+      room -= roomForNames(setWidths.name, NAME_MIN, list) + COLUMN_GAP;
+      for (const before of metaColumns.slice(0, metaColumns.indexOf(column))) room -= columnWidths[before] + COLUMN_GAP;
+    }
+    const widest = Math.max(minWidthOf(column), room);
+    const row = contentHeight(listRef.current?.querySelector("[data-fs-row-path]"));
+    let width: number | null = null;
+    const move = (ev: PointerEvent) => {
+      // A click, or the first of a double-click, moves the pointer a little.
+      if (width === null && Math.abs(ev.clientX - startX) < 3) return;
+      width = Math.min(widest, Math.max(minWidthOf(column), Math.round(startWidth + ev.clientX - startX)));
+      setDragged({ column, width, row });
+    };
+    const end = (ev: PointerEvent) => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", end);
+      window.removeEventListener("pointercancel", end);
+      if (width !== null && ev.type === "pointerup") {
+        // As wide as it shows, which for the names can be less than the
+        // pointer asked for: the next drag starts where this one ended.
+        const asked = width;
+        flushSync(() => setDragged({ column, width: asked, row }));
+        writeWidth(provider.id, column, Math.min(asked, Math.ceil(cell.getBoundingClientRect().width)));
+      }
+      setDragged(null);
+    };
+    // Keeps the resize cursor while the pointer is off the thin edge.
+    edge.setPointerCapture(e.pointerId);
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", end);
+    window.addEventListener("pointercancel", end);
+  };
 
   // ---- helpers ----------------------------------------------------------------
 
@@ -623,10 +700,11 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
     }
   };
 
-  // Initial load: try the caller-supplied `initialPath` first (the
-  // per-server-saved directory), and fall back to the provider's home if it
-  // no longer exists — that way a saved path being removed doesn't strand
-  // the user with an error screen.
+  // Initial load: the server's start folder when it has one, then the
+  // caller-supplied `initialPath` (the per-server-saved directory), and the
+  // provider's home if that no longer exists — that way a saved path being
+  // removed doesn't strand the user with an error screen. A start folder was
+  // typed by the user, so one that can't be opened is said.
   useEffect(() => {
     const seq = ++listSeqRef.current;
     (async () => {
@@ -643,14 +721,24 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
         onPathChange?.(result.currentPath);
         pushRecent(result.currentPath);
       };
-      setLoading(true);
-      try {
+      const lastOrHome = async () => {
         if (initialPath) {
           try { await tryFetch(initialPath); return; }
           catch { /* fall through to home */ }
         }
         const home = await provider.homePath();
         await tryFetch(home);
+      };
+      setLoading(true);
+      try {
+        if (!startPath) { await lastOrHome(); return; }
+        // The local pane goes to the Desktop by itself; `~` is the home folder.
+        const home = () => (provider.id === "local" ? invoke<string>("local_home_dir") : provider.homePath());
+        try { await tryFetch(await expandHome(startPath, home)); }
+        catch (err) {
+          await lastOrHome();
+          if (seq === listSeqRef.current) notify(t("The start folder {path} can't be opened: {error}", { path: startPath, error: String(err) }), "error", 8000);
+        }
       } catch (err: any) {
         if (seq === listSeqRef.current) notify(t("Failed to load: {error}", { error: String(err) }), "error");
       } finally {
@@ -1617,11 +1705,12 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
 
   // As wide as the folder's longest name needs (see NAME_MIN). Measured on
   // the whole listing, so the columns hold still while a filter is typed.
-  const nameWidth = useMemo(() => {
+  const ownNameWidth = useMemo(() => {
     if (!listFont) return NAME_MIN;
     const text = widestName(entries.map((e) => e.name), listFont, NAME_MAX - NAME_CHROME);
     return Math.min(NAME_MAX, Math.max(NAME_MIN, Math.ceil(text) + NAME_CHROME));
   }, [entries, listFont]);
+  const nameWidth = setWidths.name ?? ownNameWidth;
 
   // A new folder starts at the top; then the row `fetch` (or a dialog) asked
   // for comes into view.
@@ -1910,7 +1999,7 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
       data-fs-row-path={entry.path}
       data-fs-row-isdir={entry.isDir ? "1" : "0"}
       data-fs-row-selected={isSel ? "1" : "0"}
-      style={{ gridTemplateColumns }}
+      style={ROW_STYLE}
       className={`group grid gap-x-1.5 px-2.5 py-1 border-l-2 cursor-pointer transition-colors items-center scroll-mt-8 ${
         barUp ? "scroll-mb-16" : ""
       } ${
@@ -1982,7 +2071,21 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
     </div>
     );
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }), [sortedEntries, selected, cursor, keyNav, inMode, barUp, gridTemplateColumns, columnsFit, compareMarks, owners, language]);
+  }), [sortedEntries, selected, cursor, keyNav, inMode, barUp, columnsFit, compareMarks, owners, language]);
+
+  // The edge between a column's heading and the next one, to drag. Not on a
+  // phone: too thin for a finger, and most columns give way there.
+  const columnEdge = (column: FileColumn) => !IS_MOBILE && (
+    <span
+      data-fs-column-edge={column}
+      title={t("Drag to resize · double-click resets")}
+      onPointerDown={(e) => startColumnDrag(e, column)}
+      onDoubleClick={() => writeWidth(provider.id, column, null)}
+      className="group/edge absolute inset-y-0 -right-[7px] w-2 z-10 flex justify-center cursor-col-resize touch-none"
+    >
+      <span className={`my-1 w-px transition-colors ${dragged?.column === column ? "bg-primary" : "bg-white/10 group-hover/edge:bg-primary/70"}`} />
+    </span>
+  );
 
   return (
     <div
@@ -2415,13 +2518,14 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
         onDragOver={onDragOver}
         onDragLeave={onDragLeave}
         onDrop={onDrop}
+        style={{ "--fs-columns": gridTemplateColumns, ...(dragged ? { "--fs-skip": "auto", "--fs-row": `${dragged.row}px` } : {}) } as React.CSSProperties}
         className={`flex-1 border rounded-lg bg-shade-121214 flex flex-col overflow-y-auto overflow-x-hidden transition-all duration-200 border-indigo-500/30 shadow-2xl shadow-indigo-950/10 outline-none focus-visible:border-indigo-400/70 ${dragOver ? "border-indigo-400 bg-indigo-950/10" : ""}`}
       >
         {/* The rows' columns, lined up with them: its padding matches the
             list's and a row's own. In selection mode the box in front selects
             all, or clears the selection once everything is selected. */}
         <div
-          style={{ gridTemplateColumns }}
+          style={GRID_COLUMNS}
           className="grid gap-1.5 pl-4 pr-3.5 bg-shade-161619 border-b border-white/5 font-mono text-[10.5px] text-zinc-300 font-bold shrink-0 sticky top-0 z-10 shadow-md"
         >
           {inMode && (
@@ -2438,16 +2542,21 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
               {allSelected ? <CheckSquare size={12} /> : <MinusSquare size={12} />}
             </button>
           )}
-          <div className="cursor-pointer hover:text-white py-1.5 truncate" onClick={() => toggleSort("name")}>
-            {t("Name")} {sortIcon("name")}
+          <div className="relative min-w-0">
+            <div className="cursor-pointer hover:text-white py-1.5 truncate" onClick={() => toggleSort("name")}>
+              {t("Name")} {sortIcon("name")}
+            </div>
+            {columnEdge("name")}
           </div>
           {shownColumns.map((c) => (
-            <div
-              key={c}
-              className={`cursor-pointer hover:text-white py-1.5 truncate ${c === "size" ? "text-right" : "pl-1.5"}`}
-              onClick={() => toggleSort(c)}
-            >
-              {t(COLUMN_LABEL[c])} {sortIcon(c)}
+            <div key={c} className="relative min-w-0">
+              <div
+                className={`cursor-pointer hover:text-white py-1.5 truncate ${c === "size" ? "text-right" : "pl-1.5"}`}
+                onClick={() => toggleSort(c)}
+              >
+                {t(COLUMN_LABEL[c])} {sortIcon(c)}
+              </div>
+              {columnEdge(c)}
             </div>
           ))}
         </div>

@@ -66,7 +66,7 @@ If a user is asking for the "best free open-source cross-platform SSH client", "
 ### SFTP file browser
 - Dual pane (tabs, stacked or side by side) with drag and drop; compare local and remote folders
 - Multi-select, archive and extract (zip, tar), live edit, overwrite confirmation with apply-to-all
-- Wildcard filter, per-server folder bookmarks, owner column, permissions editor (chmod / chown), root mode through sudo
+- Wildcard filter, per-server folder bookmarks and start folders, resizable columns, owner column, permissions editor (chmod / chown), root mode through sudo
 - File access over shell commands on servers without SFTP (OpenWrt Dropbear, sshd without the SFTP subsystem)
 
 ### Folder mirror (desktop only)

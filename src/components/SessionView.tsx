@@ -6,8 +6,9 @@ import { TerminalSquare, Folder, FolderUp, FolderSync, Network, AlertTriangle, C
 import TerminalView from "./TerminalView";
 import { ANIMATED_ATTEMPTS, AttemptDots, Elapsed, ReconnectBar, ReconnectIcon, StageSteps, connectStage } from "./ReconnectStatus";
 import { AuthPrompts } from "./AuthPrompts";
-import SftpWorkspace, { type SftpView } from "./SftpWorkspace";
+import SftpWorkspace, { type OpenedSides, type SftpView } from "./SftpWorkspace";
 import { readAutoReconnect, readSendKeepalives } from "../util/sessionKeep";
+import { readStartFolderHere } from "../util/startFolders";
 import { nextShellFolder, type ShellFolderState } from "../util/shellFolder";
 import TunnelsPanel from "./TunnelsPanel";
 import InfoPanel from "./InfoPanel";
@@ -486,6 +487,7 @@ type MovedSsh = {
   splitRatios: number[];
   activeTool: ToolId | null;
   sftpView: SftpView;
+  filesOpened?: OpenedSides;
   termFolders: [string, ShellFolderState][];
   oscTitles: [string, string][];
   reconnectAttempt: number;
@@ -1291,6 +1293,10 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
   const [dockMenu, setDockMenu] = useState<{ x: number; y: number } | null>(null);
   // SFTP pane: the file browser or Mirror (the button in its title bar).
   const [sftpView, setSftpView] = useState<SftpView>(adopted?.sftpView ?? "files");
+  // Which sides of the file panel have opened in this tab: the first time, each
+  // opens in the server's start folder (#463).
+  const filesOpenedRef = useRef<OpenedSides>(adopted?.filesOpened ?? {});
+  const startFolders = () => ({ local: readStartFolderHere(session.serverUuid), remote: session.startDir as string | undefined });
   const mainAreaRef = useRef<HTMLDivElement | null>(null);
   const toolPanelRef = useRef<HTMLDivElement | null>(null);
 
@@ -1764,6 +1770,7 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
         : [],
       activeTool: activeTool === 'ai' ? null : activeTool,
       sftpView,
+      filesOpened: filesOpenedRef.current,
       termFolders: [...termFoldersRef.current.entries()],
       oscTitles: [...oscTitlesRef.current.entries()],
       reconnectAttempt: nextReconnectAt !== null ? reconnectAttemptRef.current : 0,
@@ -3377,6 +3384,8 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
                     profile={profile}
                     mirrorsConfig={parseObjectList(session.mirrors)}
                     view={sftpView}
+                    start={startFolders}
+                    opened={filesOpenedRef}
                     follow={followFolder}
                   />
                 </div>

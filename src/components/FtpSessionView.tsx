@@ -7,9 +7,10 @@ import { AiPanel } from "./ai/AiPanel";
 import { ScriptsSidePanel } from "./ScriptsTab";
 import { AI_FOCUS_EVENT, takeAiFocus } from "../util/aiEvents";
 import { IS_MOBILE } from "../util/platform";
-import SftpWorkspace, { type SftpView } from "./SftpWorkspace";
+import SftpWorkspace, { type OpenedSides, type SftpView } from "./SftpWorkspace";
 import { parseObjectList } from "../util/serverJson";
 import { readUseSshAgent } from "../util/sshAgent";
+import { readStartFolderHere } from "../util/startFolders";
 import { tk, useT } from "../i18n";
 import NotConnected from "./NotConnected";
 import { useWaitToConnect } from "../hooks/useWaitToConnect";
@@ -43,6 +44,7 @@ type MovedFtp = {
   everConnected: boolean;
   showLog: boolean;
   view: SftpView;
+  filesOpened?: OpenedSides;
   aiOpen: boolean;
 };
 
@@ -69,6 +71,10 @@ export default function FtpSessionView({ session, profile, displayName, onClose,
   const [showLog, setShowLog] = useState(() => adopted?.showLog ?? false);
   // The files, or the folder mirror (a saved server's, as in an SSH tab).
   const [view, setView] = useState<SftpView>(() => adopted?.view ?? "files");
+  // Which sides have opened in this tab: the first time, each opens in the
+  // server's start folder (#463).
+  const filesOpenedRef = useRef<OpenedSides>(adopted?.filesOpened ?? {});
+  const startFolders = () => ({ local: readStartFolderHere(session.serverUuid), remote: session.startDir as string | undefined });
   // The AI assistant: shown or not; mounted the first time it shows, then kept
   // (a run goes on while it is hidden). The AI page's "Open the server" opens
   // it on the chat it asks for.
@@ -117,7 +123,7 @@ export default function FtpSessionView({ session, profile, displayName, onClose,
 
   // What a move to another window takes along, as things are now.
   const nowRef = useRef<() => MovedFtp>(null!);
-  nowRef.current = () => ({ waiting, status, logs, reason, opened, everConnected, showLog, view, aiOpen });
+  nowRef.current = () => ({ waiting, status, logs, reason, opened, everConnected, showLog, view, filesOpened: filesOpenedRef.current, aiOpen });
   const promptRef = useRef(promptWaiting);
   promptRef.current = promptWaiting;
   useEffect(() => exportSession(session.id, {
@@ -415,6 +421,8 @@ export default function FtpSessionView({ session, profile, displayName, onClose,
               profile={profile}
               mirrorsConfig={parseObjectList(session.mirrors)}
               view={view}
+              start={startFolders}
+              opened={filesOpenedRef}
               ftp
             />
           </div>

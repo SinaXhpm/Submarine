@@ -15,6 +15,7 @@ import { RdpShareFields, RdpSpeedFields } from "./RdpOptionFields";
 import { VncSpeedFields } from "./VncOptionFields";
 import { NetworkCardField } from "./NetworkCardField";
 import { SerialLineFields, SerialPortField } from "./SerialOptionFields";
+import { StartFolderFields } from "./StartFolderFields";
 import { DEFAULT_SERIAL, type SerialSettings } from "../util/serialSettings";
 import { DEFAULT_VNC_OPTIONS, normalizeVncOptions, type VncOptions } from "../util/vncOptions";
 import { IS_MAC, IS_MOBILE, IS_WINDOWS } from "../util/platform";
@@ -837,11 +838,11 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
             </div>
 
             <div className="space-y-1.5">
-              <label className="text-[11px] font-bold text-zinc-400 ml-1">{t("Folder")}</label>
+              <label className="text-[11px] font-bold text-zinc-400 ml-1">{t("Folder in the server list")}</label>
               {!isCreatingFolder ? (
                 <div className="flex gap-2">
                   <select className="flex-1 h-9 bg-shade-1a1a1e rounded-lg px-3 text-[12px] text-white border border-white/10 outline-none focus:border-primary/50 focus:bg-shade-232328 transition-all shadow-inner" value={newNode.folderId} onChange={e => setNewNode({ ...newNode, folderId: e.target.value })}>
-                    <option value="" className="bg-shade-1a1a1e text-zinc-500">{t("-- Root --")}</option>
+                    <option value="" className="bg-shade-1a1a1e text-zinc-500">{t("No folder")}</option>
                     {/* Nested folders by their full path, in path order. */}
                     {(() => {
                       const tree = folderTree(folders);
@@ -1538,6 +1539,15 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
             </div>
 
             </>)}
+
+            {(isSsh || ftp) && (
+              <StartFolderFields
+                onServer={newNode.startDir || ""}
+                here={newNode.startDirHere || ""}
+                setOnServer={(startDir) => setNewNode((n: any) => ({ ...n, startDir }))}
+                setHere={(startDirHere) => setNewNode((n: any) => ({ ...n, startDirHere }))}
+              />
+            )}
 
             {/* At startup: what this server's tab does when the profile is
                 unlocked (util/startupChoice). Open and connect is for SSH
