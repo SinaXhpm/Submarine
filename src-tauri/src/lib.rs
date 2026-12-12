@@ -7318,11 +7318,11 @@ fn ios_documents_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, Strin
 #[cfg(target_os = "ios")]
 fn ios_save_export(app: &tauri::AppHandle, src: &std::path::Path, file_name: &str) -> Result<Option<String>, String> {
     let dir = ios_documents_dir(app).map_err(|e| format!("[FILE] EXPORT_COPY_FAILED: {}", e))?;
-    let stem = file_name.strip_suffix(".submarine").unwrap_or(file_name);
+    let (stem, ext) = file_name.rsplit_once('.').unwrap_or((file_name, "submarine"));
     let mut dst = dir.join(file_name);
     let mut n = 2;
     while dst.exists() {
-        dst = dir.join(format!("{} ({}).submarine", stem, n));
+        dst = dir.join(format!("{} ({}).{}", stem, n, ext));
         n += 1;
     }
     fs::copy(src, &dst).map_err(|e| format!("[FILE] EXPORT_COPY_FAILED to {:?}: {}", dst, e))?;
@@ -10083,17 +10083,35 @@ fn trust_imported_host_keys(conn: &Connection, host: &str, port: u16, keys: &[St
     Ok(found.len())
 }
 
-/// One saved command an import brings (a Termius snippet).
-#[derive(serde::Deserialize)]
+/// One saved command an import brings: a Termius snippet, or one from a file
+/// of the Library's (#456), which has tags and may be secret.
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
 struct ImportedCommand {
     title: String,
     content: String,
+    tags: Option<String>,
+    is_secret: bool,
 }
 
-/// Saved commands an import brings, for every server (Termius's snippets):
-/// one already in the Library with the same title and text isn't added
-/// again. How many were added. `persist: false` leaves the save to the
-/// import's `persist_vault`.
+/// The most items a profile may hold after an import. The sync server takes
+/// 5,000 at once, deletions among them, and the first sync after each start
+/// sends them all: past that the profile wouldn't sync any more.
+const MAX_ITEMS_TO_SYNC: i64 = 4_500;
+
+/// What a full sync of this profile sends: every row, and every deletion kept.
+fn items_to_sync(conn: &Connection) -> i64 {
+    SYNCED_TABLES
+        .iter()
+        .chain(&["sync_tombstones"])
+        .map(|t| conn.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get::<_, i64>(0)).unwrap_or(0))
+        .sum()
+}
+
+/// Saved commands an import brings, for every server (Termius's snippets, a
+/// file's): one already in the Library with the same title and text isn't
+/// added again. All of them, or none. How many were added. `persist: false`
+/// leaves the save to the import's `persist_vault`.
 #[tauri::command]
 async fn import_commands(state: tauri::State<'_, DbState>, commands: Vec<ImportedCommand>, persist: Option<bool>) -> Result<usize, String> {
     let added = {
@@ -10112,6 +10130,8 @@ fn add_imported_commands(conn: &Connection, commands: &[ImportedCommand]) -> Res
     if commands.len() > 10_000 {
         return Err("[VALIDATION] TOO_MANY_COMMANDS".into());
     }
+    let tx = conn.unchecked_transaction().map_err(|e| format!("[DATABASE] TX_BEGIN: {}", e))?;
+    let room = MAX_ITEMS_TO_SYNC - items_to_sync(&tx);
     let mut added = 0;
     for c in commands {
         let title: String = c.title.chars().filter(|ch| !ch.is_control()).take(200).collect();
@@ -10119,7 +10139,7 @@ fn add_imported_commands(conn: &Connection, commands: &[ImportedCommand]) -> Res
         if c.content.trim().is_empty() || c.content.len() > 256 * 1024 {
             continue;
         }
-        let have: bool = conn
+        let have: bool = tx
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM commands WHERE title = ?1 AND content = ?2 AND COALESCE(deleted, 0) = 0)",
                 rusqlite::params![title, c.content],
@@ -10129,13 +10149,19 @@ fn add_imported_commands(conn: &Connection, commands: &[ImportedCommand]) -> Res
         if have {
             continue;
         }
-        conn.execute(
-            "INSERT INTO commands (title, content, scope, is_secret, tags) VALUES (?1, ?2, NULL, 0, NULL)",
-            rusqlite::params![title, c.content],
+        if added as i64 >= room {
+            return Err("[VALIDATION] TOO_MANY_TO_SYNC".into());
+        }
+        // The page has made the tags fit; any that still don't are left out,
+        // the command isn't.
+        tx.execute(
+            "INSERT INTO commands (title, content, scope, is_secret, tags) VALUES (?1, ?2, NULL, ?3, ?4)",
+            rusqlite::params![title, c.content, c.is_secret, normalize_command_tags(c.tags.as_deref()).unwrap_or(None)],
         )
         .map_err(|e| format!("[DATABASE] COMMAND_INSERT_FAILED: {}", e))?;
         added += 1;
     }
+    tx.commit().map_err(|e| format!("[DATABASE] TX_COMMIT: {}", e))?;
     Ok(added)
 }
 
@@ -10524,10 +10550,11 @@ fn normalize_command_scope(scope: Option<&str>) -> Result<Option<String>, String
 /// A command's tags, as kept in `commands.tags`: a comma-separated list,
 /// `None` for no tags. Checked and rewritten in one form: each tag is
 /// trimmed, empties are dropped, repeats (case-insensitive) collapse to
-/// the first spelling. At most 20 tags, each at most 32 chars.
+/// the first spelling. At most 20 tags, each at most 64 chars: the Library
+/// shows a tag as a folder, and `Web/Nginx/Logs` as folders in each other.
 fn normalize_command_tags(tags: Option<&str>) -> Result<Option<String>, String> {
     const MAX_TAGS: usize = 20;
-    const MAX_LEN: usize = 32;
+    const MAX_LEN: usize = 64;
     let Some(text) = tags.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
@@ -10538,7 +10565,7 @@ fn normalize_command_tags(tags: Option<&str>) -> Result<Option<String>, String> 
             continue;
         }
         if tag.chars().count() > MAX_LEN {
-            return Err("Tags must be 32 characters or fewer".into());
+            return Err("Tags must be 64 characters or fewer".into());
         }
         if out.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
             continue;
@@ -10626,7 +10653,8 @@ mod command_tags_tests {
 
     #[test]
     fn limits_are_refused() {
-        assert!(n(Some(&"a".repeat(33))).is_err());
+        assert!(n(Some(&"a".repeat(64))).is_ok());
+        assert!(n(Some(&"a".repeat(65))).is_err());
         let many: Vec<String> = (0..21).map(|i| format!("t{i}")).collect();
         assert!(n(Some(&many.join(","))).is_err());
     }
@@ -10708,6 +10736,99 @@ async fn set_command_secret_tags(state: tauri::State<'_, DbState>, id: i32, is_s
         save_vault_internal(&state)?;
     }
     Ok(())
+}
+
+/// One command's new tags (`set_commands_tags`).
+#[derive(serde::Deserialize)]
+struct CommandTags {
+    id: i32,
+    tags: Option<String>,
+}
+
+/// The tags of several commands at once: a command dropped on another folder of
+/// the Library, or a folder renamed or taken away (#456; the folders are the
+/// commands' tags). All of them, or none, with one save. A command whose tags
+/// stay as they are isn't touched, so it isn't synced again. How many changed.
+#[tauri::command]
+async fn set_commands_tags(state: tauri::State<'_, DbState>, changes: Vec<CommandTags>) -> Result<usize, String> {
+    let changed = {
+        let conn_guard = state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
+        let conn = conn_guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
+        retag_commands(conn, &changes)?
+    };
+    if changed > 0 {
+        save_vault_internal(&state)?;
+    }
+    Ok(changed)
+}
+
+/// See `set_commands_tags`.
+fn retag_commands(conn: &Connection, changes: &[CommandTags]) -> Result<usize, String> {
+    let tx = conn.unchecked_transaction().map_err(|e| format!("[DATABASE] TX_BEGIN: {}", e))?;
+    let mut changed = 0;
+    for c in changes {
+        let tags = normalize_command_tags(c.tags.as_deref())?;
+        changed += tx
+            .execute("UPDATE commands SET tags=?1 WHERE id=?2 AND tags IS NOT ?1", rusqlite::params![tags, c.id])
+            .map_err(|e| format!("[DATABASE] COMMAND_UPDATE_FAILED: {}", e))?;
+    }
+    tx.commit().map_err(|e| format!("[DATABASE] TX_COMMIT: {}", e))?;
+    Ok(changed)
+}
+
+/// Save the Library's commands as a file where the user says (#456). `text` is
+/// the file as the page wrote it (src/util/commandFiles.ts), `format` "json" or
+/// "csv". Returns where it went, `None` when the dialog was closed. Only this
+/// user can read the file: it may hold commands marked secret.
+#[tauri::command]
+async fn save_commands_file(app_handle: tauri::AppHandle, format: String, text: String) -> Result<Option<String>, String> {
+    let (ext, kind) = match format.as_str() {
+        "json" => ("json", "JSON"),
+        "csv" => ("csv", "CSV"),
+        _ => return Err("[INPUT] BAD_FORMAT".into()),
+    };
+    let name = format!("submarine-commands.{ext}");
+    let write = |path: &Path| -> Result<(), String> {
+        use std::io::Write as _;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        opts.open(path)
+            .and_then(|mut f| f.write_all(text.as_bytes()).and_then(|_| f.flush()))
+            .map_err(|e| format!("[FILE] EXPORT_WRITE_FAILED: {}", e))
+    };
+    #[cfg(mobile)]
+    {
+        // A phone's "Save to" takes a file: one in the app's own cache, gone
+        // again once it has been copied.
+        let _ = kind;
+        let dir = app_handle.path().app_cache_dir().map_err(|e| format!("No cache folder for the export: {}", e))?.join("commands-export");
+        fs::create_dir_all(&dir).map_err(|e| format!("[FILE] EXPORT_STAGE_FAILED: {}", e))?;
+        let staged = dir.join(&name);
+        let saved = match write(&staged) {
+            Err(e) => Err(e),
+            #[cfg(target_os = "android")]
+            Ok(()) => android_bridge::save_export(&app_handle, &staged, &name).await,
+            #[cfg(target_os = "ios")]
+            Ok(()) => ios_save_export(&app_handle, &staged, &name),
+        };
+        let _ = fs::remove_dir_all(&dir);
+        return saved;
+    }
+    #[cfg(desktop)]
+    {
+        let _ = app_handle;
+        // The async dialog: a blocking one would hold one of the runtime's
+        // workers for as long as it stays open.
+        let chosen = rfd::AsyncFileDialog::new().set_file_name(&name).add_filter(kind, &[ext]).save_file().await;
+        let Some(file) = chosen else { return Ok(None) };
+        write(file.path())?;
+        Ok(Some(file.path().to_string_lossy().into_owned()))
+    }
 }
 
 #[tauri::command]
@@ -27133,13 +27254,62 @@ mod client_import_tests {
         assert_eq!(trust_imported_host_keys(&conn, "web.test", 2222, &keys(&[ED])).unwrap(), 1, "another port is another server");
         assert_eq!(trust_imported_host_keys(&conn, "x.test", 22, &keys(&["ssh-ed25519 AAAA"])).unwrap(), 0);
 
-        let cmd = |t: &str, c: &str| ImportedCommand { title: t.into(), content: c.into() };
+        let cmd = |t: &str, c: &str| ImportedCommand { title: t.into(), content: c.into(), ..Default::default() };
         let list = [cmd("disk", "df -h"), cmd("disk", "df -h"), cmd("logs", "journalctl -f"), cmd("empty", "  ")];
         assert_eq!(add_imported_commands(&conn, &list).unwrap(), 2);
         assert_eq!(add_imported_commands(&conn, &list).unwrap(), 0, "again: nothing new");
         let titles: Vec<String> =
             conn.prepare("SELECT title FROM commands ORDER BY id").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
         assert_eq!(titles, vec!["disk", "logs"]);
+    }
+
+    /// A file of the Library's commands (#456): their tags and secret flag come
+    /// along, and an import that would leave the profile too big to sync adds
+    /// nothing at all.
+    #[test]
+    fn imported_commands_keep_tags_and_stop_before_a_profile_is_too_big_to_sync() {
+        use super::{add_imported_commands, retag_commands, CommandTags, ImportedCommand, MAX_ITEMS_TO_SYNC};
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE commands(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, content TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT, scope TEXT, is_secret INTEGER, tags TEXT);
+             CREATE TABLE sync_tombstones (uuid TEXT PRIMARY KEY, entity_type TEXT NOT NULL, updated_at TEXT NOT NULL);",
+        )
+        .unwrap();
+        let read = || -> Vec<(String, Option<String>, bool)> {
+            conn.prepare("SELECT title, tags, is_secret FROM commands ORDER BY id")
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        let list: Vec<ImportedCommand> = serde_json::from_str(
+            r#"[{"title":"flush","content":"wp cache flush","tags":" WordPress/Plugins , daily,","is_secret":true},
+                {"title":"disk","content":"df -h"}]"#,
+        )
+        .unwrap();
+        assert_eq!(add_imported_commands(&conn, &list).unwrap(), 2);
+        let both = vec![("flush".to_string(), Some("WordPress/Plugins, daily".to_string()), true), ("disk".to_string(), None, false)];
+        assert_eq!(read(), both);
+
+        // Room for one more only: two don't fit, so neither is added.
+        conn.execute_batch(&format!(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {}) INSERT INTO sync_tombstones SELECT i, 'notes', '' FROM n;",
+            MAX_ITEMS_TO_SYNC - 3
+        ))
+        .unwrap();
+        let more = |n: usize| (0..n).map(|i| ImportedCommand { title: format!("m{i}"), content: "x".into(), ..Default::default() }).collect::<Vec<_>>();
+        assert!(add_imported_commands(&conn, &more(2)).unwrap_err().contains("TOO_MANY_TO_SYNC"));
+        assert_eq!(read(), both, "all or none");
+        assert_eq!(add_imported_commands(&conn, &list).unwrap(), 0, "what is there already needs no room");
+        assert_eq!(add_imported_commands(&conn, &more(1)).unwrap(), 1);
+
+        // A folder renamed: the tags of its commands in one go, and only where they change.
+        let retag = |id: i32, tags: &str| CommandTags { id, tags: Some(tags.into()) };
+        assert_eq!(retag_commands(&conn, &[retag(1, "WP/Plugins, daily"), retag(2, "")]).unwrap(), 1);
+        assert_eq!(read()[0].1.as_deref(), Some("WP/Plugins, daily"));
+        assert!(retag_commands(&conn, &[retag(1, "x"), retag(2, &"a".repeat(65))]).is_err());
+        assert_eq!(read()[0].1.as_deref(), Some("WP/Plugins, daily"), "all or none");
     }
 
     #[test]
@@ -29020,7 +29190,7 @@ pub fn run() {
             add_credential, edit_credential, delete_credential,
             add_ssh_key, edit_ssh_key, delete_ssh_key,
             pick_ssh_key_file, read_ssh_key_file, import_ssh_key_file, import_ssh_key_text, ensure_folder_path,
-            import_host_keys, import_commands,
+            import_host_keys, import_commands, set_commands_tags, save_commands_file,
             initiate_connection, verify_fingerprint_response, submit_kbi_response, kbi_save_choice, disconnect_session, set_use_ssh_config, set_use_ssh_agent,
             initiate_rdp, rdp_open_again, rdp_builtin_open, rdp_builtin_input, rdp_builtin_paste, rdp_builtin_paste_key, rdp_builtin_paste_files, rdp_builtin_fetch_files, rdp_builtin_stop_files, rdp_builtin_files_mark,
             rdp_builtin_files_to_clipboard, rdp_builtin_resize, rdp_builtin_shown, rdp_builtin_close, rdp_share_drives,
