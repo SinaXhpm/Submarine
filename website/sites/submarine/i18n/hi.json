@@ -45,12 +45,12 @@
   },
   "home": {
     "title": "Submarine – मुफ़्त SSH, SFTP व FTP क्लाइंट, RDP और VNC सहित",
-    "description": "Windows, macOS, Linux और Android के लिए मुफ़्त, ओपन-सोर्स SSH, SFTP और FTP क्लाइंट, RDP, VNC और Telnet सहित। एन्क्रिप्टेड, वैकल्पिक AI असिस्टेंट के साथ।",
+    "description": "Windows, macOS, Linux, Android, iPhone और iPad के लिए मुफ़्त, ओपन-सोर्स SSH, SFTP और FTP क्लाइंट, RDP, VNC और Telnet सहित। एन्क्रिप्टेड, वैकल्पिक AI असिस्टेंट के साथ।",
     "hero": {
       "pillTag": "0.5",
       "pill": "रिमोट डेस्कटॉप, FTP और AI असिस्टेंट",
       "title": "आपके सभी सर्वर, <em>एक एन्क्रिप्टेड ऐप में</em>",
-      "lede": "Submarine एक SSH, SFTP, FTP, RDP, VNC और Telnet क्लाइंट है, जो Windows, macOS, Linux और Android पर चलता है। आपके सर्वर, पासवर्ड और कुंजियाँ, सब आपके डिवाइस पर एन्क्रिप्ट होते हैं, और आपके डिवाइसों के बीच सिर्फ़ तभी सिंक होते हैं, जब आप चाहें।",
+      "lede": "Submarine एक SSH, SFTP, FTP, RDP, VNC और Telnet क्लाइंट है, जो Windows, macOS, Linux, Android, iPhone और iPad पर चलता है। आपके सर्वर, पासवर्ड और कुंजियाँ, सब आपके डिवाइस पर एन्क्रिप्ट होते हैं, और आपके डिवाइसों के बीच सिर्फ़ तभी सिंक होते हैं, जब आप चाहें।",
       "download": "डाउनलोड करें",
       "security": "आपका डेटा कैसे सुरक्षित रहता है",
       "trust": [
@@ -409,7 +409,7 @@
           "detail": "Android 7.0 और उसके बाद के वर्ज़न · .apk"
         }
       ],
-      "betaNote": "डाउनलोड बटन <a href=\"{releasesUrl}\">GitHub</a> पर सबसे नया रिलीज़ खोलते हैं। iPhone, iPad और Mac के लिए Submarine <a href=\"https://testflight.apple.com/join/TmefAPrY\">TestFlight</a> पर भी मौजूद है।",
+      "betaNote": "डाउनलोड बटन <a href=\"{releasesUrl}\">GitHub</a> पर सबसे नया रिलीज़ खोलते हैं। iPhone, iPad और Mac के लिए Submarine <a href=\"{appStoreUrl}\">App Store</a> पर भी मौजूद है।",
       "verifyTitle": "अपना डाउनलोड जाँचें",
       "verify": [
         "वर्ज़न 0.5 से, हर रिलीज़ में एक SHA256SUMS फ़ाइल होती है, जिसमें हर डाउनलोड का चेकसम होता है।",
@@ -460,7 +460,7 @@
         },
         {
           "q": "यह किन सिस्टमों पर चलता है?",
-          "a": "Windows 10 और 11, Apple Silicon (M1 और नए) पर macOS और, वर्ज़न 0.5 से, Intel Mac पर भी, Linux (.deb, .rpm, Arch, AppImage) और Android 7.0 या उसके बाद का वर्ज़न। iPhone और iPad (iOS 15 या उसके बाद का वर्ज़न) के लिए <a href=\"https://testflight.apple.com/join/TmefAPrY\">TestFlight</a> पर एक बीटा उपलब्ध है।"
+          "a": "Windows 10 और 11, Apple Silicon (M1 और नए) पर macOS और, वर्ज़न 0.5 से, Intel Mac पर भी, Linux (.deb, .rpm, Arch, AppImage) और Android 7.0 या उसके बाद का वर्ज़न। iPhone और iPad (iOS 15 या उसके बाद का वर्ज़न) के लिए Submarine <a href=\"{appStoreUrl}\">App Store</a> पर है, जहाँ Mac वर्ज़न भी मिलता है।"
         },
         {
           "q": "ऐप किन भाषाओं में उपलब्ध है?",

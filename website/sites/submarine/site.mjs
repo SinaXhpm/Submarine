@@ -11,6 +11,7 @@ const REPO = path.resolve(HERE, "..", "..", "..");
 const ORIGIN = "https://submarine.sinaxhpm.com";
 const REPO_URL = "https://github.com/SinaXhpm/Submarine";
 const RELEASES_URL = `${REPO_URL}/releases`;
+const APP_STORE_URL = "https://apps.apple.com/app/id6825098521";
 const ISSUES_URL = `${REPO_URL}/issues`;
 const ECHOES = "https://echoes.sinaxhpm.com";
 const POLICY_DATE = "2026-12-10";
@@ -218,6 +219,7 @@ export default function build({ out, commit, date }) {
       repoUrl: REPO_URL,
       issuesUrl: ISSUES_URL,
       releasesUrl: RELEASES_URL,
+      appStoreUrl: APP_STORE_URL,
       deleteUrl: site.pagePath(lang, "delete"),
       securityUrl: site.pagePath(lang, "security"),
       privacyUrl: site.pagePath(lang, "privacy"),
@@ -331,7 +333,7 @@ ${head2(h.faq, v, where)}
           alternateName: ["Submarine SSH Client", "Submarine SSH"],
           applicationCategory: "DeveloperApplication",
           applicationSubCategory: "SSH client",
-          operatingSystem: "Windows 10, Windows 11, macOS, Linux, Android",
+          operatingSystem: "Windows 10, Windows 11, macOS, Linux, Android, iOS 15, iPadOS 15",
           description: stripTags(fill(h.description, v, where)),
           url,
           inLanguage: lang.hreflang,
@@ -343,7 +345,7 @@ ${head2(h.faq, v, where)}
           image: site.abs(site.assets["og/og.png"]),
           screenshot: ["hero", "terminal", "rdp", "phone"].map((s) => site.shotLargest(s)),
           featureList: h.overview.tiles.map((f) => f.title),
-          sameAs: [REPO_URL],
+          sameAs: [REPO_URL, APP_STORE_URL],
         },
         {
           "@type": "FAQPage",
@@ -487,7 +489,7 @@ ${site.translationNote(lang, "delete", t)}
 
 > ${stripTags(fill(t.home.description, v, "llms"))}
 
-Submarine is a free, open-source (MIT) remote-access client by Sina Xhpm: SSH terminal, two-pane SFTP, FTP and FTPS, port forwarding, folder mirror, a built-in RDP client, VNC and Telnet, and from version 0.5 an optional AI assistant that uses your own AI provider (Anthropic, OpenAI, OpenAI-compatible services, Ollama, LM Studio) and access for AI agents such as Claude Code over MCP. For Windows 10/11, macOS (Apple Silicon; Intel too from version 0.5), Linux and Android 7.0+, with a beta for iPhone and iPad (iOS 15+) on TestFlight. From version 0.5 the app is in ${appLangs.length} languages (${appLangs.map((a) => a.name).join(", ")}). Built with Rust and Tauri. No ads, no analytics, no paid plan; the optional encrypted sync service is free within limits (${FACTS.limitMb} MB of encrypted data, ${FACTS.limitItems.toLocaleString("en")} items and ${FACTS.limitProfiles} profiles per account).
+Submarine is a free, open-source (MIT) remote-access client by Sina Xhpm: SSH terminal, two-pane SFTP, FTP and FTPS, port forwarding, folder mirror, a built-in RDP client, VNC and Telnet, and from version 0.5 an optional AI assistant that uses your own AI provider (Anthropic, OpenAI, OpenAI-compatible services, Ollama, LM Studio) and access for AI agents such as Claude Code over MCP. For Windows 10/11, macOS (Apple Silicon; Intel too from version 0.5), Linux and Android 7.0+, and for iPhone and iPad (iOS 15+); iPhone, iPad and Mac also from the App Store (${APP_STORE_URL}). From version 0.5 the app is in ${appLangs.length} languages (${appLangs.map((a) => a.name).join(", ")}). Built with Rust and Tauri. No ads, no analytics, no paid plan; the optional encrypted sync service is free within limits (${FACTS.limitMb} MB of encrypted data, ${FACTS.limitItems.toLocaleString("en")} items and ${FACTS.limitProfiles} profiles per account).
 
 ## Features
 
@@ -510,6 +512,7 @@ ${list(t.security.summary)}
 
 - Source code: ${REPO_URL}
 - Releases and downloads: ${RELEASES_URL}
+- App Store (iPhone, iPad, Mac): ${APP_STORE_URL}
 - Issues: ${ISSUES_URL}
 - Author: https://sinaxhpm.com
 - Email: ${CONTACT_EMAIL} (privacy, terms, account deletion, security reports)

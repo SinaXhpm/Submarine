@@ -45,12 +45,12 @@
   },
   "home": {
     "title": "Submarine – 免费 SSH、SFTP 和 FTP 客户端，支持 RDP 和 VNC",
-    "description": "免费开源的 SSH、SFTP 和 FTP 客户端，支持 RDP、VNC 和 Telnet，适用于 Windows、macOS、Linux 和 Android。数据加密保存，另有可选的 AI 助手。",
+    "description": "免费开源的 SSH、SFTP 和 FTP 客户端，支持 RDP、VNC 和 Telnet，适用于 Windows、macOS、Linux、Android、iPhone 和 iPad。数据加密保存，另有可选的 AI 助手。",
     "hero": {
       "pillTag": "0.5",
       "pill": "远程桌面、FTP 和 AI 助手",
       "title": "你的所有服务器，都在<em>一个加密应用</em>里",
-      "lede": "Submarine 是一款适用于 Windows、macOS、Linux 和 Android 的 SSH、SFTP、FTP、RDP、VNC 和 Telnet 客户端。你的服务器、密码和密钥会在你的设备上加密保存；只有你愿意时，它们才会在你的设备之间同步。",
+      "lede": "Submarine 是一款适用于 Windows、macOS、Linux、Android、iPhone 和 iPad 的 SSH、SFTP、FTP、RDP、VNC 和 Telnet 客户端。你的服务器、密码和密钥会在你的设备上加密保存；只有你愿意时，它们才会在你的设备之间同步。",
       "download": "下载",
       "security": "你的数据如何受到保护",
       "trust": [
@@ -409,7 +409,7 @@
           "detail": "Android 7.0 及更高版本 · .apk"
         }
       ],
-      "betaNote": "“下载”按钮会打开 <a href=\"{releasesUrl}\">GitHub</a> 上的最新版本。iPhone、iPad 和 Mac 用户也可以通过 <a href=\"https://testflight.apple.com/join/TmefAPrY\">TestFlight</a> 获取 Submarine。",
+      "betaNote": "“下载”按钮会打开 <a href=\"{releasesUrl}\">GitHub</a> 上的最新版本。iPhone、iPad 和 Mac 用户也可以通过 <a href=\"{appStoreUrl}\">App Store</a> 获取 Submarine。",
       "verifyTitle": "校验下载文件",
       "verify": [
         "从 0.5 版开始，每个发布版本都附带一个 SHA256SUMS 文件，其中包含每个下载文件的校验和。",
@@ -460,7 +460,7 @@
         },
         {
           "q": "支持哪些系统？",
-          "a": "Windows 10 和 11；macOS，适用于 Apple Silicon（M1 及更新机型），从 0.5 版起也适用于 Intel Mac；Linux（.deb、.rpm、Arch、AppImage）；以及 Android 7.0 或更高版本。iPhone 和 iPad（iOS 15 或更高版本）可以通过 <a href=\"https://testflight.apple.com/join/TmefAPrY\">TestFlight</a> 获取测试版。"
+          "a": "Windows 10 和 11；macOS，适用于 Apple Silicon（M1 及更新机型），从 0.5 版起也适用于 Intel Mac；Linux（.deb、.rpm、Arch、AppImage）；以及 Android 7.0 或更高版本。iPhone 和 iPad（iOS 15 或更高版本）可以通过 <a href=\"{appStoreUrl}\">App Store</a> 获取 Submarine，App Store 上也有 Mac 版。"
         },
         {
           "q": "应用支持哪些语言？",
