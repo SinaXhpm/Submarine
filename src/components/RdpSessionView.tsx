@@ -10,16 +10,17 @@ import { readUseSshAgent } from "../util/sshAgent";
 import { IS_MOBILE, IS_WINDOWS } from "../util/platform";
 import { formatBytes, type LinkStats } from "../util/screenLink";
 import {
-  RDP_BUILTIN_EXPERIMENTAL, RDP_NO_NLA_PREFIX, RDP_PRESETS, describeRdpOptions, pinRdpAddress, rdpGraphics, rdpNeedsReconnect, rdpShare, readRdpOptions, writeRdpOptions,
+  RDP_BUILTIN_EXPERIMENTAL, RDP_CARD_IN_TAB_PREFIX, RDP_NO_NLA_PREFIX, RDP_PRESETS, describeRdpOptions, pinRdpAddress, rdpGraphics, rdpNeedsReconnect, rdpShare, readRdpOptions, writeRdpOptions,
   type RdpOptions,
 } from "../util/rdpOptions";
-import { type PasteKeys, pasteKeysOf, readLocalClipboard, takeServerCopy } from "../util/rdpClipboard";
+import { type PasteKeys, ServerCopyWatch, type WatchState, clipboardMark, pasteKeysOf, readLocalClipboard, takeServerCopy } from "../util/rdpClipboard";
 import { scancodeFor } from "../util/scancodes";
 import { useT, tn, tx } from "../i18n";
 import NotConnected from "./NotConnected";
 import { useWaitToConnect } from "../hooks/useWaitToConnect";
 import { sentenceGap } from "../util/sentences";
 import { copyText } from "../util/clipboard";
+import { exportSession, isLeaving, markLeaving, takeArrival } from "../util/detach";
 
 // An RDP server's tab (issue #3). By default Submarine opens the system's RDP
 // app (through a forward on the node's own loopback address while the node
@@ -46,52 +47,82 @@ type LogLine = { msg: string; type: string; time: string };
 // waits for "Copy them here", and "copied" is on this device's clipboard.
 type ServerFiles = { set: number; files: number; bytes: number; state: "offered" | "coming" | "here" | "copied"; done?: number; error?: string };
 
-// This device's clipboard mark now (rdp_builtin_files_mark): it changes when
-// anything is copied here. None where that can't be told.
-const clipboardMark = () => invoke<number | null>("rdp_builtin_files_mark").catch(() => null);
+type Status = "idle" | "connecting" | "connected" | "failed" | "disconnected";
+
+// What the tab takes along to another window (util/detach): the session goes
+// on, and the view there starts from this. `waiting`: it was opened without
+// connecting, and waits there too.
+type MovedRdp = {
+  waiting: boolean;
+  builtin: boolean;
+  status: Status;
+  logs: LogLine[];
+  opened: Opened | null;
+  reason: string;
+  appClosed: string[] | null;
+  appFailed: string[] | null;
+  usedOptions: string;
+  shareClipboard: boolean;
+  serverCopy: string | null;
+  // Whether the user copied on the server last (ServerCopyWatch).
+  watch: WatchState | null;
+  serverFiles: ServerFiles | null;
+  filesFor: { set: number; mark: number | null } | null;
+  moved: { was: string; now: string } | null;
+  usedOpts: RdpOptions | null;
+  shared: SharedNow | null;
+  link: LinkStats | null;
+};
 
 // `shown`: the tab is on screen (alone, or in a split), not behind another view.
 export default function RdpSessionView({ session, displayName, onClose, onStatusChange, isActiveView = false, shown = true, onPromptChange }: any) {
   const t = useT();
+  // Came from another window with its session (util/detach): it starts from
+  // there instead of connecting.
+  const [arrived] = useState(() => takeArrival<MovedRdp>(session.id));
+  const adopted = arrived && !arrived.waiting ? arrived : undefined;
+  const adoptRef = useRef(adopted);
   // Read once: a tab keeps the way it opened with until it's closed (a phone
   // can switch to the built-in client from the tab).
-  const [builtin, setBuiltin] = useState(() => readRdpOptions(session.serverUuid).app === "builtin");
+  const [builtin, setBuiltin] = useState(() => adopted?.builtin ?? readRdpOptions(session.serverUuid).app === "builtin");
   // A tab opened at startup without connecting waits for Connect: the tab
   // shows it as "idle", and the status here is what it would be without it.
-  const { waiting, connectNow } = useWaitToConnect(session);
+  const { waiting, connectNow } = useWaitToConnect(session, !!adopted);
   // "idle" on a phone until the built-in client is chosen: there's no RDP app.
-  const [status, setStatus] = useState<"idle" | "connecting" | "connected" | "failed" | "disconnected">(
-    IS_MOBILE && !builtin ? "idle" : "connecting",
-  );
-  const [logs, setLogs] = useState<LogLine[]>([]);
-  const [opened, setOpened] = useState<Opened | null>(null);
-  const [reason, setReason] = useState("");
+  const [status, setStatus] = useState<Status>(() => adopted?.status ?? (IS_MOBILE && !builtin ? "idle" : "connecting"));
+  const [logs, setLogs] = useState<LogLine[]>(() => adopted?.logs ?? []);
+  const [opened, setOpened] = useState<Opened | null>(() => adopted?.opened ?? null);
+  const [reason, setReason] = useState(() => adopted?.reason ?? "");
   // Set when an RDP window this tab can follow closed: its last words.
-  const [appClosed, setAppClosed] = useState<string[] | null>(null);
+  const [appClosed, setAppClosed] = useState<string[] | null>(() => adopted?.appClosed ?? null);
   // Set when an app that hands the file on (macOS `open`, Remmina) failed.
-  const [appFailed, setAppFailed] = useState<string[] | null>(null);
+  const [appFailed, setAppFailed] = useState<string[] | null>(() => adopted?.appFailed ?? null);
   const [busy, setBusy] = useState(false);
   // The options the RDP app was last opened with (this device's, read then).
-  const [usedOptions, setUsedOptions] = useState("");
+  const [usedOptions, setUsedOptions] = useState(() => adopted?.usedOptions ?? "");
 
   const canvasRef = useRef<RemoteScreenHandle | null>(null);
   // The built-in client shares the clipboard with the server (this server's
   // option, read when the tab connects).
-  const [shareClipboard, setShareClipboard] = useState(false);
+  const [shareClipboard, setShareClipboard] = useState(() => adopted?.shareClipboard ?? false);
   // Text the user copied on the server that didn't go on this computer's
   // clipboard by itself (the tab wasn't in front, or a webview that wants a
   // click for that): one click does.
-  const [serverCopy, setServerCopy] = useState<string | null>(null);
+  const [serverCopy, setServerCopy] = useState<string | null>(() => adopted?.serverCopy ?? null);
+  // Whether the user copied on the server last (see pasteToServer).
+  const [watch] = useState(() => new ServerCopyWatch(adopted?.watch));
   const inFront = useRef(false);
   // Files the user copied on the server, and the set that goes on this
   // device's clipboard by itself once here: the one copied with the tab in
   // front, or asked for with "Bring them here". With the clipboard's mark
   // then: it goes there only if nothing else was copied here since.
-  const [serverFiles, setServerFiles] = useState<ServerFiles | null>(null);
-  const filesFor = useRef<{ set: number; mark: Promise<number | null> } | null>(null);
+  const [serverFiles, setServerFiles] = useState<ServerFiles | null>(() => adopted?.serverFiles ?? null);
+  const filesFor = useRef<{ set: number; mark: Promise<number | null> } | null>(
+    adopted?.filesFor ? { set: adopted.filesFor.set, mark: Promise.resolve(adopted.filesFor.mark) } : null,
+  );
   // The server isn't at the address this device's sharing was chosen for: it
   // is off for this connection (`rdp::moved`).
-  const [moved, setMoved] = useState<{ was: string; now: string } | null>(null);
+  const [moved, setMoved] = useState<{ was: string; now: string } | null>(() => adopted?.moved ?? null);
   // The built-in client's saved password was refused: the next connect asks for
   // it (with a "Save password" tick) instead of trying it again.
   const askPassword = useRef(false);
@@ -102,9 +133,9 @@ export default function RdpSessionView({ session, displayName, onClose, onStatus
   // panels change them, the ones the session now open was opened with, what it
   // shares, and how its link is doing.
   const [opts, setOpts] = useState<RdpOptions>(() => readRdpOptions(session.serverUuid));
-  const [usedOpts, setUsedOpts] = useState<RdpOptions | null>(null);
-  const [shared, setShared] = useState<SharedNow | null>(null);
-  const [link, setLink] = useState<LinkStats | null>(null);
+  const [usedOpts, setUsedOpts] = useState<RdpOptions | null>(() => adopted?.usedOpts ?? null);
+  const [shared, setShared] = useState<SharedNow | null>(() => adopted?.shared ?? null);
+  const [link, setLink] = useState<LinkStats | null>(() => adopted?.link ?? null);
   const [panel, setPanel] = useState<"link" | "files" | "settings" | null>(null);
   const [drives, setDrives] = useState<string[]>([]);
 
@@ -115,6 +146,49 @@ export default function RdpSessionView({ session, displayName, onClose, onStatus
   const kbiNonceRef = useRef<string | null>(null);
   const kbiFirstInputRef = useRef<HTMLInputElement | null>(null);
   const promptWaiting = !!(fingerprintPrompt || kbiPrompt);
+
+  // What a move to another window takes along, as things are now.
+  const nowRef = useRef<() => MovedRdp>(null!);
+  nowRef.current = () => ({
+    waiting, builtin, status, logs, opened, reason, appClosed, appFailed, usedOptions, shareClipboard, serverCopy,
+    watch: null, serverFiles, filesFor: null, moved, usedOpts, shared, link,
+  });
+  const promptRef = useRef(promptWaiting);
+  promptRef.current = promptWaiting;
+  // This page shows the desktop (again): it comes over a new channel, whole.
+  const reattach = () => {
+    const screen = canvasRef.current;
+    if (!screen) return Promise.reject(new Error(t("The tab isn't ready yet. Try again.")));
+    return invoke("screen_reattach", { sessionId: session.id, frames: screen.newChannel() });
+  };
+  useEffect(() => exportSession(session.id, {
+    blocked: () => {
+      const now = nowRef.current();
+      if (now.waiting) return null;
+      // A refused password is asked for again in a moment (askPassword).
+      if (now.status === "connecting" || askPassword.current) return t("This tab is still connecting.");
+      if (promptRef.current) return t("Answer the login prompt first.");
+      return null;
+    },
+    freeze: async () => {
+      const view = nowRef.current();
+      if (view.waiting) return { view, terminals: {} };
+      // The desktop's frames wait for the window it goes to. A session that
+      // ended meanwhile shows as ended there.
+      if (view.builtin && view.status === "connected") await invoke("screen_park", { sessionId: session.id }).catch(() => {});
+      const wanted = filesFor.current;
+      view.filesFor = wanted ? { set: wanted.set, mark: await wanted.mark } : null;
+      view.watch = await watch.save();
+      markLeaving([session.id], true);
+      return { view, terminals: {} };
+    },
+    thaw: async () => {
+      markLeaving([session.id], false);
+      const now = nowRef.current();
+      if (now.builtin && now.status === "connected") await reattach().catch(() => {});
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }), [session.id]);
 
   useEffect(() => { onStatusChange?.(session.id, waiting ? "idle" : status); }, [onStatusChange, session.id, status, waiting]);
   useEffect(() => { onPromptChange?.(session.id, promptWaiting); }, [onPromptChange, session.id, promptWaiting]);
@@ -171,12 +245,22 @@ export default function RdpSessionView({ session, displayName, onClose, onStatus
       setServerCopy(null);
       setServerFiles(null);
       filesFor.current = null;
+      watch.forget();
       return;
     }
     const options = readRdpOptions(session.serverUuid);
     setUsedOptions(describeRdpOptions(options));
-    invoke("initiate_rdp", { sessionId: session.id, serverId: session.serverId, useSshAgent: readUseSshAgent(), options }).catch(failed);
-  }, [builtin, session.id, session.serverId, session.serverUuid, pushLog, t]);
+    invoke("initiate_rdp", { sessionId: session.id, serverId: session.serverId, useSshAgent: readUseSshAgent(), options }).catch((e) => {
+      // A network card is chosen for the server: the RDP app can't be told
+      // which card to use, so this tab opens it with its own client.
+      if (String(e).startsWith(RDP_CARD_IN_TAB_PREFIX)) {
+        pushLog({ msg: String(e), type: "info" });
+        setBuiltin(true);
+        return;
+      }
+      failed(e);
+    });
+  }, [builtin, session.id, session.serverId, session.serverUuid, pushLog, t, watch]);
 
   // Listen first, then connect: a result that comes back at once must find
   // its listener (see #167).
@@ -197,7 +281,10 @@ export default function RdpSessionView({ session, displayName, onClose, onStatus
         // Where the mark can't be told (Linux), only while the tab is in front.
         if (mark !== null || (inFront.current && document.hasFocus())) {
           try {
-            if (await invoke<boolean>("rdp_builtin_files_to_clipboard", { sessionId: id, set, mark })) state = "copied";
+            if (await invoke<boolean>("rdp_builtin_files_to_clipboard", { sessionId: id, set, mark })) {
+              state = "copied";
+              watch.copiedHere(null);
+            }
           } catch (e) {
             error = String(e);
           }
@@ -287,15 +374,54 @@ export default function RdpSessionView({ session, displayName, onClose, onStatus
       listen(`rdp-app-failed-${id}`, (e: any) => {
         setAppFailed(Array.isArray(e.payload?.said) ? e.payload.said : []);
       }),
-      // Text the user copied on the server, for this computer's clipboard.
+      // The user copied on the server: its text (if it has any) for this
+      // computer's clipboard. Without text (an image, files) the server's
+      // clipboard holds something else than the text it had.
       listen(`rdp-clipboard-${id}`, (e: any) => {
-        takeServerCopy(String(e.payload?.text ?? ""), inFront.current, setServerCopy);
+        const text = e.payload?.text;
+        if (inFront.current && document.hasFocus()) watch.serverCopied();
+        else watch.forget();
+        if (typeof text !== "string") {
+          setServerCopy(null);
+          return;
+        }
+        void takeServerCopy(text, inFront.current, setServerCopy).then((here) => {
+          if (here) watch.copiedHere(text);
+        });
       }),
       // Files the user copied on the server, on their way here.
       listen(`rdp-files-${id}`, (e: any) => filesSaid(e.payload)),
     ]);
+    // Came from another window: the session there goes on here, if it's
+    // still up; the desktop is drawn here from now on. A tab hidden a while
+    // before it moved had its picture paused: it shows here.
+    const takeOver = async (from: MovedRdp) => {
+      if (from.status !== "connected") return;
+      const alive = await invoke<boolean>("detach_session_alive", { sessionId: id, terminals: [] }).catch(() => false);
+      if (cancelled) return;
+      if (!alive) {
+        setReason(t("The connection closed."));
+        setStatus("disconnected");
+        return;
+      }
+      if (!from.builtin) return;
+      try {
+        await reattach();
+        invoke("rdp_builtin_shown", { sessionId: id, shown: true }).catch(() => {});
+      } catch (e) {
+        if (cancelled) return;
+        setReason(String(e));
+        setStatus("disconnected");
+      }
+    };
     // A phone connects once the built-in client is chosen in the tab.
-    subs.then(() => { if (!cancelled && (builtin || !IS_MOBILE)) connect(); });
+    subs.then(() => {
+      if (cancelled) return;
+      const from = adoptRef.current;
+      adoptRef.current = undefined;
+      if (from) void takeOver(from);
+      else if (builtin || !IS_MOBILE) connect();
+    });
     // The tab menu's Reconnect.
     const onReconnect = () => connect();
     window.addEventListener(`session-reconnect-${id}`, onReconnect);
@@ -303,10 +429,15 @@ export default function RdpSessionView({ session, displayName, onClose, onStatus
       cancelled = true;
       window.removeEventListener(`session-reconnect-${id}`, onReconnect);
       subs.then((fns) => fns.forEach((f) => f()));
+      // Gone to another window (util/detach): the session goes on there.
+      if (isLeaving(id)) {
+        markLeaving([id], false);
+        return;
+      }
       if (builtin) invoke("rdp_builtin_close", { sessionId: id }).catch(console.error);
       invoke("disconnect_session", { sessionId: id }).catch(console.error);
     };
-  }, [builtin, session.id, connect, pushLog, t, waiting]);
+  }, [builtin, session.id, connect, pushLog, t, waiting, watch]);
 
   const handleFingerprintResponse = async (accepted: boolean) => {
     const nonce = fingerprintPrompt?.nonce;
@@ -345,21 +476,26 @@ export default function RdpSessionView({ session, displayName, onClose, onStatus
 
   // This computer's clipboard to the server's, then the paste key (the Paste
   // button sends Ctrl+V) once the text is there. Files copied here go instead
-  // of text, when there are any (the backend sends the key then). When that
-  // can't be done, a held-back key press still goes on its own (its modifier is
-  // down on the server already) and the server pastes what it has; the button
-  // sends nothing.
+  // of text, when there are any (the backend sends the key then). A paste key
+  // goes alone when the user copied on the server last and nothing was copied
+  // here since (`watch`), when this computer's clipboard has no text, or
+  // when it can't go: the server pastes what it has. The button then sends
+  // nothing.
   const pasteToServer = async (keys: PasteKeys, fromKey: boolean) => {
     const keyAlone = () => {
-      const code = keys === "shiftinsert" ? scancodeFor("Insert") : keys === "ctrlv" ? scancodeFor("KeyV") : null;
-      if (!fromKey || code === null) return;
-      const key = keys === "shiftinsert" ? "Insert" : "v";
-      invoke("rdp_builtin_input", { sessionId: session.id, events: [{ t: "key", code, key, down: true }, { t: "key", code, key, down: false }] }).catch(() => {});
+      if (fromKey) invoke("rdp_builtin_paste_key", { sessionId: session.id, keys }).catch(() => {});
     };
+    if (fromKey && (await watch.sameMark())) {
+      keyAlone();
+      return;
+    }
     // A phone's clipboard holds no files.
     if (!IS_MOBILE) {
       try {
-        if (await invoke<boolean>("rdp_builtin_paste_files", { sessionId: session.id, keys })) return;
+        if (await invoke<boolean>("rdp_builtin_paste_files", { sessionId: session.id, keys })) {
+          watch.sentFromHere(null);
+          return;
+        }
       } catch (e) {
         // The files can't go: the text does, if there is any.
         pushLog({ msg: String(e), type: "warning" });
@@ -373,8 +509,19 @@ export default function RdpSessionView({ session, displayName, onClose, onStatus
       keyAlone();
       return;
     }
+    if (fromKey && (await watch.sameText(text))) {
+      keyAlone();
+      return;
+    }
+    // Empty text would empty the server's clipboard: never sent.
+    if (!text) {
+      if (fromKey) keyAlone();
+      else pushLog({ msg: t("This device's clipboard holds no text to paste."), type: "warning" });
+      return;
+    }
     try {
       await invoke("rdp_builtin_paste", { sessionId: session.id, text, keys });
+      watch.sentFromHere(text);
     } catch (e) {
       pushLog({ msg: String(e), type: "warning" });
       keyAlone();
@@ -475,7 +622,10 @@ export default function RdpSessionView({ session, displayName, onClose, onStatus
   };
   const copyFilesHere = (set: number) => {
     invoke("rdp_builtin_files_to_clipboard", { sessionId: session.id, set, mark: null }).then(
-      () => setServerFiles((f) => (f?.set === set ? { ...f, state: "copied", error: undefined } : f)),
+      () => {
+        watch.copiedHere(null);
+        setServerFiles((f) => (f?.set === set ? { ...f, state: "copied", error: undefined } : f));
+      },
       (e) => setServerFiles((f) => (f?.set === set ? { ...f, error: String(e) } : f)),
     );
   };
@@ -548,7 +698,7 @@ export default function RdpSessionView({ session, displayName, onClose, onStatus
 
   const logPanel = (
     <div
-      className="flex-1 min-h-0 bg-[#121214] border border-white/5 rounded-2xl p-4 font-mono text-[12px] overflow-y-auto overscroll-contain custom-scrollbar select-text cursor-text"
+      className="flex-1 min-h-0 bg-shade-121214 border border-white/5 rounded-2xl p-4 font-mono text-[12px] overflow-y-auto overscroll-contain custom-scrollbar select-text cursor-text"
       style={{ WebkitOverflowScrolling: "touch", lineHeight: 1.5 }}
     >
       {logs.map((l, i) => (
@@ -582,7 +732,7 @@ export default function RdpSessionView({ session, displayName, onClose, onStatus
       setBuiltin(true);
     };
     return (
-      <div className="relative flex-1 flex flex-col p-4 sm:p-8 bg-[#0a0a0c] text-white overflow-hidden">
+      <div className="relative flex-1 flex flex-col p-4 sm:p-8 bg-shade-0a0a0c text-white overflow-hidden">
         <div className="max-w-2xl w-full mx-auto">
           <div className="flex items-center gap-3 mb-4">
             <div className="shrink-0 w-9 h-9 rounded-xl flex items-center justify-center bg-primary/10 text-primary" aria-hidden="true">
@@ -625,10 +775,10 @@ export default function RdpSessionView({ session, displayName, onClose, onStatus
       ? () => { setPanel(null); connect(); }
       : null;
     return (
-      <div data-rdp-status={status} className="relative flex-1 flex flex-col bg-[#0a0a0c] text-white overflow-hidden">
+      <div data-rdp-status={status} className="relative flex-1 flex flex-col bg-shade-0a0a0c text-white overflow-hidden">
         {/* The labels show by the bar's own width, not the window's: in a split
             view the tab is a part of the window. */}
-        <div className="shrink-0 h-9 px-2 sm:px-3 flex items-center gap-2 border-b border-white/5 bg-[#141417] [container-type:inline-size]">
+        <div className="shrink-0 h-9 px-2 sm:px-3 flex items-center gap-2 border-b border-white/5 bg-shade-141417 [container-type:inline-size]">
           <span className={`shrink-0 ${broken ? "text-red-400" : "text-primary"}`} aria-hidden="true">
             {working ? <Loader2 size={14} className="animate-spin-brief" /> : broken ? <AlertTriangle size={14} /> : <MonitorSmartphone size={14} />}
           </span>
@@ -715,7 +865,10 @@ export default function RdpSessionView({ session, displayName, onClose, onStatus
           <div role="status" className="shrink-0 px-3 py-1.5 flex items-center gap-2 border-b border-white/5 bg-primary/10 text-[11.5px] text-zinc-200">
             <span className="min-w-0 truncate">{t("Text was copied on the server ({count} characters).", { count: serverCopy.length })}</span>
             <button
-              onClick={() => copyText(serverCopy).then(() => setServerCopy(null), () => {})}
+              onClick={() => copyText(serverCopy).then(() => {
+                watch.copiedHere(serverCopy);
+                setServerCopy(null);
+              }, () => {})}
               className="shrink-0 h-6 px-2 rounded-md bg-primary/20 text-primary hover:bg-primary/30 font-semibold"
             >
               {t("Copy it here")}
@@ -764,7 +917,7 @@ export default function RdpSessionView({ session, displayName, onClose, onStatus
             scale={opts.resolution}
           />
           {(!connected || showLog) && (
-            <div className="absolute inset-0 z-10 flex flex-col p-4 sm:p-8 bg-[#0a0a0c]/90">
+            <div className="absolute inset-0 z-10 flex flex-col p-4 sm:p-8 bg-shade-0a0a0c/90">
               <div className="max-w-2xl w-full mx-auto flex-1 flex flex-col min-h-0">
                 {broken && reason && <p className="mb-3 sm:mb-4 text-[12.5px] text-red-300/90 break-words">{reason}</p>}
                 {logPanel}
@@ -796,7 +949,7 @@ export default function RdpSessionView({ session, displayName, onClose, onStatus
   }
 
   return (
-    <div className="relative flex-1 flex flex-col p-4 sm:p-8 bg-[#0a0a0c] text-white overflow-hidden">
+    <div className="relative flex-1 flex flex-col p-4 sm:p-8 bg-shade-0a0a0c text-white overflow-hidden">
       <div className="max-w-2xl w-full mx-auto flex-1 flex flex-col min-h-0">
         <div className="flex items-center gap-3 mb-3 sm:mb-4">
           <div
@@ -845,7 +998,7 @@ export default function RdpSessionView({ session, displayName, onClose, onStatus
 
         {movedNote("mb-3 sm:mb-4 rounded-xl")}
         {status === "connected" && opened && (
-          <div className="mb-3 sm:mb-4 p-4 rounded-2xl border border-white/5 bg-[#121214] text-[12.5px] leading-relaxed text-zinc-300 space-y-1.5">
+          <div className="mb-3 sm:mb-4 p-4 rounded-2xl border border-white/5 bg-shade-121214 text-[12.5px] leading-relaxed text-zinc-300 space-y-1.5">
             <p>
               {opened.via
                 ? tx("{app} connects to {address} — a port of this computer that goes through the SSH server {via}.", { app: opened.app, address: <span className="font-mono text-zinc-100">{opened.address}</span>, via: <span className="text-zinc-100">{opened.via}</span> })

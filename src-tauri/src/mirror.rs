@@ -36,12 +36,19 @@
 //! have is asked about on its own (MDTM, exact and in UTC) before it is
 //! compared; a server that gives no exact times at all isn't mirrored (lib.rs).
 //!
+//! A mirror can also copy one way only (`direction`): from the server to this
+//! device, which never writes to the server and only runs once (nothing on
+//! the server tells us of changes), or from this device to the server, which
+//! never writes here. Any other mirror can run once too: the first sync and
+//! no watcher after it. With patterns that pick its files (`Filter`), that
+//! is a backup of a server's folder to a disk here.
+//!
 //! Deletes go to a `.submarine-trash/` directory on the remote by default
 //! (rename instead of remove), so a fat-fingered local `rm -rf` doesn't
 //! nuke the remote copy. The user can flip `soft_delete = false` per
 //! mirror if they actually want hard deletes.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -77,10 +84,22 @@ pub struct MirrorSpec {
     /// user accidentally `rm`'s something locally.
     #[serde(default = "default_true")]
     pub soft_delete: bool,
-    /// Substring + `*.<ext>` filters. Match against the relative path; any
-    /// hit skips upload / delete propagation.
+    /// Patterns for what is left out ("Skip these", see `Filter`); a hit
+    /// skips upload / delete propagation.
     #[serde(default)]
     pub excludes: Vec<String>,
+    /// Patterns a file has to match to be mirrored ("Only these", see
+    /// `Filter`); none means every file.
+    #[serde(default)]
+    pub includes: Vec<String>,
+    /// Which way files go: "both" (the default, what every mirror did
+    /// before: the first sync copies both ways, then the live mirror
+    /// pushes), "download" (from the server to this device only, and only
+    /// once) or "upload" (from this device to the server only). One way,
+    /// the side it copies from wins every difference, so
+    /// `conflict_resolution` is for "both" only.
+    #[serde(default = "default_direction")]
+    pub direction: String,
     /// How to resolve initial-sync conflicts (file exists on both sides
     /// with different content). Values:
     ///   - "local"  → local content overwrites remote (default; matches
@@ -95,14 +114,19 @@ pub struct MirrorSpec {
 
 fn default_true() -> bool { true }
 fn default_conflict() -> String { "local".to_string() }
+fn default_direction() -> String { "both".to_string() }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct MirrorStatus {
     pub id: String,
     pub session_id: String,
+    /// The local folder as the mirror was asked for: the page knows a mirror
+    /// by this and `remote`. The worker uses the resolved one.
     pub local: String,
     pub remote: String,
-    /// "starting" | "scanning" | "initial-sync" | "watching" | "error" | "stopped"
+    /// The spec's `direction`, for the arrow on the mirror's card.
+    pub direction: String,
+    /// "starting" | "scanning" | "initial-sync" | "watching" | "done" | "error" | "stopped"
     pub state: String,
     /// Pending FS events queued for the worker.
     pub queue_depth: u32,
@@ -121,6 +145,13 @@ pub struct MirrorStatus {
     /// Transfers finished so far during the initial sync — uploaded +
     /// downloaded combined. Lets the UI render a progress bar.
     pub transfer_done: u32,
+    /// Copies and deletes that failed (the log says why).
+    pub failed: u32,
+    /// Names the first sync left alone: another one differs from each only
+    /// in letter case (see CaseClashes; the log names them).
+    pub case_skipped: u32,
+    /// A run that ends after the first sync ("done"), with no watcher.
+    pub once: bool,
     /// Wall-clock time (ms since epoch) of the most recent successful action.
     pub last_event_ms: u128,
     pub error: Option<String>,
@@ -138,6 +169,8 @@ pub struct DryRunEntry {
 pub struct DryRunReport {
     pub entries: Vec<DryRunEntry>,
     pub total_bytes: u64,
+    /// Names left alone, as in `MirrorStatus::case_skipped`.
+    pub case_clashes: Vec<String>,
 }
 
 pub struct ActiveMirror {
@@ -170,30 +203,211 @@ fn now_ms() -> u128 {
 /// file: it doesn't move, and the next start clears it away.
 const MIRROR_TEMP: &str = ".submarine-tmp";
 
-/// True if `rel` (a relative path under the mirror root) matches any of the
-/// exclude patterns. Supports two forms: `*.<ext>` (suffix match) and bare
-/// substring. Hard-coded defaults that are basically always wanted —
-/// `.git`, `node_modules`, editor swap files — are layered in for free.
-fn is_excluded(rel: &str, user_excludes: &[String]) -> bool {
-    const DEFAULTS: &[&str] = &[".git/", "node_modules/", ".DS_Store", "Thumbs.db"];
-    const DEFAULT_EXT: &[&str] = &[".swp", ".swo", ".tmp", ".part", MIRROR_TEMP];
-    let rel_norm = rel.replace('\\', "/");
-    for d in DEFAULTS {
-        if rel_norm.contains(d) { return true; }
+/// Which way a mirror copies (`MirrorSpec::direction`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Direction {
+    Both,
+    /// From the server to this device only.
+    Download,
+    /// From this device to the server only.
+    Upload,
+}
+
+impl Direction {
+    fn of(spec: &MirrorSpec) -> Result<Direction, String> {
+        match spec.direction.as_str() {
+            "" | "both" => Ok(Direction::Both),
+            "download" => Ok(Direction::Download),
+            "upload" => Ok(Direction::Upload),
+            // A newer version's, maybe: better not run than run both ways.
+            other => Err(format!("Unknown mirror direction: {}", other)),
+        }
     }
-    for e in DEFAULT_EXT {
-        if rel_norm.ends_with(e) { return true; }
+
+    /// Which side wins a file both have, with different content. One way, it
+    /// is the side the mirror copies from.
+    fn conflict_mode(self, spec: &MirrorSpec) -> &str {
+        match self {
+            Direction::Both => &spec.conflict_resolution,
+            Direction::Download => "remote",
+            Direction::Upload => "local",
+        }
     }
-    for p in user_excludes {
-        let p = p.trim();
-        if p.is_empty() { continue; }
-        if let Some(ext) = p.strip_prefix("*.") {
-            if rel_norm.ends_with(&format!(".{}", ext)) { return true; }
+
+    /// Whether a move of the scan (its `action`) goes this way.
+    fn moves(self, action: &str) -> bool {
+        match self {
+            Direction::Both => true,
+            Direction::Download => action.starts_with("download-"),
+            Direction::Upload => action.starts_with("upload-"),
+        }
+    }
+
+    /// Whether the mirror writes to the server.
+    fn writes_there(self) -> bool {
+        self != Direction::Download
+    }
+
+    /// Whether the mirror writes on this device.
+    fn writes_here(self) -> bool {
+        self != Direction::Upload
+    }
+
+    /// What a real run tidies: only on the sides it writes to.
+    fn tidy(self) -> Tidy {
+        Tidy { here: self.writes_here(), there: self.writes_there() }
+    }
+}
+
+/// What a scan tidies on its way, on each side: the leftovers of a copy that
+/// was cut off (`MIRROR_TEMP`), and the times of a file both sides have the
+/// same (see `compare_files`). A preview tidies nothing.
+#[derive(Debug, Clone, Copy, Default)]
+struct Tidy {
+    /// On this device.
+    here: bool,
+    /// On the server.
+    there: bool,
+}
+
+/// Which files a mirror takes: those its "Only these" patterns name (every
+/// file when there are none), less those its "Skip these" patterns or the
+/// built-in skips name. Paths are relative to the mirror's top folder, with
+/// `/` between names.
+///
+/// A pattern with `*` or `?` is a glob: `*` stands for any part of a name,
+/// `?` for one character of it, and `**` for any number of folders. Without a
+/// `/`, it is matched against each name in the path (`*.sql` is a .sql file at
+/// any depth); with one, against the path from the top folder
+/// (`backups/**/*.sql`). A `/` at the end names folders only. A folder a
+/// pattern names comes with everything in it.
+///
+/// A pattern without `*` or `?` is matched anywhere in the path ("/" + the
+/// path, and a folder's ends with "/"). That is how skips always worked, so a
+/// mirror saved before there were globs still skips all it skipped then.
+#[derive(Default)]
+struct Filter {
+    only: Vec<Pattern>,
+    skip: Vec<Pattern>,
+}
+
+enum Pattern {
+    Word(String),
+    Glob { re: regex::Regex, anchored: bool, folders_only: bool },
+}
+
+impl Pattern {
+    fn new(text: &str) -> Result<Option<Pattern>, String> {
+        let p = text.trim().replace('\\', "/");
+        if p.is_empty() {
+            return Ok(None);
+        }
+        if !p.contains(['*', '?']) {
+            return Ok(Some(Pattern::Word(p)));
+        }
+        let folders_only = p.ends_with('/');
+        let body = p.trim_end_matches('/');
+        let anchored = body.contains('/');
+        let re = regex::Regex::new(&glob_regex(body.trim_start_matches('/')))
+            .map_err(|e| format!("Pattern {:?}: {}", text.trim(), e))?;
+        Ok(Some(Pattern::Glob { re, anchored, folders_only }))
+    }
+
+    /// Whether the pattern names `rel` or a folder it is in.
+    fn hits(&self, rel: &str, is_dir: bool) -> bool {
+        match self {
+            Pattern::Word(word) => {
+                let path = if is_dir { format!("/{}/", rel) } else { format!("/{}", rel) };
+                path.contains(word.as_str())
+            }
+            Pattern::Glob { re, anchored, folders_only } => {
+                let names: Vec<&str> = rel.split('/').collect();
+                let mut end = 0;
+                for (k, name) in names.iter().enumerate() {
+                    end += name.len() + usize::from(k > 0);
+                    let folder = k + 1 < names.len() || is_dir;
+                    if *folders_only && !folder {
+                        continue;
+                    }
+                    if re.is_match(if *anchored { &rel[..end] } else { name }) {
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+    }
+}
+
+/// A glob (see `Filter`) as a regex for a whole name or path.
+fn glob_regex(glob: &str) -> String {
+    let mut re = String::from("^");
+    let mut rest = glob;
+    while let Some(c) = rest.chars().next() {
+        if let Some(after) = rest.strip_prefix("**") {
+            let starts_a_name = rest.len() == glob.len() || glob[..glob.len() - rest.len()].ends_with('/');
+            if starts_a_name && after.starts_with('/') {
+                // `**/`: no folder, or any number of them.
+                re.push_str("(?:.*/)?");
+                rest = &after[1..];
+            } else {
+                re.push_str(".*");
+                rest = after;
+            }
             continue;
         }
-        if rel_norm.contains(p) { return true; }
+        match c {
+            '*' => re.push_str("[^/]*"),
+            '?' => re.push_str("[^/]"),
+            _ => re.push_str(&regex::escape(c.encode_utf8(&mut [0; 4]))),
+        }
+        rest = &rest[c.len_utf8()..];
     }
-    false
+    re.push('$');
+    re
+}
+
+impl Filter {
+    fn new(spec: &MirrorSpec) -> Result<Filter, String> {
+        let list = |texts: &[String]| -> Result<Vec<Pattern>, String> {
+            let mut out = Vec::new();
+            for text in texts {
+                out.extend(Pattern::new(text)?);
+            }
+            Ok(out)
+        };
+        Ok(Filter { only: list(&spec.includes)?, skip: list(&spec.excludes)? })
+    }
+
+    /// Whether `rel` is left out (a folder: with all that is in it), by a
+    /// built-in skip or by "Skip these".
+    fn skips(&self, rel: &str, is_dir: bool) -> bool {
+        builtin_skip(rel)
+            || (is_dir && builtin_skip(&format!("{}/", rel)))
+            || self.skip.iter().any(|p| p.hits(rel, is_dir))
+    }
+
+    /// Whether "Only these" takes `rel` (a folder: all that is in it), or
+    /// there are none.
+    fn keeps(&self, rel: &str, is_dir: bool) -> bool {
+        self.only.is_empty() || self.only.iter().any(|p| p.hits(rel, is_dir))
+    }
+
+    /// Whether the mirror takes `rel`: kept and not skipped.
+    fn takes(&self, rel: &str, is_dir: bool) -> bool {
+        self.keeps(rel, is_dir) && !self.skips(rel, is_dir)
+    }
+}
+
+/// The skips every mirror has: version control, packages, and the files
+/// editors and cut copies leave behind.
+fn builtin_skip(path: &str) -> bool {
+    const DEFAULTS: &[&str] = &[".git/", "node_modules/", ".DS_Store", "Thumbs.db"];
+    const DEFAULT_EXT: &[&str] = &[".swp", ".swo", ".tmp", ".part", MIRROR_TEMP];
+    // Every name on the path: a file in a folder named `build.tmp` is left out
+    // with the folder, as the scan leaves it out.
+    DEFAULTS.iter().any(|d| path.contains(d))
+        || path.split('/').any(|name| DEFAULT_EXT.iter().any(|e| name.ends_with(e)))
 }
 
 /// Translate a local path under `local_root` into the corresponding remote
@@ -490,6 +704,42 @@ async fn sftp_soft_delete(sftp: &SftpSession, remote_root: &str, target: &str) -
     Ok(())
 }
 
+/// The first thing in a server folder the mirror doesn't copy, by its path
+/// below the mirror's root: what the filter skips or "Only these" leaves out,
+/// a link or an entry of no type, or a folder that won't list (or is too big
+/// to look through). A soft delete moves a folder into the trash whole, so
+/// only a folder that is all the mirror's.
+async fn not_copied_inside(sftp: &SftpSession, remote_root: &str, folder: &str, filter: &Filter) -> Option<String> {
+    let prefix = format!("{}/", remote_root.trim_end_matches('/'));
+    let rel_of = |path: &str| path.strip_prefix(&prefix).unwrap_or(path).to_string();
+    let mut entries = 0usize;
+    let mut path_bytes = 0usize;
+    let mut stack = vec![(folder.to_string(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        if walk_refused(depth, entries, path_bytes).is_some() {
+            return Some(rel_of(&dir));
+        }
+        let Ok(read) = crate::sftp_listing::read_dir(sftp, &dir).await else {
+            return Some(rel_of(&dir));
+        };
+        for entry in read {
+            entries = entries.saturating_add(1);
+            let name = entry.file_name();
+            if !crate::is_safe_dir_entry_name(&name) { continue; }
+            let path = format!("{}/{}", dir.trim_end_matches('/'), name);
+            let rel = rel_of(&path);
+            let kind = entry.file_type();
+            if kind.is_dir() && !filter.skips(&rel, true) {
+                path_bytes = path_bytes.saturating_add(path.len());
+                stack.push((path, depth + 1));
+            } else if !(kind.is_file() && filter.takes(&rel, false)) {
+                return Some(rel);
+            }
+        }
+    }
+    None
+}
+
 /// What the server said, once. OpenSSH's message is the status's own name,
 /// so the error's "code: message" reads "Permission denied: Permission
 /// denied".
@@ -594,17 +844,18 @@ async fn sftp_sha256(sftp: &SftpSession, remote: &str) -> Result<[u8; 32], Strin
     Ok(hasher.finalize().into())
 }
 
-/// `settle`: when the hashes say "the same" across two times, the copy gets
-/// the local file's times, so the next start needn't hash it again (a copy
-/// uploaded before uploads set them). Only in a real run: a dry run or a
-/// scan changes nothing on the server.
+/// `tidy`: when the hashes say "the same" across two times, one copy gets
+/// the other's time, so the next start needn't hash it again (a copy uploaded
+/// before uploads set them): the server's copy gets this one's, or, when the
+/// server is not to be written to, this one gets the server's. Only in a real
+/// run: a dry run or a scan changes nothing.
 async fn compare_files(
     sftp: &SftpSession,
     local: &Path,
     remote: &str,
     local_meta: &std::fs::Metadata,
     remote_attr: &FileAttributes,
-    settle: bool,
+    tidy: Tidy,
 ) -> Result<CompareResult, String> {
     let local_size = local_meta.len();
     let remote_size = remote_attr.size.unwrap_or(0);
@@ -628,9 +879,13 @@ async fn compare_files(
     let lh = local_sha256(local).await?;
     let rh = sftp_sha256(sftp, remote).await?;
     if lh == rh {
-        if settle {
+        if tidy.there {
             if let Some(times) = times_of(local_meta) {
                 let _ = sftp.set_metadata(remote, times).await;
+            }
+        } else if tidy.here {
+            if let Some(secs) = remote_attr.mtime {
+                let _ = filetime::set_file_mtime(local, filetime::FileTime::from_unix_time(i64::from(secs), 0));
             }
         }
         return Ok(CompareResult::Identical);
@@ -651,6 +906,8 @@ pub async fn dry_run(
     if !local_root.is_dir() {
         return Err(format!("local path not a directory: {}", spec.local));
     }
+    let direction = Direction::of(&spec)?;
+    let filter = Filter::new(&spec)?;
     let sftp = files.open().await?;
 
     let mut entries = Vec::new();
@@ -664,13 +921,64 @@ pub async fn dry_run(
     // split avoids hashing each ambiguous file twice.
     let mut scanned = 0u32;
     let mut tree = RemoteTree { coarse_times: files.coarse_times(), ..RemoteTree::default() };
-    walk_remote(&sftp, &spec.remote, &spec.remote, &spec.excludes,
-                &mut tree, &mut scanned, &mut HashSet::new(), false).await?;
-    walk_local(&local_root, &local_root, &spec.remote, &spec.excludes, &sftp,
-               &spec.conflict_resolution, &tree,
-               &mut entries, &mut total_bytes, &mut seen, &mut scanned, &mut Vec::new(), false).await?;
-    remote_only(&tree, &seen, &mut entries, &mut total_bytes);
-    Ok(DryRunReport { entries, total_bytes })
+    walk_remote(&sftp, &spec.remote, &spec.remote, &filter,
+                &mut tree, &mut scanned, &mut HashSet::new(), Tidy::default()).await?;
+    needs_server_folder(direction, &tree, &spec.remote)?;
+    tree.case = CaseClashes::of_server(direction.writes_here() && folds_case(&local_root), &tree.found);
+    walk_local(&local_root, &local_root, &spec.remote, &filter, &sftp,
+               direction.conflict_mode(&spec), &mut tree,
+               &mut entries, &mut total_bytes, &mut seen, &mut scanned, &mut Vec::new(), Tidy::default()).await?;
+    remote_only(&tree, &filter, &seen, &mut entries, &mut total_bytes);
+    one_way(direction, &mut entries, &mut total_bytes);
+    Ok(DryRunReport { entries, total_bytes, case_clashes: tree.case.shown() })
+}
+
+/// A copy from the server alone needs the server's folder: without it (a
+/// mistyped path, or one that won't list) the copy would end "done" with
+/// nothing copied.
+fn needs_server_folder(direction: Direction, tree: &RemoteTree, remote: &str) -> Result<(), String> {
+    if direction != Direction::Download {
+        return Ok(());
+    }
+    if tree.no_root {
+        return Err(format!("The server has no folder {}.", remote));
+    }
+    match tree.unlisted.iter().find(|(rel, _)| rel.is_empty()) {
+        Some((_, why)) => Err(format!("Couldn't list the server folder {}: {}", remote, why)),
+        None => Ok(()),
+    }
+}
+
+/// Leaves the moves of a scan that go the mirror's way, and their size.
+fn one_way(direction: Direction, moves: &mut Vec<DryRunEntry>, total: &mut u64) {
+    if direction == Direction::Both {
+        return;
+    }
+    moves.retain(|e| direction.moves(&e.action));
+    *total = moves.iter().fold(0u64, |sum, e| sum.saturating_add(e.size));
+}
+
+/// The folders the first sync makes, as (on the server, here): those one
+/// side has and the other doesn't, on the sides the mirror writes to, when
+/// the filter takes all that is in them. A folder with files it takes comes
+/// with its first file anyway; an empty one only this way.
+fn folders_to_make<'a>(
+    direction: Direction,
+    filter: &Filter,
+    local_dirs: &'a [String],
+    remote_dirs: &'a HashSet<String>,
+) -> (Vec<&'a String>, Vec<&'a String>) {
+    let local_set: HashSet<&String> = local_dirs.iter().collect();
+    let up = local_dirs
+        .iter()
+        .filter(|rel| direction.writes_there() && !remote_dirs.contains(*rel) && filter.keeps(rel, true))
+        .collect();
+    let mut down: Vec<&String> = remote_dirs
+        .iter()
+        .filter(|rel| direction.writes_here() && !local_set.contains(rel) && filter.keeps(rel, true))
+        .collect();
+    down.sort();
+    (up, down)
 }
 
 // ---------------------------------------------------------------------------
@@ -1036,7 +1344,7 @@ async fn shell_sync_scan(sftp: &SftpSession, targets: &[ShellSyncTarget]) -> Res
                 Some(a) if a.is_symlink() => "skip-link",
                 Some(a) if a.is_dir() => "skip-folder",
                 Some(a) if a.permissions.is_some() && !a.is_regular() => "skip-other",
-                Some(a) => match compare_files(sftp, &local, &remote, &meta, a, false).await? {
+                Some(a) => match compare_files(sftp, &local, &remote, &meta, a, Tidy::default()).await? {
                     CompareResult::Identical => continue,
                     CompareResult::LocalNewer => "update",
                     CompareResult::RemoteNewer => "server-newer",
@@ -1179,7 +1487,8 @@ pub async fn shell_sync_push(
 /// direction using the mirror's `conflict_resolution` setting. Every
 /// visited rel path goes into `seen` so remote_only can identify which
 /// remote files weren't covered here and need a download-new entry.
-/// `scanned` increments once per file visited (for progress UI).
+/// `scanned` increments once per file visited (for progress UI). Files the
+/// filter doesn't take are left out, and folders it skips with all in them.
 ///
 /// An explicit stack, as in walk_remote: a recursive `async fn` polls one more
 /// frame per level, and a deep enough tree overflows the worker's stack. The
@@ -1188,16 +1497,16 @@ async fn walk_local(
     root: &Path,
     dir: &Path,
     remote_root: &str,
-    excludes: &[String],
+    filter: &Filter,
     sftp: &SftpSession,
     conflict_mode: &str,
-    tree: &RemoteTree,
+    tree: &mut RemoteTree,
     out: &mut Vec<DryRunEntry>,
     total: &mut u64,
     seen: &mut HashSet<String>,
     scanned: &mut u32,
     dirs: &mut Vec<String>,
-    settle: bool,
+    tidy: Tidy,
 ) -> Result<(), String> {
     // With each folder, whether the walk of the server saw into it.
     let mut stack = vec![(dir.to_path_buf(), tree.hides(""))];
@@ -1206,21 +1515,27 @@ async fn walk_local(
         while let Some(entry) = rd.next_entry().await.map_err(|e| format!("dir iter: {}", e))? {
             let path = entry.path();
             let rel = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
-            if settle && rel.ends_with(MIRROR_TEMP) {
+            if tidy.here && rel.ends_with(MIRROR_TEMP) {
                 let _ = tokio::fs::remove_file(&path).await;
                 continue;
             }
-            if is_excluded(&rel, excludes) { continue; }
+            // Before the filter: a file it leaves out here would still take
+            // a download of the server's name in another case.
+            if tree.case.meets_local(&rel) { continue; }
+            // What a skip names as a file it names as a folder too, so this
+            // goes before the look at what it is.
+            if filter.skips(&rel, false) { continue; }
             let meta = match entry.metadata().await { Ok(m) => m, Err(_) => continue };
             if meta.is_dir() {
                 // A folder pattern names it with its "/" (`node_modules/`).
-                if is_excluded(&format!("{}/", rel), excludes) { continue; }
+                if filter.skips(&rel, true) { continue; }
                 let hidden = hidden || tree.hides(&rel);
                 dirs.push(rel);
                 stack.push((path, hidden));
                 continue;
             }
             if !meta.is_file() { continue; } // skip symlinks / sockets / pipes
+            if !filter.keeps(&rel, false) { continue; }
             *scanned = scanned.saturating_add(1);
             let remote_path = match local_to_remote(&path, root, remote_root) {
                 Some(r) => r, None => continue,
@@ -1238,7 +1553,7 @@ async fn walk_local(
                 // Missing on the other side is never a conflict — copy across.
                 None => "upload-new",
                 Some(attr) => {
-                    let cmp = compare_files(sftp, &path, &remote_path, &meta, &attr, settle).await?;
+                    let cmp = compare_files(sftp, &path, &remote_path, &meta, &attr, tidy).await?;
                     match cmp {
                         CompareResult::Identical => continue,
                         // Same-content cases that *do* differ — pick a side per mode.
@@ -1293,6 +1608,144 @@ struct RemoteTree {
     /// What may be there though the walk didn't look: a folder that wouldn't
     /// list (the root as ""), and the trash, which it leaves out.
     unread: HashSet<String>,
+    /// The folders that wouldn't list, other than for not being there, with
+    /// the server's reason. What is in them isn't copied, which a run says.
+    unlisted: Vec<(String, String)>,
+    /// The server has no folder at the root.
+    no_root: bool,
+    /// Names that would land on one file here.
+    case: CaseClashes,
+}
+
+/// Names that differ only in letter case, for a local folder that takes them
+/// for one name (as Windows and macOS do): the server's `A.txt` and `a.txt`
+/// would be copied onto one file here, and the next scan would find that file
+/// changed and copy it over the server's `A.txt`. A local `readme.md` and the
+/// server's `README.md` meet the same way. So where the mirror writes here,
+/// such names are left alone, with all that is below them, and the mirror
+/// says which.
+#[derive(Default)]
+struct CaseClashes {
+    /// The mirror writes here, into a folder that doesn't tell case apart.
+    on: bool,
+    /// The server's paths by their folded form, as walk_remote found them.
+    remote: HashMap<String, String>,
+    /// The folded paths where names clash.
+    at: HashSet<String>,
+    /// Those names, as each side spells them.
+    names: BTreeSet<String>,
+}
+
+/// A path as a folder that doesn't tell case apart reads it.
+fn fold_case(rel: &str) -> String {
+    rel.to_lowercase()
+}
+
+impl CaseClashes {
+    /// The clashes among the server's names, when `on`.
+    fn of_server(on: bool, found: &BTreeMap<String, FileAttributes>) -> CaseClashes {
+        let mut clashes = CaseClashes { on, ..CaseClashes::default() };
+        if !on {
+            return clashes;
+        }
+        for rel in found.keys() {
+            let key = fold_case(rel);
+            match clashes.remote.get(&key) {
+                Some(other) if other != rel => {
+                    let other = other.clone();
+                    clashes.add(key, [other, rel.clone()]);
+                }
+                Some(_) => {}
+                None => {
+                    clashes.remote.insert(key, rel.clone());
+                }
+            }
+        }
+        clashes
+    }
+
+    fn add(&mut self, key: String, names: [String; 2]) {
+        self.at.insert(key);
+        self.names.extend(names);
+    }
+
+    /// Whether `rel`, as either side spells it, is at or below a clash.
+    fn hits(&self, rel: &str) -> bool {
+        if self.at.is_empty() {
+            return false;
+        }
+        let key = fold_case(rel);
+        let hit = key.match_indices('/').map(|(i, _)| &key[..i]).chain([key.as_str()]).any(|k| self.at.contains(k));
+        hit
+    }
+
+    /// Whether a local entry is left alone: it is at or below a clash, or the
+    /// server spells its name in another case (then the server's is left too).
+    fn meets_local(&mut self, rel: &str) -> bool {
+        if !self.on {
+            return false;
+        }
+        if self.hits(rel) {
+            return true;
+        }
+        let key = fold_case(rel);
+        match self.remote.get(&key) {
+            Some(theirs) if theirs != rel => {
+                let theirs = theirs.clone();
+                self.add(key, [theirs, rel.to_string()]);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The clashing names to tell about: what is below one goes with it.
+    fn shown(&self) -> Vec<String> {
+        self.names
+            .iter()
+            .filter(|name| {
+                let key = fold_case(name);
+                !key.match_indices('/').any(|(i, _)| self.at.contains(&key[..i]))
+            })
+            .cloned()
+            .collect()
+    }
+}
+
+/// Whether a local folder takes names that differ only in letter case for one
+/// name: Windows and macOS as they come, a phone's shared storage, a FAT
+/// drive. Asked by the folder's own name with its letters in the other case;
+/// a name with no letters to turn leaves it to the system's usual answer.
+fn folds_case(root: &Path) -> bool {
+    let usual = cfg!(any(windows, target_os = "macos", target_os = "ios", target_os = "android"));
+    let (Some(parent), Some(name)) = (root.parent(), root.file_name().and_then(|n| n.to_str())) else {
+        return usual;
+    };
+    let turned: String = name
+        .chars()
+        .map(|c| if c.is_ascii_lowercase() { c.to_ascii_uppercase() } else { c.to_ascii_lowercase() })
+        .collect();
+    if turned == name {
+        return usual;
+    }
+    match (std::fs::metadata(root), std::fs::metadata(parent.join(&turned))) {
+        (Ok(this), Ok(that)) => same_entry(&this, &that),
+        (Ok(_), Err(_)) => false,
+        _ => usual,
+    }
+}
+
+#[cfg(unix)]
+fn same_entry(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    (a.dev(), a.ino()) == (b.dev(), b.ino())
+}
+
+/// Two folders whose names differ only in case, side by side, need a folder
+/// with case told apart switched on: too rare on Windows to ask about.
+#[cfg(not(unix))]
+fn same_entry(_: &std::fs::Metadata, _: &std::fs::Metadata) -> bool {
+    true
 }
 
 impl RemoteTree {
@@ -1319,7 +1772,10 @@ impl RemoteTree {
 /// error — the user may legitimately be mirroring into a fresh remote
 /// path that the upload pass will create. We hard-skip `.submarine-trash`
 /// so the soft-delete archive never gets dragged back into the local
-/// tree.
+/// tree. What the filter skips is left out (a folder with all in it), and
+/// plain files it doesn't take. A link or an entry of no type stays in, as it
+/// may be a folder with files the filter takes (see `RemoteTree::hides`);
+/// remote_only leaves it out.
 ///
 /// An explicit stack of (folder, depth), as in sftp_download_dir. Boxed
 /// recursion moves the future to the heap but not the polling: every wake goes
@@ -1329,11 +1785,11 @@ async fn walk_remote(
     sftp: &SftpSession,
     remote_root: &str,
     remote_dir: &str,
-    excludes: &[String],
+    filter: &Filter,
     tree: &mut RemoteTree,
     scanned: &mut u32,
     dirs: &mut HashSet<String>,
-    settle: bool,
+    tidy: Tidy,
 ) -> Result<(), String> {
     let trimmed_root = remote_root.trim_end_matches('/').to_string();
     let prefix = format!("{}/", trimmed_root);
@@ -1351,8 +1807,12 @@ async fn walk_remote(
             // server said just that, walk_local still asks about its files.
             Err(e @ SftpError::Limited(_)) => return Err(format!("{}: {}", remote_dir, e)),
             Err(e) => {
+                let rel = remote_dir.strip_prefix(&prefix).unwrap_or("").to_string();
                 if !is_no_such_file(&e) {
-                    tree.unread.insert(remote_dir.strip_prefix(&prefix).unwrap_or("").to_string());
+                    tree.unread.insert(rel.clone());
+                    tree.unlisted.push((rel, sftp_reason(&e)));
+                } else if rel.is_empty() {
+                    tree.no_root = true;
                 }
                 continue;
             }
@@ -1374,16 +1834,17 @@ async fn walk_remote(
                 tree.unread.insert(rel);
                 continue;
             }
-            if settle && rel.ends_with(MIRROR_TEMP) {
+            if tidy.there && rel.ends_with(MIRROR_TEMP) {
                 let _ = sftp.remove_file(remote_path.as_str()).await;
                 continue;
             }
-            if is_excluded(&rel, excludes) { continue; }
+            if filter.skips(&rel, false) { continue; }
+            if entry.file_type().is_file() && !filter.keeps(&rel, false) { continue; }
             path_bytes = path_bytes.saturating_add(rel.len());
             tree.found.insert(rel.clone(), entry.metadata());
 
             if entry.file_type().is_dir() {
-                if is_excluded(&format!("{}/", rel), excludes) { continue; }
+                if filter.skips(&rel, true) { continue; }
                 dirs.insert(rel);
                 path_bytes = path_bytes.saturating_add(remote_path.len());
                 stack.push((remote_path, depth + 1));
@@ -1396,10 +1857,11 @@ async fn walk_remote(
 }
 
 /// The files only the server has: walk_local already decided the fate of the
-/// others (`seen`), and what is left becomes a download-new entry.
-fn remote_only(tree: &RemoteTree, seen: &HashSet<String>, out: &mut Vec<DryRunEntry>, total: &mut u64) {
+/// others (`seen`), and what is left becomes a download-new entry, if the
+/// filter takes it and no other name differs from it only in case.
+fn remote_only(tree: &RemoteTree, filter: &Filter, seen: &HashSet<String>, out: &mut Vec<DryRunEntry>, total: &mut u64) {
     for (rel, attr) in &tree.found {
-        if attr.file_type().is_dir() || seen.contains(rel) { continue; }
+        if attr.file_type().is_dir() || seen.contains(rel) || !filter.keeps(rel, false) || tree.case.hits(rel) { continue; }
         let size = attr.size.unwrap_or(0);
         out.push(DryRunEntry { path: rel.clone(), size, action: "download-new".into() });
         *total = total.saturating_add(size);
@@ -1410,24 +1872,44 @@ fn remote_only(tree: &RemoteTree, seen: &HashSet<String>, out: &mut Vec<DryRunEn
 // Public entry — start_mirror
 // ---------------------------------------------------------------------------
 
+/// Starts a mirror: the first sync, then the watcher, or with `once` the
+/// first sync alone (it ends as "done"). `spec.local` is the resolved folder
+/// the mirror works in, `asked_local` the one it was asked for (its status
+/// carries that one).
 pub async fn start(
     app: AppHandle,
     session_id: String,
     files: Files,
     map: MirrorMap,
     spec: MirrorSpec,
+    asked_local: String,
+    once: bool,
 ) -> Result<String, String> {
     let id = next_mirror_id();
     let local_root = PathBuf::from(&spec.local);
     if !local_root.is_dir() {
         return Err(format!("local path not a directory: {}", spec.local));
     }
+    // Here rather than in the worker: a pattern that won't do is told at once.
+    Filter::new(&spec)?;
+    if Direction::of(&spec)? == Direction::Download && !once {
+        return Err("A mirror from the server to this device runs once: nothing tells it about changes on the server.".into());
+    }
+    // One worker per pair: two would race on the same files and temp names,
+    // and Stop would stop only one of them.
+    for m in map.lock().await.values() {
+        let s = m.status.lock().await;
+        if s.session_id == session_id && s.local == asked_local && s.remote == spec.remote {
+            return Err("This mirror is already running. Stop it first.".into());
+        }
+    }
 
     let status = MirrorStatus {
         id: id.clone(),
         session_id: session_id.clone(),
-        local: spec.local.clone(),
+        local: asked_local,
         remote: spec.remote.clone(),
+        direction: spec.direction.clone(),
         state: "starting".into(),
         queue_depth: 0,
         uploaded: 0,
@@ -1436,6 +1918,9 @@ pub async fn start(
         scanned: 0,
         transfer_total: 0,
         transfer_done: 0,
+        failed: 0,
+        case_skipped: 0,
+        once,
         last_event_ms: now_ms(),
         error: None,
     };
@@ -1456,7 +1941,7 @@ pub async fn start(
     let spec_t = spec.clone();
     let join = tauri::async_runtime::spawn(async move {
         let run = run_mirror(app_t.clone(), session_t.clone(), id_t.clone(), files,
-                             spec_t, Arc::clone(&status_t), stop_rx);
+                             spec_t, Arc::clone(&status_t), stop_rx, once);
         // A worker cut off by `stop` ends like one that stopped: the card and
         // the map entry go the same way. `Ok` alone: a sender dropped unused
         // is no signal.
@@ -1466,8 +1951,12 @@ pub async fn start(
         };
         match res {
             Ok(()) => {
-                set_state(&app_t, &status_t, "stopped", None).await;
-                emit_log(&app_t, &session_t, &id_t, "info", "stopped", None, None);
+                // A run once that got to its end said so ("done").
+                let done = status_t.lock().await.state == "done";
+                if !done {
+                    set_state(&app_t, &status_t, "stopped", None).await;
+                    emit_log(&app_t, &session_t, &id_t, "info", "stopped", None, None);
+                }
             }
             Err(e) => {
                 emit_log(&app_t, &session_t, &id_t, "error", "fatal", None, Some(e.clone()));
@@ -1570,6 +2059,7 @@ async fn unless_stopped<T>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_mirror(
     app: AppHandle,
     session_id: String,
@@ -1578,8 +2068,11 @@ async fn run_mirror(
     spec: MirrorSpec,
     status: Arc<Mutex<MirrorStatus>>,
     mut stop_rx: oneshot::Receiver<()>,
+    once: bool,
 ) -> Result<(), String> {
     let local_root = PathBuf::from(&spec.local);
+    let direction = Direction::of(&spec)?;
+    let filter = Filter::new(&spec)?;
     // Shared so the parallel transfer pool can hold references concurrently.
     // SftpSession is internally async-safe — concurrent ops multiplex over
     // request IDs on the same channel.
@@ -1598,36 +2091,64 @@ async fn run_mirror(
     let mut scanned = 0u32;
     let mut local_dirs = Vec::new();
     let mut remote_dirs = HashSet::new();
+    let mut tree = RemoteTree { coarse_times, ..RemoteTree::default() };
+    let mut unlisted = Vec::new();
     // A big tree over a slow link takes hours, and Stop, Disconnect and Lock
     // all wait for this worker.
     let scan = async {
-        let mut tree = RemoteTree { coarse_times, ..RemoteTree::default() };
-        walk_remote(&*sftp, &spec.remote, &spec.remote, &spec.excludes,
-                    &mut tree, &mut scanned, &mut remote_dirs, true).await?;
-        walk_local(&local_root, &local_root, &spec.remote, &spec.excludes,
-                   &*sftp, &spec.conflict_resolution, &tree,
-                   &mut work, &mut total, &mut seen, &mut scanned, &mut local_dirs, true).await?;
-        remote_only(&tree, &seen, &mut work, &mut total);
+        walk_remote(&*sftp, &spec.remote, &spec.remote, &filter,
+                    &mut tree, &mut scanned, &mut remote_dirs, direction.tidy()).await?;
+        needs_server_folder(direction, &tree, &spec.remote)?;
+        unlisted = std::mem::take(&mut tree.unlisted);
+        tree.case = CaseClashes::of_server(direction.writes_here() && folds_case(&local_root), &tree.found);
+        walk_local(&local_root, &local_root, &spec.remote, &filter,
+                   &*sftp, direction.conflict_mode(&spec), &mut tree,
+                   &mut work, &mut total, &mut seen, &mut scanned, &mut local_dirs, direction.tidy()).await?;
+        remote_only(&tree, &filter, &seen, &mut work, &mut total);
+        one_way(direction, &mut work, &mut total);
         Ok::<(), String>(())
     };
     match unless_stopped(&mut stop_rx, scan).await {
         Some(scanned_all) => scanned_all?,
         None => return Ok(()),
     }
+    // Names that would land on one file here are left alone, and told: the
+    // log names some, the card counts all.
+    let clashes = tree.case.shown();
+    const CLASHES_LOGGED: usize = 50;
+    for name in clashes.iter().take(CLASHES_LOGGED) {
+        emit_log(&app, &session_id, &mirror_id, "warn", "case-clash", Some(name.clone()),
+                 Some("Another name here or on the server differs from this one only in letter case, \
+                       and this folder takes them for one. Left alone: rename one of them to mirror it.".into()));
+    }
+    if clashes.len() > CLASHES_LOGGED {
+        emit_log(&app, &session_id, &mirror_id, "warn", "case-clash", None,
+                 Some(format!("{} more names like these are left alone", clashes.len() - CLASHES_LOGGED)));
+    }
+    remote_dirs.retain(|rel| !tree.case.hits(rel));
+    // What is in a server folder that wouldn't list isn't copied: each one
+    // counts as failed, so a run once doesn't end "0 failed" without it.
+    for (rel, why) in &unlisted {
+        let shown = if rel.is_empty() { spec.remote.clone() } else { rel.clone() };
+        emit_log(&app, &session_id, &mirror_id, "warn", "list-fail", Some(shown),
+                 Some(format!("Couldn't list this server folder, so it was left out: {}", why)));
+    }
+    if !unlisted.is_empty() {
+        let mut s = status.lock().await;
+        s.failed = s.failed.saturating_add(unlisted.len().try_into().unwrap_or(u32::MAX));
+    }
     // Folders, empty ones too, end up on both sides: one with files would
     // come with its first file anyway, an empty one only this way (the
     // watcher does the same for a folder made while it runs).
-    let local_set: HashSet<&String> = local_dirs.iter().collect();
-    for rel in &local_dirs {
-        if remote_dirs.contains(rel) { continue; }
+    let (up, down) = folders_to_make(direction, &filter, &local_dirs, &remote_dirs);
+    for rel in up {
         let local_path = local_root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
         let Some(remote) = local_to_remote(&local_path, &local_root, &spec.remote) else { continue };
         if let Err(e) = sftp_mkdir_p(&sftp, &remote).await {
             emit_log(&app, &session_id, &mirror_id, "warn", "mkdir-fail", Some(rel.clone()), Some(e));
         }
     }
-    for rel in &remote_dirs {
-        if local_set.contains(rel) { continue; }
+    for rel in down {
         let local_path = local_root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
         if let Err(e) = tokio::fs::create_dir_all(&local_path).await {
             emit_log(&app, &session_id, &mirror_id, "warn", "mkdir-fail", Some(rel.clone()), Some(e.to_string()));
@@ -1636,6 +2157,7 @@ async fn run_mirror(
     {
         let mut s = status.lock().await;
         s.scanned = scanned;
+        s.case_skipped = clashes.len() as u32;
         s.transfer_total = work.len() as u32;
         s.transfer_done = 0;
     }
@@ -1700,6 +2222,7 @@ async fn run_mirror(
                     {
                         let mut s = status.lock().await;
                         s.transfer_done = s.transfer_done.saturating_add(1);
+                        s.failed = s.failed.saturating_add(1);
                     }
                     emit_update(&app, &status.lock().await.clone()).await;
                     emit_log(&app, &session_id, &mirror_id, "error",
@@ -1731,6 +2254,7 @@ async fn run_mirror(
                     {
                         let mut s = status.lock().await;
                         s.transfer_done = s.transfer_done.saturating_add(1);
+                        s.failed = s.failed.saturating_add(1);
                     }
                     emit_update(&app, &status.lock().await.clone()).await;
                     emit_log(&app, &session_id, &mirror_id, "error",
@@ -1741,6 +2265,16 @@ async fn run_mirror(
             // Refill the slot the finished task vacated.
             if let Some(e) = iter.next() { spawn_one(&mut set, e); }
         }
+    }
+
+    if once {
+        let summary = {
+            let s = status.lock().await;
+            format!("{} downloaded, {} uploaded, {} failed", s.downloaded, s.uploaded, s.failed)
+        };
+        set_state(&app, &status, "done", None).await;
+        emit_log(&app, &session_id, &mirror_id, "info", "done", None, Some(summary));
+        return Ok(());
     }
 
     // --- Watcher phase ---
@@ -1832,7 +2366,7 @@ async fn run_mirror(
                 // An entry that is in this batch itself gets its turn here.
                 let in_batch: HashSet<PathBuf> = paths.iter().cloned().collect();
                 for path in paths {
-                    let mut found = match process_event(&app, &session_id, &mirror_id, &local_root, &spec,
+                    let mut found = match process_event(&app, &session_id, &mirror_id, &local_root, &spec, &filter,
                                                         &sftp, &status, &path).await {
                         Ok(found) => found,
                         Err(e) => {
@@ -1852,7 +2386,7 @@ async fn run_mirror(
             _ = std::future::ready(()), if !backlog.is_empty() => {
                 for _ in 0..BACKLOG_AT_ONCE {
                     let Some(path) = backlog.pop_front() else { break };
-                    let found = match process_event(&app, &session_id, &mirror_id, &local_root, &spec,
+                    let found = match process_event(&app, &session_id, &mirror_id, &local_root, &spec, &filter,
                                                     &sftp, &status, &path).await {
                         Ok(found) => found,
                         Err(e) => {
@@ -1900,6 +2434,18 @@ async fn dir_entries(dir: &Path) -> Vec<PathBuf> {
     found
 }
 
+/// Whether a path that is gone here goes on the server too, by what the
+/// server has there (`is_dir`; `None`: a link, an entry of no type, or no
+/// answer). Only what the mirror takes: what it skips, or what "Only these"
+/// doesn't take, was never its to copy, so it isn't its to delete. Not knowing
+/// which it is, it goes by the narrower "Only these" and the wider skips.
+fn may_delete(filter: &Filter, rel: &str, is_dir: Option<bool>) -> bool {
+    match is_dir {
+        Some(is_dir) => filter.takes(rel, is_dir),
+        None => filter.keeps(rel, false) && !filter.skips(rel, true),
+    }
+}
+
 /// Apply a single debounced FS event. Because the debouncer collapses
 /// bursts, we only care about the *current* state of the path: still
 /// present → upload (overwrites), gone → delete on remote.
@@ -1907,34 +2453,40 @@ async fn dir_entries(dir: &Path) -> Vec<PathBuf> {
 /// Returns more paths to handle the same way: the entries of a directory
 /// that was new to the server. An error means the mirror can't go on (the
 /// folder it mirrors is gone, see `local_root_present`).
+#[allow(clippy::too_many_arguments)]
 async fn process_event(
     app: &AppHandle,
     session_id: &str,
     mirror_id: &str,
     local_root: &Path,
     spec: &MirrorSpec,
+    filter: &Filter,
     sftp: &SftpSession,
     status: &Arc<Mutex<MirrorStatus>>,
     path: &Path,
 ) -> Result<Vec<PathBuf>, String> {
-    // Excludes — apply BEFORE we look at metadata so we don't even stat
+    // Skips — apply BEFORE we look at metadata so we don't even stat
     // huge dirs like node_modules.
     let rel = path.strip_prefix(local_root).map(|p| p.to_string_lossy().replace('\\', "/"))
         .unwrap_or_default();
-    if rel.is_empty() || is_excluded(&rel, &spec.excludes) { return Ok(Vec::new()); }
+    if rel.is_empty() || filter.skips(&rel, false) { return Ok(Vec::new()); }
     let remote = match local_to_remote(path, local_root, &spec.remote) { Some(r) => r, None => return Ok(Vec::new()) };
 
     match tokio::fs::metadata(path).await {
         Ok(meta) if meta.is_dir() => {
             // The patterns name a directory with its "/" (`node_modules/`).
-            if is_excluded(&format!("{}/", rel), &spec.excludes) { return Ok(Vec::new()); }
+            if filter.skips(&rel, true) { return Ok(Vec::new()); }
             // On the server already: nothing to do. A change inside it comes
             // with a path of its own.
             if sftp.metadata(&remote).await.is_ok() { return Ok(Vec::new()); }
-            if let Err(e) = sftp_mkdir_p(sftp, &remote).await {
-                emit_log(app, session_id, mirror_id, "warn", "mkdir-fail",
-                         Some(rel), Some(e));
-                return Ok(Vec::new());
+            // Made there only when "Only these" takes all of it, as in the
+            // first sync. The files in it it takes make it there anyway.
+            if filter.keeps(&rel, true) {
+                if let Err(e) = sftp_mkdir_p(sftp, &remote).await {
+                    emit_log(app, session_id, mirror_id, "warn", "mkdir-fail",
+                             Some(rel), Some(e));
+                    return Ok(Vec::new());
+                }
             }
             // New to the server. A directory that was moved or renamed into
             // place is named by the watcher once, with nothing about what is
@@ -1946,11 +2498,11 @@ async fn process_event(
             let mut entries = dir_entries(path).await;
             entries.retain(|entry| {
                 let rel = entry.strip_prefix(local_root).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
-                !rel.is_empty() && !is_excluded(&rel, &spec.excludes)
+                !rel.is_empty() && !filter.skips(&rel, false)
             });
             return Ok(entries);
         }
-        Ok(meta) if meta.is_file() => {
+        Ok(meta) if meta.is_file() && filter.keeps(&rel, false) => {
             // The debounced FS event tells us the user JUST touched this file.
             // Any prior mtime guard here silently dropped edits under two very
             // common conditions:
@@ -1974,11 +2526,16 @@ async fn process_event(
                     emit_log(app, session_id, mirror_id, "info", "upload",
                              Some(rel), Some(format!("{} bytes", meta.len())));
                 }
-                Err(e) => emit_log(app, session_id, mirror_id, "error", "upload-fail",
-                                   Some(rel), Some(e)),
+                Err(e) => {
+                    {
+                        let mut s = status.lock().await;
+                        s.failed = s.failed.saturating_add(1);
+                    }
+                    emit_log(app, session_id, mirror_id, "error", "upload-fail", Some(rel), Some(e));
+                }
             }
         }
-        Ok(_) => { /* symlink/special — skip */ }
+        Ok(_) => { /* a file "Only these" doesn't take, a symlink/special — skip */ }
         Err(ref e) if e.kind() == std::io::ErrorKind::NotFound => {
             // Local path is gone → remove on remote (or soft-delete). ONLY
             // NotFound counts as "deleted"; every other io::ErrorKind is a
@@ -1994,8 +2551,32 @@ async fn process_event(
             if !local_root_present(local_root).await {
                 return Err(LOCAL_ROOT_GONE.into());
             }
+            // What it was went with it. What the server has there says
+            // whether the mirror takes it: a pattern may name folders only.
+            let is_dir = match sftp.symlink_metadata(&remote).await {
+                Ok(attr) => match attr.file_type() {
+                    FileType::Dir => Some(true),
+                    FileType::File => Some(false),
+                    _ => None,
+                },
+                // Nothing there to delete.
+                Err(e) if is_no_such_file(&e) => return Ok(Vec::new()),
+                Err(_) => None,
+            };
+            if !may_delete(filter, &rel, is_dir) { return Ok(Vec::new()); }
             let res = if spec.soft_delete {
-                sftp_soft_delete(sftp, &spec.remote, &remote).await
+                // A folder goes whole, so only one that is all the mirror's:
+                // what it doesn't copy stays where it is, as with deletes for
+                // good (RMDIR takes an empty folder only). Its files the
+                // mirror copied come with paths of their own when they were
+                // deleted here too.
+                match is_dir {
+                    Some(true) => match not_copied_inside(sftp, &spec.remote, &remote, filter).await {
+                        Some(other) => Err(format!("Kept on the server: it holds {}, which this mirror doesn't copy.", other)),
+                        None => sftp_soft_delete(sftp, &spec.remote, &remote).await,
+                    },
+                    _ => sftp_soft_delete(sftp, &spec.remote, &remote).await,
+                }
             } else {
                 sftp_hard_delete(sftp, &remote).await
             };
@@ -2010,8 +2591,13 @@ async fn process_event(
                              if spec.soft_delete { "soft-delete" } else { "delete" },
                              Some(rel), None);
                 }
-                Err(e) => emit_log(app, session_id, mirror_id, "warn", "delete-fail",
-                                   Some(rel), Some(e)),
+                Err(e) => {
+                    {
+                        let mut s = status.lock().await;
+                        s.failed = s.failed.saturating_add(1);
+                    }
+                    emit_log(app, session_id, mirror_id, "warn", "delete-fail", Some(rel), Some(e));
+                }
             }
         }
         Err(e) => {
@@ -2179,6 +2765,32 @@ mod tests {
                 Some(_) | None => Err(StatusCode::NoSuchFile),
             };
             self.answer("RMDIR", &path, result)
+        }
+
+        // For reading only: a file here has nothing in it.
+        async fn open(
+            &mut self,
+            id: u32,
+            filename: String,
+            _pflags: OpenFlags,
+            _attrs: FileAttributes,
+        ) -> Result<russh_sftp::protocol::Handle, StatusCode> {
+            let result = match self.node(&filename) {
+                Some(File) => Ok(russh_sftp::protocol::Handle { id, handle: filename.clone() }),
+                Some(_) => Err(StatusCode::Failure),
+                None => Err(StatusCode::NoSuchFile),
+            };
+            self.answer("OPEN", &filename, result)
+        }
+
+        async fn read(&mut self, _id: u32, _handle: String, _offset: u64, _len: u32) -> Result<russh_sftp::protocol::Data, StatusCode> {
+            Err(StatusCode::Eof)
+        }
+
+        // The times a file is given; the tree keeps its own.
+        async fn setstat(&mut self, id: u32, path: String, _attrs: FileAttributes) -> Result<Status, StatusCode> {
+            let result = if self.node(&path).is_some() { Ok(ok(id)) } else { Err(StatusCode::NoSuchFile) };
+            self.answer("SETSTAT", &path, result)
         }
     }
 
@@ -2518,7 +3130,8 @@ mod tests {
         russh_sftp::server::run(server, Endless::default()).await;
         let sftp = SftpSession::new(client).await.unwrap();
         let (mut tree, mut scanned, mut dirs) = (RemoteTree::default(), 0, HashSet::new());
-        let walk = walk_remote(&sftp, "/srv", "/srv", &[], &mut tree, &mut scanned, &mut dirs, false);
+        let filter = Filter::default();
+        let walk = walk_remote(&sftp, "/srv", "/srv", &filter, &mut tree, &mut scanned, &mut dirs, Tidy::default());
         let err = tokio::time::timeout(Duration::from_secs(30), walk).await.expect("the walk ended").unwrap_err();
         assert_eq!(err, format!("the server's folders nest deeper than {} levels", crate::DOWNLOAD_DIR_MAX_DEPTH));
         assert_eq!(dirs.len(), crate::DOWNLOAD_DIR_MAX_DEPTH + 1);
@@ -2543,7 +3156,7 @@ mod tests {
         std::fs::write(root.join("node_modules/x/skip.txt"), b"3").unwrap();
         let lab = Lab::new(&[("/srv", Dir)], &[], &[]).await;
         let (mut out, mut total, mut seen, mut scanned, mut dirs) = (Vec::new(), 0, HashSet::new(), 0, Vec::new());
-        walk_local(&root, &root, "/srv", &[], &lab.sftp, "local", &RemoteTree::default(), &mut out, &mut total, &mut seen, &mut scanned, &mut dirs, false)
+        walk_local(&root, &root, "/srv", &Filter::default(), &lab.sftp, "local", &mut RemoteTree::default(), &mut out, &mut total, &mut seen, &mut scanned, &mut dirs, Tidy::default())
             .await
             .unwrap();
         std::fs::remove_dir_all(&root).unwrap();
@@ -2563,14 +3176,36 @@ mod tests {
     }
 
     async fn scan_of(lab: &Lab, root: &Path, remote: &str, settle: bool) -> Vec<(String, String)> {
+        let spec = spec_with(&[], &[], "both");
+        scan_spec(lab, root, remote, &spec, Tidy { here: settle, there: settle }).await
+    }
+
+    /// A mirror of /srv with these patterns, this way.
+    fn spec_with(includes: &[&str], excludes: &[&str], direction: &str) -> MirrorSpec {
+        let list = |patterns: &[&str]| patterns.iter().map(|p| p.to_string()).collect();
+        MirrorSpec {
+            local: String::new(),
+            remote: "/srv".into(),
+            soft_delete: true,
+            excludes: list(excludes),
+            includes: list(includes),
+            direction: direction.into(),
+            conflict_resolution: "local".into(),
+        }
+    }
+
+    /// What both walks would move for `spec`, as a run of it does.
+    async fn scan_spec(lab: &Lab, root: &Path, remote: &str, spec: &MirrorSpec, tidy: Tidy) -> Vec<(String, String)> {
+        let (filter, direction) = (Filter::new(spec).unwrap(), Direction::of(spec).unwrap());
         let (mut out, mut total, mut seen, mut scanned, mut tree) = (Vec::new(), 0, HashSet::new(), 0, RemoteTree::default());
-        walk_remote(&lab.sftp, remote, remote, &[], &mut tree, &mut scanned, &mut HashSet::new(), settle)
+        walk_remote(&lab.sftp, remote, remote, &filter, &mut tree, &mut scanned, &mut HashSet::new(), tidy)
             .await
             .unwrap();
-        walk_local(root, root, remote, &[], &lab.sftp, "local", &tree, &mut out, &mut total, &mut seen, &mut scanned, &mut Vec::new(), settle)
+        walk_local(root, root, remote, &filter, &lab.sftp, direction.conflict_mode(spec), &mut tree, &mut out, &mut total, &mut seen, &mut scanned, &mut Vec::new(), tidy)
             .await
             .unwrap();
-        remote_only(&tree, &seen, &mut out, &mut total);
+        remote_only(&tree, &filter, &seen, &mut out, &mut total);
+        one_way(direction, &mut out, &mut total);
         let mut found: Vec<(String, String)> = out.into_iter().map(|e| (e.path, e.action)).collect();
         found.sort();
         found
@@ -2690,6 +3325,72 @@ mod tests {
         assert!(lab.stats().is_empty(), "{:?}", lab.stats());
     }
 
+    async fn remote_tree(lab: &Lab, remote: &str) -> RemoteTree {
+        let mut tree = RemoteTree::default();
+        walk_remote(&lab.sftp, remote, remote, &Filter::default(), &mut tree, &mut 0, &mut HashSet::new(), Tidy::default())
+            .await
+            .unwrap();
+        tree
+    }
+
+    // A run once ended "done, 0 failed" without them.
+    #[tokio::test]
+    async fn folders_that_will_not_list_are_told_and_a_download_needs_its_folder() {
+        let lab = Lab::new(&[("/srv", Dir), ("/srv/closed", Dir), ("/srv/closed/x.txt", File), ("/srv/open.txt", File)], &[], &[]).await;
+        lab.list_denied.lock().unwrap().insert("/srv/closed".to_string());
+        let tree = remote_tree(&lab, "/srv").await;
+        let unlisted: Vec<&str> = tree.unlisted.iter().map(|(rel, _)| rel.as_str()).collect();
+        assert_eq!(unlisted, ["closed"]);
+        assert!(!tree.no_root);
+        assert_eq!(needs_server_folder(Direction::Download, &tree, "/srv"), Ok(()));
+        // The root itself.
+        lab.list_denied.lock().unwrap().insert("/srv".to_string());
+        let tree = remote_tree(&lab, "/srv").await;
+        let err = needs_server_folder(Direction::Download, &tree, "/srv").unwrap_err();
+        assert!(err.starts_with("Couldn't list the server folder /srv: "), "{err}");
+        assert_eq!(needs_server_folder(Direction::Both, &tree, "/srv"), Ok(()));
+        // A mistyped path: fine for a mirror that makes it.
+        let tree = remote_tree(&lab, "/srv/typo").await;
+        assert!(tree.no_root && tree.unlisted.is_empty());
+        assert_eq!(needs_server_folder(Direction::Download, &tree, "/srv/typo"), Err("The server has no folder /srv/typo.".to_string()));
+        assert_eq!(needs_server_folder(Direction::Upload, &tree, "/srv/typo"), Ok(()));
+    }
+
+    // A soft delete moved a folder whole, with what the mirror skips in it.
+    #[tokio::test]
+    async fn a_folder_is_the_mirrors_only_when_all_in_it_is() {
+        let lab = Lab::new(
+            &[
+                ("/srv", Dir),
+                ("/srv/site", Dir),
+                ("/srv/site/index.html", File),
+                ("/srv/site/css", Dir),
+                ("/srv/site/css/a.css", File),
+                ("/srv/site/uploads", Dir),
+                ("/srv/site/uploads/x.png", File),
+                ("/srv/linked", Dir),
+                ("/srv/linked/to", Link),
+            ],
+            &[("/srv/linked/to", "/srv/site/index.html")],
+            &[],
+        )
+        .await;
+        async fn inside(lab: &Lab, excludes: &[&str], includes: &[&str], folder: &str) -> Option<String> {
+            let filter = Filter::new(&spec_with(includes, excludes, "both")).unwrap();
+            not_copied_inside(&lab.sftp, "/srv", folder, &filter).await
+        }
+        assert_eq!(inside(&lab, &[], &[], "/srv/site").await, None);
+        assert_eq!(inside(&lab, &["uploads/"], &[], "/srv/site").await.as_deref(), Some("site/uploads"));
+        assert_eq!(inside(&lab, &["*.css"], &[], "/srv/site").await.as_deref(), Some("site/css/a.css"));
+        assert_eq!(inside(&lab, &[], &["*.html", "*.css"], "/srv/site").await.as_deref(), Some("site/uploads/x.png"));
+        assert_eq!(inside(&lab, &["uploads/"], &[], "/srv/site/css").await, None);
+        // A link, which the mirror never copies.
+        assert_eq!(inside(&lab, &[], &[], "/srv/linked").await.as_deref(), Some("linked/to"));
+        // A folder in it that won't list may hold anything.
+        lab.list_denied.lock().unwrap().insert("/srv/site/css".to_string());
+        assert_eq!(inside(&lab, &[], &[], "/srv/site").await.as_deref(), Some("site/css"));
+    }
+
     // The walk of the server leaves the trash out: a local folder of that name
     // is still compared with what is there.
     #[tokio::test]
@@ -2741,7 +3442,7 @@ mod tests {
     // file of the user's, on either side, and a real start clears it away.
     #[tokio::test]
     async fn what_a_cut_transfer_left_never_moves_and_is_cleared_away() {
-        assert!(is_excluded("a/b.txt.submarine-tmp", &[]));
+        assert!(Filter::default().skips("a/b.txt.submarine-tmp", false));
         let root = std::env::temp_dir().join(format!("sub-mirror-left-{}-{}", std::process::id(), now_ms()));
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("mine.txt"), b"1").unwrap();
@@ -2783,6 +3484,7 @@ mod tests {
             session_id: "s".into(),
             local: String::new(),
             remote: String::new(),
+            direction: "both".into(),
             state: "scanning".into(),
             queue_depth: 0,
             uploaded: 0,
@@ -2791,6 +3493,9 @@ mod tests {
             scanned: 0,
             transfer_total: 0,
             transfer_done: 0,
+            failed: 0,
+            case_skipped: 0,
+            once: false,
             last_event_ms: 0,
             error: None,
         };
@@ -2846,5 +3551,385 @@ mod tests {
         let err = sftp_download_file(&lab.sftp, "/srv/x.desktop", &local, None).await.unwrap_err();
         assert!(err.contains("auto-run"), "{}", err);
         assert!(!root.exists());
+    }
+
+    fn hits(pattern: &str, rel: &str, is_dir: bool) -> bool {
+        Pattern::new(pattern).unwrap().unwrap().hits(rel, is_dir)
+    }
+
+    #[test]
+    fn a_glob_names_a_name_anywhere_or_a_path_from_the_top() {
+        // Without a "/": any name in the path.
+        assert!(hits("*.sql", "db.sql", false));
+        assert!(hits("*.sql", "a/b/db.sql", false));
+        assert!(!hits("*.sql", "db.sql.gz", false));
+        assert!(!hits("*.sql", "db.sqlx", false));
+        // A folder it names comes with all that is in it.
+        assert!(hits("cache*", "app/cache-1/x.txt", false));
+        // `?` is one character of a name.
+        assert!(hits("v?.txt", "v1.txt", false));
+        assert!(!hits("v?.txt", "v10.txt", false));
+        assert!(!hits("a?b", "a/b", false));
+        // With a "/": the path from the top folder. A "/" in front changes nothing.
+        assert!(hits("backups/*.sql", "backups/a.sql", false));
+        assert!(!hits("backups/*.sql", "old/backups/a.sql", false));
+        assert!(!hits("backups/*.sql", "backups/x/a.sql", false));
+        assert!(hits("/backups/*.sql", "backups/a.sql", false));
+        assert!(hits("backups/*", "backups/x/a.sql", false), "a folder it names");
+        // `**` is any number of folders, none too.
+        assert!(hits("backups/**/*.sql", "backups/a.sql", false));
+        assert!(hits("backups/**/*.sql", "backups/x/y/a.sql", false));
+        assert!(!hits("backups/**/*.sql", "other/x/a.sql", false));
+        assert!(hits("**/logs/*", "logs/a", false));
+        assert!(hits("**/logs/*", "srv/app/logs/a", false));
+        assert!(!hits("**/logs/*", "srv/app/mylogs/a", false));
+        assert!(hits("src/**.rs", "src/a/b.rs", false));
+        assert!(!hits("src/**.rs", "lib/a.rs", false));
+        // A "/" at the end: folders only.
+        assert!(hits("tmp*/", "tmp1", true));
+        assert!(hits("tmp*/", "tmp1/a.txt", false));
+        assert!(!hits("tmp*/", "tmp1", false));
+        // Other characters are themselves, and a "\" is a "/".
+        assert!(hits("a+b (1)*.txt", "a+b (1) copy.txt", false));
+        assert!(!hits("a.b*", "axb", false));
+        assert!(hits("backups\\*.sql", "backups/a.sql", false));
+    }
+
+    #[test]
+    fn a_pattern_without_wildcards_is_found_anywhere_in_the_path() {
+        assert!(hits("secret", "a/my-secret.txt", false));
+        assert!(hits("build/", "build", true));
+        assert!(hits("build/", "src/build/x.o", false));
+        assert!(!hits("build/", "build", false), "a file of that name");
+        assert!(hits("/build/", "build/x.o", false));
+        assert!(!hits("/build/", "mybuild/x.o", false));
+        assert!(Pattern::new("  ").unwrap().is_none());
+    }
+
+    #[test]
+    fn every_mirror_skips_version_control_packages_and_leftovers() {
+        let filter = Filter::default();
+        for (rel, is_dir) in [
+            (".git", true),
+            ("a/.git/config", false),
+            ("node_modules", true),
+            ("web/node_modules/x/y.js", false),
+            ("a/.DS_Store", false),
+            ("Thumbs.db", false),
+            ("x.swp", false),
+            ("big.iso.part", false),
+            ("a.txt.submarine-tmp", false),
+            // In a folder left out by its ending, as the watcher asks.
+            ("build.tmp/a.txt", false),
+            ("x/dl.part/sub/b.bin", false),
+        ] {
+            assert!(filter.skips(rel, is_dir), "{rel}");
+        }
+        for (rel, is_dir) in [(".gitignore", false), (".github", true), ("my_node_modules.txt", false), ("notes.txt", false)] {
+            assert!(!filter.skips(rel, is_dir), "{rel}");
+        }
+        // No "Only these": every file.
+        assert!(filter.keeps("any/thing.txt", false));
+    }
+
+    // A mirror saved before there were globs keeps skipping all it skipped.
+    #[test]
+    fn what_a_skip_left_out_before_it_still_leaves_out() {
+        // The skips as they were; a folder was also asked about with its "/".
+        fn before(rel: &str, is_dir: bool, pattern: &str) -> bool {
+            let one = |rel: &str| {
+                let p = pattern.trim();
+                builtin_skip(rel)
+                    || (!p.is_empty()
+                        && match p.strip_prefix("*.") {
+                            Some(ext) => rel.ends_with(&format!(".{}", ext)),
+                            None => rel.contains(p),
+                        })
+            };
+            one(rel) || (is_dir && one(&format!("{}/", rel)))
+        }
+        let patterns = ["*.log", "*.tar.gz", "*.d/", "secret", ".env", "build/", "/build", "logs/old", " cache ", "x", ""];
+        let paths = [
+            ("app.log", false),
+            ("var/app.log", false),
+            ("var/app.log.1", false),
+            ("a/b.tar.gz", false),
+            ("my-secret.txt", false),
+            ("secrets", true),
+            ("app/.env", false),
+            ("app/.env.local", false),
+            ("build", true),
+            ("src/build", true),
+            ("build/x.o", false),
+            ("mybuild", true),
+            ("src/build.rs", false),
+            ("logs/old", true),
+            ("logs/old/1.txt", false),
+            ("logs/older.txt", false),
+            ("conf.d", true),
+            ("etc/conf.d", true),
+            ("etc/conf.d/x", false),
+            ("cache", true),
+            ("deep/cache/x", false),
+            ("x", false),
+            ("y/x", true),
+            ("notes.txt", false),
+            (".git", true),
+            ("node_modules", true),
+            ("a.swp", false),
+        ];
+        let mut skipped = 0;
+        for pattern in patterns {
+            let filter = Filter::new(&spec_with(&[], &[pattern], "both")).unwrap();
+            for (rel, is_dir) in paths {
+                if before(rel, is_dir, pattern) {
+                    skipped += 1;
+                    assert!(filter.skips(rel, is_dir), "{pattern:?} {rel}");
+                }
+            }
+        }
+        assert!(skipped > 40, "{skipped}");
+    }
+
+    #[test]
+    fn a_direction_is_read_and_one_not_known_is_refused() {
+        let of = |direction: &str| Direction::of(&spec_with(&[], &[], direction));
+        assert_eq!(of("both"), Ok(Direction::Both));
+        assert_eq!(of(""), Ok(Direction::Both));
+        assert_eq!(of("download"), Ok(Direction::Download));
+        assert_eq!(of("upload"), Ok(Direction::Upload));
+        assert!(of("sideways").is_err());
+        // A mirror saved before there were directions copies both ways.
+        let saved: MirrorSpec = serde_json::from_str(r#"{"local":"/a","remote":"/b","excludes":["*.log"]}"#).unwrap();
+        assert_eq!((saved.direction.as_str(), saved.includes.len()), ("both", 0));
+        let spec = MirrorSpec { conflict_resolution: "newer".into(), ..spec_with(&[], &[], "both") };
+        assert_eq!(Direction::Both.conflict_mode(&spec), "newer");
+        assert_eq!(Direction::Download.conflict_mode(&spec), "remote");
+        assert_eq!(Direction::Upload.conflict_mode(&spec), "local");
+    }
+
+    #[test]
+    fn one_way_leaves_the_moves_that_go_that_way() {
+        let entry = |path: &str, size: u64, action: &str| DryRunEntry { path: path.into(), size, action: action.into() };
+        let after = |direction| {
+            let mut moves = vec![
+                entry("a", 1, "upload-new"),
+                entry("b", 10, "download-modified"),
+                entry("c", 100, "download-new"),
+                entry("d", 1000, "upload-modified"),
+            ];
+            let mut total = 1111;
+            one_way(direction, &mut moves, &mut total);
+            (moves.into_iter().map(|e| e.path).collect::<String>(), total)
+        };
+        assert_eq!(after(Direction::Both), ("abcd".to_string(), 1111));
+        assert_eq!(after(Direction::Download), ("bc".to_string(), 110));
+        assert_eq!(after(Direction::Upload), ("ad".to_string(), 1001));
+    }
+
+    // A backup of a server folder's .sql files less an old one, and the same
+    // mirror the other ways.
+    #[tokio::test]
+    async fn a_scan_takes_what_the_patterns_name_the_mirror_s_way() {
+        let lab = Lab::new(
+            &[
+                ("/srv", Dir),
+                ("/srv/db", Dir),
+                ("/srv/db/same.sql", File),
+                ("/srv/db/theirs.sql", File),
+                ("/srv/db/both.sql", File),
+                ("/srv/db/old", Dir),
+                ("/srv/db/old/skipped.sql", File),
+                ("/srv/readme.md", File),
+                ("/srv/link", Link),
+            ],
+            &[("/srv/link", "/srv/db")],
+            &[],
+        )
+        .await;
+        for (direction, expected) in [
+            ("both", vec![moved("db/both.sql", "upload-modified"), moved("db/mine.sql", "upload-new"), moved("db/theirs.sql", "download-new")]),
+            ("download", vec![moved("db/both.sql", "download-modified"), moved("db/theirs.sql", "download-new")]),
+            ("upload", vec![moved("db/both.sql", "upload-modified"), moved("db/mine.sql", "upload-new")]),
+        ] {
+            let root = scan_root("only");
+            as_on_the_server(&root, "db/same.sql");
+            std::fs::write(root.join("db/mine.sql"), b"1").unwrap();
+            // Bigger and newer here: the side the mirror copies from wins.
+            std::fs::write(root.join("db/both.sql"), b"22").unwrap();
+            std::fs::write(root.join("notes.txt"), b"1").unwrap();
+            std::fs::create_dir_all(root.join("db/old")).unwrap();
+            std::fs::write(root.join("db/old/mine.sql"), b"1").unwrap();
+            let spec = spec_with(&["*.sql"], &["old/"], direction);
+            let found = scan_spec(&lab, &root, "/srv", &spec, Tidy::default()).await;
+            std::fs::remove_dir_all(&root).unwrap();
+            assert_eq!(found, expected, "{direction}");
+        }
+        // Not even the link "Only these" doesn't take was asked about.
+        assert!(lab.stats().is_empty(), "{:?}", lab.stats());
+    }
+
+    // The same content with two times: a run gives the copy on the side it
+    // writes to the other's time, so it isn't hashed again; a preview neither.
+    #[tokio::test]
+    async fn the_same_file_gets_one_time_only_where_a_run_writes() {
+        for (direction, tidy, there, here) in [
+            ("both", Tidy::default(), false, false),
+            ("both", Direction::Both.tidy(), true, false),
+            ("upload", Direction::Upload.tidy(), true, false),
+            ("download", Direction::Download.tidy(), false, true),
+        ] {
+            let root = scan_root("times");
+            // Empty, as on the server, but from now and not then.
+            std::fs::write(root.join("same.txt"), b"").unwrap();
+            let lab = Lab::new(&[("/srv", Dir), ("/srv/same.txt", File)], &[], &[]).await;
+            let found = scan_spec(&lab, &root, "/srv", &spec_with(&[], &[], direction), tidy).await;
+            let time = filetime::FileTime::from_last_modification_time(&std::fs::metadata(root.join("same.txt")).unwrap());
+            std::fs::remove_dir_all(&root).unwrap();
+            let log = lab.log();
+            assert!(found.is_empty(), "{direction}: {found:?}");
+            assert!(log.iter().any(|line| line == "OPEN /srv/same.txt"), "{direction}: hashed {log:?}");
+            assert_eq!(log.iter().any(|line| line == "SETSTAT /srv/same.txt"), there, "{direction}: {log:?}");
+            assert_eq!(time.unix_seconds() == i64::from(SERVER_TIME), here, "{direction}");
+        }
+    }
+
+    // What a cut copy left goes only where the run writes.
+    #[tokio::test]
+    async fn a_one_way_run_clears_leftovers_only_where_it_writes() {
+        for (direction, here, there) in [("download", true, false), ("upload", false, true)] {
+            let root = scan_root("cut");
+            let cut_down = root.join("cut.txt.submarine-tmp");
+            std::fs::write(&cut_down, b"part").unwrap();
+            let cut_up = "/srv/up.txt.submarine-tmp";
+            let lab = Lab::new(&[("/srv", Dir), (cut_up, File)], &[], &[]).await;
+            let spec = spec_with(&[], &[], direction);
+            let found = scan_spec(&lab, &root, "/srv", &spec, Direction::of(&spec).unwrap().tidy()).await;
+            let cleared_here = !cut_down.exists();
+            std::fs::remove_dir_all(&root).unwrap();
+            assert!(found.is_empty(), "{direction}: {found:?}");
+            assert_eq!(cleared_here, here, "{direction}: here");
+            assert_eq!(!lab.left().iter().any(|path| path == cut_up), there, "{direction}: there");
+        }
+    }
+
+    #[test]
+    fn the_first_sync_makes_folders_where_it_writes_and_of_what_it_takes() {
+        let local: Vec<String> = ["only-here", "only-here/deep", "both", "sql-dumps"].map(String::from).to_vec();
+        let remote: HashSet<String> = ["only-there", "both", "sql-there"].map(String::from).into_iter().collect();
+        let make = |direction: &str, includes: &[&str]| {
+            let spec = spec_with(includes, &[], direction);
+            let (up, down) = folders_to_make(Direction::of(&spec).unwrap(), &Filter::new(&spec).unwrap(), &local, &remote);
+            (up.into_iter().map(String::as_str).collect::<Vec<_>>(), down.into_iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        assert_eq!(make("both", &[]), (vec!["only-here", "only-here/deep", "sql-dumps"], vec!["only-there", "sql-there"]));
+        assert_eq!(make("download", &[]), (vec![], vec!["only-there", "sql-there"]));
+        assert_eq!(make("upload", &[]), (vec!["only-here", "only-here/deep", "sql-dumps"], vec![]));
+        assert_eq!(make("both", &["sql*/"]), (vec!["sql-dumps"], vec!["sql-there"]));
+        // The files a pattern takes come with their folders; no empty ones.
+        assert_eq!(make("both", &["*.sql"]), (vec![], vec![]));
+    }
+
+    #[test]
+    fn a_path_gone_here_goes_there_only_when_the_mirror_takes_it() {
+        let none = Filter::default();
+        assert!(may_delete(&none, "a.txt", Some(false)));
+        assert!(may_delete(&none, "src", Some(true)));
+        // A packages folder was never copied, so it is never deleted (it was,
+        // as its name has no "/").
+        assert!(!may_delete(&none, "node_modules", Some(true)));
+        assert!(!may_delete(&none, "web/node_modules", None));
+        assert!(may_delete(&none, "link", None));
+        let sql = Filter::new(&spec_with(&["*.sql"], &["tmp*/"], "both")).unwrap();
+        assert!(may_delete(&sql, "db/a.sql", Some(false)));
+        assert!(!may_delete(&sql, "db", Some(true)), "a folder that may hold other files");
+        assert!(!may_delete(&sql, "notes.txt", Some(false)));
+        assert!(!may_delete(&sql, "tmp1", Some(true)));
+        assert!(!may_delete(&sql, "tmp1/a.sql", Some(false)));
+        // Not knowing what it is: taken as a file, and not skipped as a folder.
+        assert!(may_delete(&sql, "x.sql", None));
+        assert!(!may_delete(&sql, "tmp2.sql", None));
+    }
+
+    /// What a scan both ways would move, with names compared without letter
+    /// case (`on`) as on Windows or macOS, and the names it left alone.
+    async fn scan_case(lab: &Lab, root: &Path, on: bool) -> (Vec<(String, String)>, Vec<String>) {
+        let filter = Filter::default();
+        let (mut out, mut total, mut seen, mut scanned, mut tree) = (Vec::new(), 0, HashSet::new(), 0, RemoteTree::default());
+        walk_remote(&lab.sftp, "/srv", "/srv", &filter, &mut tree, &mut scanned, &mut HashSet::new(), Tidy::default())
+            .await
+            .unwrap();
+        tree.case = CaseClashes::of_server(on, &tree.found);
+        walk_local(root, root, "/srv", &filter, &lab.sftp, "local", &mut tree, &mut out, &mut total, &mut seen, &mut scanned, &mut Vec::new(), Tidy::default())
+            .await
+            .unwrap();
+        remote_only(&tree, &filter, &seen, &mut out, &mut total);
+        let mut found: Vec<(String, String)> = out.into_iter().map(|e| (e.path, e.action)).collect();
+        found.sort();
+        (found, tree.case.shown())
+    }
+
+    // The server's A.txt and a.txt were copied onto one file here, and the
+    // next scan copied that file over the server's A.txt.
+    #[tokio::test]
+    async fn names_that_differ_only_in_case_are_left_alone_where_case_is_one() {
+        let lab = Lab::new(
+            &[
+                ("/srv", Dir),
+                ("/srv/A.txt", File),
+                ("/srv/a.txt", File),
+                ("/srv/Docs", Dir),
+                ("/srv/Docs/x.txt", File),
+                ("/srv/docs", Dir),
+                ("/srv/docs/x.txt", File),
+                ("/srv/docs/y.txt", File),
+                ("/srv/README.md", File),
+                ("/srv/same.txt", File),
+                ("/srv/new.txt", File),
+            ],
+            &[],
+            &[],
+        )
+        .await;
+        let root = scan_root("case");
+        // Here in another case than on the server.
+        std::fs::write(root.join("readme.md"), b"mine").unwrap();
+        as_on_the_server(&root, "same.txt");
+        std::fs::write(root.join("mine.txt"), b"1").unwrap();
+        let (found, shown) = scan_case(&lab, &root, true).await;
+        assert_eq!(found, [moved("mine.txt", "upload-new"), moved("new.txt", "download-new")]);
+        // What is below a clashing folder goes with it, unnamed.
+        assert_eq!(shown, ["A.txt", "Docs", "README.md", "a.txt", "docs", "readme.md"]);
+        // Where case is told apart, each name is a file of its own.
+        let (found, shown) = scan_case(&lab, &root, false).await;
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(
+            found,
+            [
+                moved("A.txt", "download-new"),
+                moved("Docs/x.txt", "download-new"),
+                moved("README.md", "download-new"),
+                moved("a.txt", "download-new"),
+                moved("docs/x.txt", "download-new"),
+                moved("docs/y.txt", "download-new"),
+                moved("mine.txt", "upload-new"),
+                moved("new.txt", "download-new"),
+                moved("readme.md", "upload-new"),
+            ]
+        );
+        assert!(shown.is_empty());
+    }
+
+    #[test]
+    fn a_folder_says_whether_it_tells_case_apart() {
+        let root = scan_root("Case");
+        let folds = folds_case(&root);
+        std::fs::remove_dir_all(&root).unwrap();
+        // Windows and macOS as they come; Linux tells case apart.
+        if cfg!(any(windows, target_os = "macos")) {
+            assert!(folds);
+        } else if cfg!(target_os = "linux") {
+            assert!(!folds);
+        }
     }
 }

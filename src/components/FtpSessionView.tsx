@@ -1,17 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { AlertTriangle, FolderOpen, FolderUp, Loader2, Lock, RotateCw, ScrollText, ShieldAlert, Sparkles, X } from "lucide-react";
+import { AlertTriangle, FileCode2, FolderOpen, FolderUp, Loader2, Lock, RotateCw, ScrollText, ShieldAlert, Sparkles, X } from "lucide-react";
 import { AuthPrompts } from "./AuthPrompts";
 import { AiPanel } from "./ai/AiPanel";
+import { ScriptsSidePanel } from "./ScriptsTab";
 import { AI_FOCUS_EVENT, takeAiFocus } from "../util/aiEvents";
 import { IS_MOBILE } from "../util/platform";
-import SftpWorkspace, { type SftpView } from "./SftpWorkspace";
+import SftpWorkspace, { type OpenedSides, type SftpView } from "./SftpWorkspace";
 import { parseObjectList } from "../util/serverJson";
 import { readUseSshAgent } from "../util/sshAgent";
+import { readStartFolderHere } from "../util/startFolders";
 import { tk, useT } from "../i18n";
 import NotConnected from "./NotConnected";
 import { useWaitToConnect } from "../hooks/useWaitToConnect";
+import { exportSession, isLeaving, markLeaving, takeArrival } from "../util/detach";
 
 // An FTP server's tab: FTPS (TLS after connecting, or from the start) or
 // plain FTP. It connects — straight to the server, or through the node's SSH
@@ -22,11 +25,28 @@ import { useWaitToConnect } from "../hooks/useWaitToConnect";
 // encrypted, and the tab says so. The backend is ftp_connect in lib.rs.
 //
 // The AI assistant works here too, with its file tools only (FTP runs no
-// commands): its panel sits beside the files, or over them on a phone.
+// commands): its panel sits beside the files, or over them on a phone. So do
+// the profile's SFTP scripts (ScriptsTab), run on this tab's connection.
 
 type LogLine = { msg: string; type: string; time: string };
 type Status = "connecting" | "connected" | "failed" | "disconnected";
 type Opened = { address?: string; via?: string | null; security?: string; tls?: string | null; home?: string };
+
+// What the tab takes along to another window (util/detach): the session goes
+// on, and the view there starts from this. `waiting`: it was opened without
+// connecting, and waits there too.
+type MovedFtp = {
+  waiting: boolean;
+  status: Status;
+  logs: LogLine[];
+  reason: string;
+  opened: Opened | null;
+  everConnected: boolean;
+  showLog: boolean;
+  view: SftpView;
+  filesOpened?: OpenedSides;
+  aiOpen: boolean;
+};
 
 const NOT_ENCRYPTED = tk("Plain FTP isn't encrypted: the password and the files cross the network as they are.");
 // What the backend says when the server refused the login (lib.rs ftp_connect).
@@ -34,26 +54,39 @@ const LOGIN_REFUSED = /^The server refused the login/;
 
 export default function FtpSessionView({ session, profile, displayName, onClose, onStatusChange, isActiveView = false, onPromptChange }: any) {
   const t = useT();
+  // Came from another window with its session (util/detach): it starts from
+  // there instead of connecting.
+  const [arrived] = useState(() => takeArrival<MovedFtp>(session.id));
+  const adopted = arrived && !arrived.waiting ? arrived : undefined;
+  const adoptRef = useRef(adopted);
   // A tab opened at startup without connecting waits for Connect: the tab
   // shows it as "idle", and the status here stays "connecting" until then.
-  const { waiting, connectNow } = useWaitToConnect(session);
-  const [status, setStatus] = useState<Status>("connecting");
-  const [logs, setLogs] = useState<LogLine[]>([]);
-  const [reason, setReason] = useState("");
-  const [opened, setOpened] = useState<Opened | null>(null);
+  const { waiting, connectNow } = useWaitToConnect(session, !!adopted);
+  const [status, setStatus] = useState<Status>(() => adopted?.status ?? "connecting");
+  const [logs, setLogs] = useState<LogLine[]>(() => adopted?.logs ?? []);
+  const [reason, setReason] = useState(() => adopted?.reason ?? "");
+  const [opened, setOpened] = useState<Opened | null>(() => adopted?.opened ?? null);
   // The files come with the first connection and stay (greyed) after a drop.
-  const [everConnected, setEverConnected] = useState(false);
-  const [showLog, setShowLog] = useState(false);
+  const [everConnected, setEverConnected] = useState(() => adopted?.everConnected ?? false);
+  const [showLog, setShowLog] = useState(() => adopted?.showLog ?? false);
   // The files, or the folder mirror (a saved server's, as in an SSH tab).
-  const [view, setView] = useState<SftpView>("files");
+  const [view, setView] = useState<SftpView>(() => adopted?.view ?? "files");
+  // Which sides have opened in this tab: the first time, each opens in the
+  // server's start folder (#463).
+  const filesOpenedRef = useRef<OpenedSides>(adopted?.filesOpened ?? {});
+  const startFolders = () => ({ local: readStartFolderHere(session.serverUuid), remote: session.startDir as string | undefined });
   // The AI assistant: shown or not; mounted the first time it shows, then kept
   // (a run goes on while it is hidden). The AI page's "Open the server" opens
   // it on the chat it asks for.
-  const [aiOpen, setAiOpen] = useState(false);
+  const [aiOpen, setAiOpen] = useState(() => adopted?.aiOpen ?? false);
   const [aiMounted, setAiMounted] = useState(false);
   const [aiOpenChat, setAiOpenChat] = useState<{ id: number | null; n: number } | null>(null);
   const [aiPending, setAiPending] = useState(0);
   useEffect(() => { if (aiOpen) setAiMounted(true); }, [aiOpen]);
+  // The Scripts panel takes the same place: one of the two is open. A script
+  // goes on running while its panel is closed.
+  const [scriptsOpen, setScriptsOpen] = useState(false);
+  useEffect(() => { if (aiOpen) setScriptsOpen(false); }, [aiOpen]);
   useEffect(() => {
     const take = () => {
       const chat = takeAiFocus(session.id);
@@ -87,6 +120,31 @@ export default function FtpSessionView({ session, profile, displayName, onClose,
   const kbiNonceRef = useRef<string | null>(null);
   const kbiFirstInputRef = useRef<HTMLInputElement | null>(null);
   const promptWaiting = !!(fingerprintPrompt || kbiPrompt);
+
+  // What a move to another window takes along, as things are now.
+  const nowRef = useRef<() => MovedFtp>(null!);
+  nowRef.current = () => ({ waiting, status, logs, reason, opened, everConnected, showLog, view, filesOpened: filesOpenedRef.current, aiOpen });
+  const promptRef = useRef(promptWaiting);
+  promptRef.current = promptWaiting;
+  useEffect(() => exportSession(session.id, {
+    blocked: () => {
+      const now = nowRef.current();
+      if (now.waiting) return null;
+      // A refused password is asked for again in a moment (askPassword).
+      if (now.status === "connecting" || askPassword.current) return t("This tab is still connecting.");
+      if (promptRef.current) return t("Answer the login prompt first.");
+      return null;
+    },
+    freeze: async () => {
+      const view = nowRef.current();
+      if (!view.waiting) markLeaving([session.id], true);
+      return { view, terminals: {} };
+    },
+    thaw: async () => {
+      markLeaving([session.id], false);
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }), [session.id]);
 
   useEffect(() => { onStatusChange?.(session.id, waiting ? "idle" : status); }, [onStatusChange, session.id, status, waiting]);
   useEffect(() => { onPromptChange?.(session.id, promptWaiting); }, [onPromptChange, session.id, promptWaiting]);
@@ -164,7 +222,8 @@ export default function FtpSessionView({ session, profile, displayName, onClose,
         if (e.payload?.auth && LOGIN_REFUSED.test(why) && passwordRetries.current < 2) {
           passwordRetries.current += 1;
           askPassword.current = true;
-          setTimeout(() => connect(), 300);
+          // Not when the tab closed meanwhile: it would log in again.
+          setTimeout(() => { if (!cancelled) connect(); }, 300);
         }
       }),
       // The server can't be reached any more (with why), or a Disconnect.
@@ -175,7 +234,24 @@ export default function FtpSessionView({ session, profile, displayName, onClose,
         setStatus("disconnected");
       }),
     ]);
-    subs.then(() => { if (!cancelled) connect(); });
+    // Came from another window: the session there goes on here, if it's
+    // still up.
+    const takeOver = async (from: MovedFtp) => {
+      if (from.status !== "connected") return;
+      const alive = await invoke<boolean>("detach_session_alive", { sessionId: id, terminals: [] }).catch(() => false);
+      if (cancelled || alive) return;
+      const why = t("The connection closed.");
+      pushLog({ msg: why, type: "error" });
+      setReason(why);
+      setStatus("disconnected");
+    };
+    subs.then(() => {
+      if (cancelled) return;
+      const from = adoptRef.current;
+      adoptRef.current = undefined;
+      if (from) void takeOver(from);
+      else connect();
+    });
     // The tab menu's Reconnect.
     const onReconnect = () => connect();
     window.addEventListener(`session-reconnect-${id}`, onReconnect);
@@ -183,6 +259,11 @@ export default function FtpSessionView({ session, profile, displayName, onClose,
       cancelled = true;
       window.removeEventListener(`session-reconnect-${id}`, onReconnect);
       subs.then((fns) => fns.forEach((f) => f()));
+      // Gone to another window (util/detach): the session goes on there.
+      if (isLeaving(id)) {
+        markLeaving([id], false);
+        return;
+      }
       invoke("disconnect_session", { sessionId: id }).catch(console.error);
     };
   }, [session.id, connect, pushLog, waiting]);
@@ -223,7 +304,7 @@ export default function FtpSessionView({ session, profile, displayName, onClose,
 
   const logList = (
     <div
-      className="flex-1 min-h-0 bg-[#121214] border border-white/5 rounded-2xl p-4 font-mono text-[12px] overflow-y-auto overscroll-contain custom-scrollbar select-text cursor-text"
+      className="flex-1 min-h-0 bg-shade-121214 border border-white/5 rounded-2xl p-4 font-mono text-[12px] overflow-y-auto overscroll-contain custom-scrollbar select-text cursor-text"
       style={{ WebkitOverflowScrolling: "touch", lineHeight: 1.5 }}
     >
       {logs.map((l, i) => (
@@ -239,8 +320,8 @@ export default function FtpSessionView({ session, profile, displayName, onClose,
   );
 
   return (
-    <div className="relative flex-1 flex flex-col min-h-0 bg-[#0a0a0c] text-white overflow-hidden" data-ftp-status={status}>
-      <div className="h-10 shrink-0 flex items-center gap-2 px-3 border-b border-white/5 bg-[#141417]">
+    <div className="relative flex-1 flex flex-col min-h-0 bg-shade-0a0a0c text-white overflow-hidden" data-ftp-status={status}>
+      <div className="h-10 shrink-0 flex items-center gap-2 px-3 border-b border-white/5 bg-shade-141417">
         <span className={`shrink-0 ${broken ? "text-red-400" : "text-primary"}`} aria-hidden="true">
           {working ? <Loader2 size={14} className="animate-spin-brief" /> : broken ? <AlertTriangle size={14} /> : <FolderOpen size={14} />}
         </span>
@@ -273,6 +354,17 @@ export default function FtpSessionView({ session, profile, displayName, onClose,
           >
             <Sparkles size={13} /><span className="hidden sm:inline">{t("AI")}</span>
             {aiPending > 0 && !aiOpen && <span className="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full bg-amber-400 text-black text-[10px] font-bold leading-4 text-center">{aiPending}</span>}
+          </button>
+        )}
+        {everConnected && (
+          <button
+            onClick={() => { if (!scriptsOpen) setAiOpen(false); setScriptsOpen((v) => !v); }}
+            aria-pressed={scriptsOpen}
+            aria-label={t("Scripts")}
+            title={t("Scripts — file commands run on this connection")}
+            className={`h-10 min-w-10 justify-center sm:h-7 sm:min-w-0 px-2 flex items-center gap-1.5 rounded-lg text-xs font-semibold transition-colors ${scriptsOpen ? "bg-primary/15 text-primary" : "bg-white/5 text-zinc-300 hover:bg-white/10"}`}
+          >
+            <FileCode2 size={13} /><span className="hidden sm:inline">{t("Scripts")}</span>
           </button>
         )}
         {everConnected && (
@@ -321,7 +413,7 @@ export default function FtpSessionView({ session, profile, displayName, onClose,
 
       {everConnected ? (
         <div className="flex-1 min-h-0 relative flex">
-          <div className={`flex-1 min-w-0 min-h-0 relative flex flex-col ${aiOpen && IS_MOBILE ? "hidden" : ""}`}>
+          <div className={`flex-1 min-w-0 min-h-0 relative flex flex-col ${(aiOpen || scriptsOpen) && IS_MOBILE ? "hidden" : ""}`}>
             <SftpWorkspace
               sessionId={session.id}
               disabled={status !== "connected"}
@@ -329,6 +421,8 @@ export default function FtpSessionView({ session, profile, displayName, onClose,
               profile={profile}
               mirrorsConfig={parseObjectList(session.mirrors)}
               view={view}
+              start={startFolders}
+              opened={filesOpenedRef}
               ftp
             />
           </div>
@@ -350,13 +444,22 @@ export default function FtpSessionView({ session, profile, displayName, onClose,
               />
             </div>
           )}
+          {scriptsOpen && (
+            <div
+              data-ftp-scripts=""
+              className={IS_MOBILE ? "flex-1 min-w-0 min-h-0 flex flex-col" : "shrink-0 min-h-0 flex flex-col border-l border-white/10"}
+              style={IS_MOBILE ? undefined : { width: "400px", maxWidth: "50%" }}
+            >
+              <ScriptsSidePanel sessionId={session.id} connected={status === "connected"} onClose={() => setScriptsOpen(false)} />
+            </div>
+          )}
           {broken && reason && (
-            <div className="absolute left-3 right-3 top-3 z-20 px-3 py-2 rounded-lg border border-red-500/20 bg-[#1a0f10]/95 text-[12px] text-red-300/90 break-words">
+            <div className="absolute left-3 right-3 top-3 z-20 px-3 py-2 rounded-lg border border-red-500/20 bg-shade-1a0f10/95 text-[12px] text-red-300/90 break-words">
               {reason}
             </div>
           )}
           {showLog && (
-            <div className="absolute inset-0 z-30 flex flex-col p-3 sm:p-4 bg-[#0a0a0c]/95">
+            <div className="absolute inset-0 z-30 flex flex-col p-3 sm:p-4 bg-shade-0a0a0c/95">
               {logList}
             </div>
           )}

@@ -1,18 +1,22 @@
-import React from "react";
+import { lazy, Suspense } from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
 import ErrorBoundary from "./components/ErrorBoundary";
 import { IS_IOS, IS_MOBILE } from "./util/platform";
+import { isDetachedWindow } from "./util/detach";
 import { initI18n } from "./i18n";
 import "./App.css";
 // Registers the bundled terminal fonts (@font-face) before any terminal mounts.
 import "./util/bundledFonts";
 import { readFontFamily } from "./util/terminalFont";
 import { applyFonts, readUiFontFamily } from "./util/uiFont";
+import { applyTheme, readBackgroundColor, readPrimaryColor } from "./util/appTheme";
 
-// The fonts picked in Settings, before the first screen draws: the profile
-// list shows in them too, and nothing changes face once the app is up.
+// The fonts and colours picked in Settings, before the first screen draws:
+// the profile list shows in them too, and nothing changes face or turns
+// light once the app is up.
 applyFonts(readFontFamily(), readUiFontFamily());
+applyTheme(readPrimaryColor(), readBackgroundColor());
 
 // Last-resort global handlers so a failure that escapes React (an async reject,
 // a listener throw) is at least recorded instead of vanishing silently. The
@@ -103,12 +107,24 @@ if (window.visualViewport) {
 window.addEventListener("resize", syncVvHeight);
 window.addEventListener("orientationchange", syncVvHeight);
 
+// A window a tab moved into (util/detach) shows that tab alone. Its page is a
+// chunk of its own, so the main window starts without it. It has its own
+// error screen too: this one's "Try to continue" closes the open profile,
+// which is the main window's.
+const DetachedApp = lazy(() => import("./DetachedApp"));
+
 // The device's language is loaded before the first screen, so the app never
 // shows English first (src/i18n). It renders even if that fails.
 void initI18n().finally(() => {
   ReactDOM.createRoot(root).render(
-    <ErrorBoundary>
-      <App />
-    </ErrorBoundary>,
+    isDetachedWindow() ? (
+      <Suspense fallback={null}>
+        <DetachedApp />
+      </Suspense>
+    ) : (
+      <ErrorBoundary>
+        <App />
+      </ErrorBoundary>
+    ),
   );
 });

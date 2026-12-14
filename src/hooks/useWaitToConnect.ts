@@ -4,9 +4,10 @@ import { useEffect, useState } from "react";
  *  server's "At startup: Open the tab"): `waiting` until Connect is pressed in
  *  the tab or in its menu (Connect there sends `session-reconnect-<id>`). A
  *  view starts its connection once `waiting` is false. Any other tab doesn't
- *  wait. */
-export function useWaitToConnect(session: { id: string; openOnly?: boolean }): { waiting: boolean; connectNow: () => void } {
-  const [waiting, setWaiting] = useState(() => !!session.openOnly);
+ *  wait, nor does one that came from another window connected (`adopted`,
+ *  util/detach). */
+export function useWaitToConnect(session: { id: string; openOnly?: boolean }, adopted = false): { waiting: boolean; connectNow: () => void } {
+  const [waiting, setWaiting] = useState(() => !adopted && !!session.openOnly);
   useEffect(() => {
     if (!waiting) return;
     const evt = `session-reconnect-${session.id}`;

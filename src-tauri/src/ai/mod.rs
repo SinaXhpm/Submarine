@@ -19,6 +19,7 @@ pub mod shape;
 pub mod sse;
 pub mod store;
 pub mod tools;
+pub mod workspace;
 
 use provider::{Kind, Settings, Usage};
 use serde::{Deserialize, Serialize};
@@ -78,11 +79,18 @@ pub struct RunHandle {
     pub stop: tokio::sync::watch::Sender<bool>,
     /// The session whose server the run's tools act on.
     pub session_id: Option<String>,
+    /// A chat with several servers: the sessions its tools act through.
+    pub sessions: Vec<String>,
 }
 
 impl RunHandle {
     fn of_chat(&self, chat_id: i64, generation: u64) -> bool {
         self.chat_id == chat_id && self.generation == generation
+    }
+
+    /// The run's tools act through this session.
+    fn acts_through(&self, session_id: &str) -> bool {
+        self.session_id.as_deref() == Some(session_id) || self.sessions.iter().any(|s| s == session_id)
     }
 }
 
@@ -181,6 +189,9 @@ pub enum AiEvent {
         red: Option<String>,
         path: Option<String>,
         preview: Option<act::Preview>,
+        /// In a chat with several servers: the server it is for (its uuid).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        server: Option<String>,
     },
     /// It runs: `how` says how it was let through, `command` what runs when
     /// the user changed it.
@@ -549,6 +560,18 @@ pub struct NewChat {
     pub server_uuid: Option<String>,
     #[serde(default)]
     pub session_id: Option<String>,
+    /// A chat with several servers (none included): these, each with its
+    /// open session when it has one. Its servers can change later.
+    #[serde(default)]
+    pub servers: Option<Vec<ServerPick>>,
+}
+
+/// A server for a chat with several, and its open session when it has one.
+#[derive(Clone, Debug, Deserialize)]
+pub struct ServerPick {
+    pub server_uuid: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 /// The session really is the server's, and it is open: a chat
@@ -577,6 +600,77 @@ fn server_is_ftp(db: &crate::DbState, server_uuid: &str) -> bool {
     crate::ftp::Security::of_protocol(protocol.as_deref()).is_some()
 }
 
+/// The server's protocol is one the assistant works on: SSH, or FTP (files only).
+fn check_ai_server(db: &crate::DbState, server_uuid: &str) -> Result<bool, String> {
+    let conn = db.conn.lock().map_err(|_| "[STATE] LOCK_CONN")?;
+    let conn = conn.as_ref().ok_or("[STATE] DB_NOT_OPEN")?;
+    let protocol: Option<String> = conn
+        .query_row("SELECT protocol FROM servers WHERE uuid = ?1 AND COALESCE(deleted, 0) = 0", [server_uuid], |r| r.get(0))
+        .map_err(|_| "[AI] NO_SERVER: that server no longer exists".to_string())?;
+    if crate::ftp::Security::of_protocol(protocol.as_deref()).is_some() {
+        return Ok(true);
+    }
+    match protocol.as_deref().map(str::trim) {
+        None | Some("") | Some("ssh") => Ok(false),
+        Some(_) => Err("[AI] NOT_SSH: the assistant works on SSH and FTP servers only".into()),
+    }
+}
+
+/// The picks without repeats or empty ones, in their order, at most
+/// `MAX_CHAT_SERVERS`.
+fn clean_picks(picks: Vec<ServerPick>) -> Result<Vec<ServerPick>, String> {
+    let mut seen = HashSet::new();
+    let out: Vec<ServerPick> = picks.into_iter().filter(|p| !p.server_uuid.trim().is_empty() && seen.insert(p.server_uuid.clone())).collect();
+    if out.len() > store::MAX_CHAT_SERVERS {
+        return Err(format!("[AI] TOO_MANY_SERVERS: a chat works with at most {} servers", store::MAX_CHAT_SERVERS));
+    }
+    Ok(out)
+}
+
+/// What a chat with several servers keeps of one when it is added: its name,
+/// whether it is an FTP one, and its facts when its session is open (the
+/// probe runs at a level that runs tools, as for a new chat about a server;
+/// otherwise the server's first tool call runs it).
+async fn member_of(app: &tauri::AppHandle, db: &crate::DbState, generation: u64, pick: &ServerPick) -> Result<(String, String, bool, Option<exec::Facts>), String> {
+    let uuid = pick.server_uuid.clone();
+    let ftp = check_ai_server(db, &uuid)?;
+    let label = server_name(db, &uuid)?;
+    let level = with_store_at(generation, {
+        let uuid = uuid.clone();
+        move |s| s.level(&uuid)
+    })
+    .await?;
+    let level = effective_level(level, &uuid, pick.session_id.as_deref(), generation);
+    let facts = match &pick.session_id {
+        Some(sid) => match check_session(app, db, &uuid, sid).await {
+            Ok(()) if ftp => act::ftp_reach(app, sid).await.map(|r| r.facts()),
+            Ok(()) if level != gate::Level::Suggest => match act::connection(app, sid).await {
+                Some(conn) => {
+                    let (_keep, never) = tokio::sync::watch::channel(false);
+                    exec::probe(&conn.handle, never).await.ok()
+                }
+                None => None,
+            },
+            Ok(()) => None,
+            // Not connected (any more): its first call says so.
+            Err(e) if e.starts_with("[AI] NOT_CONNECTED") => None,
+            Err(e) => return Err(e),
+        },
+        None => None,
+    };
+    Ok((uuid, label, ftp, facts))
+}
+
+/// Each server's `member_of`, in order. The probe is one short command per
+/// server, and a chat has a handful.
+async fn members_of(app: &tauri::AppHandle, db: &crate::DbState, generation: u64, picks: &[ServerPick]) -> Result<Vec<(String, String, bool, Option<exec::Facts>)>, String> {
+    let mut out = Vec::with_capacity(picks.len());
+    for p in picks {
+        out.push(member_of(app, db, generation, p).await?);
+    }
+    Ok(out)
+}
+
 fn server_name(db: &crate::DbState, server_uuid: &str) -> Result<String, String> {
     let conn = db.conn.lock().map_err(|_| "[STATE] LOCK_CONN")?;
     let conn = conn.as_ref().ok_or("[STATE] DB_NOT_OPEN")?;
@@ -584,9 +678,31 @@ fn server_name(db: &crate::DbState, server_uuid: &str) -> Result<String, String>
         .map_err(|_| "[AI] NO_SERVER: that server no longer exists".to_string())
 }
 
+/// A new chat's settings: the given provider or the default one, with its
+/// defaults, and the given model or the provider's.
+fn new_chat_settings(s: &Store, provider_id: Option<i64>, model: Option<String>) -> Result<ChatSettings, String> {
+    let provider_id = match provider_id {
+        Some(p) => p,
+        None => s.default_provider()?.ok_or("[AI] NO_PROVIDER: add a provider in Settings → AI assistant first")?,
+    };
+    let p = s.provider(provider_id)?.view;
+    Ok(ChatSettings {
+        provider_id: Some(provider_id),
+        settings: Settings {
+            model: model.filter(|m| !m.trim().is_empty()).unwrap_or(p.model),
+            effort: p.defaults.effort,
+            max_tokens: p.defaults.max_tokens,
+            show_reasoning: p.defaults.show_reasoning,
+            fallback: p.defaults.fallback,
+        },
+    })
+}
+
 /// A new chat, on the given provider or the default one. A chat about a
 /// server gets the server prompt with the facts probe's findings, and the
-/// tools; both stay as they are for the chat's whole life.
+/// tools; both stay as they are for the chat's whole life. A chat with
+/// several servers gets its own prompt and tools, which stay too: its
+/// servers, their facts and levels go to the model in Submarine's notes.
 #[tauri::command]
 pub async fn ai_chat_create(app: tauri::AppHandle, db: tauri::State<'_, crate::DbState>, input: NewChat) -> Result<ChatSummary, String> {
     // A provider with a model comes first: without one nothing happens, the
@@ -606,6 +722,24 @@ pub async fn ai_chat_create(app: tauri::AppHandle, db: tauri::State<'_, crate::D
     .await?;
     let keys = profile_keys(&db)?;
     let generation = keys.generation;
+    if let Some(picks) = input.servers.clone() {
+        let picks = clean_picks(picks)?;
+        let found = members_of(&app, &db, generation, &picks).await?;
+        return with_store_at(generation, move |s| {
+            let settings = new_chat_settings(s, input.provider_id, input.model)?;
+            let tag = prompt::new_tag();
+            let id = s.create_chat("New chat", None, &prompt::multi(&tag), &tools::multi_definitions(), &settings)?;
+            s.make_multi(id, &prompt::multi(&tag), &tools::multi_definitions())?;
+            s.set_meta(&format!("note_tag:{id}"), &tag)?;
+            for (uuid, label, ftp, facts) in &found {
+                let fj = facts.as_ref().map(serde_json::to_string).transpose().map_err(|e| e.to_string())?;
+                s.add_member(id, uuid, label, *ftp, fj.as_deref())?;
+            }
+            s.save()?;
+            s.summary(id)
+        })
+        .await;
+    }
     let server = match &input.server_uuid {
         Some(uuid) => {
             let label = server_name(&db, uuid)?;
@@ -635,21 +769,7 @@ pub async fn ai_chat_create(app: tauri::AppHandle, db: tauri::State<'_, crate::D
         None => None,
     };
     with_store_at(generation, move |s| {
-        let provider_id = match input.provider_id {
-            Some(p) => p,
-            None => s.default_provider()?.ok_or("[AI] NO_PROVIDER: add a provider in Settings → AI assistant first")?,
-        };
-        let p = s.provider(provider_id)?.view;
-        let settings = ChatSettings {
-            provider_id: Some(provider_id),
-            settings: Settings {
-                model: input.model.filter(|m| !m.trim().is_empty()).unwrap_or(p.model),
-                effort: p.defaults.effort,
-                max_tokens: p.defaults.max_tokens,
-                show_reasoning: p.defaults.show_reasoning,
-                fallback: p.defaults.fallback,
-            },
-        };
+        let settings = new_chat_settings(s, input.provider_id, input.model)?;
         let id = match &server {
             Some((uuid, label, facts, ftp)) => {
                 let tag = prompt::new_tag();
@@ -678,9 +798,13 @@ pub async fn ai_chat_create(app: tauri::AppHandle, db: tauri::State<'_, crate::D
 pub async fn ai_chat_load(db: tauri::State<'_, crate::DbState>, chat_id: i64) -> Result<ChatView, String> {
     with_store(profile_keys(&db)?, move |s| {
         let view = s.chat_view(chat_id)?;
-        // The AI tab reopens on the server's chat that was open last.
+        // The AI tab reopens on the server's chat that was open last: a chat
+        // with several servers counts for each of them.
         if let Some(uuid) = &view.server_uuid {
             s.set_meta(&format!("last_chat:{uuid}"), &chat_id.to_string())?;
+        }
+        for m in view.servers.iter().filter(|m| !m.removed) {
+            s.set_meta(&format!("last_chat:{}", m.uuid), &chat_id.to_string())?;
         }
         Ok(view)
     })
@@ -692,7 +816,12 @@ pub async fn ai_chat_load(db: tauri::State<'_, crate::DbState>, chat_id: i64) ->
 pub async fn ai_last_chat(db: tauri::State<'_, crate::DbState>, server_uuid: String) -> Result<Option<i64>, String> {
     with_store(profile_keys(&db)?, move |s| {
         let id = s.meta(&format!("last_chat:{server_uuid}"))?.and_then(|v| v.parse::<i64>().ok());
-        Ok(id.filter(|id| s.chat(*id).is_ok_and(|c| c.server_uuid.as_deref() == Some(server_uuid.as_str()))))
+        Ok(id.filter(|id| {
+            s.chat(*id).is_ok_and(|c| {
+                c.server_uuid.as_deref() == Some(server_uuid.as_str())
+                    || (c.multi && s.members(*id).is_ok_and(|m| m.iter().any(|m| !m.removed && m.uuid == server_uuid)))
+            })
+        }))
     })
     .await
 }
@@ -716,6 +845,10 @@ pub async fn ai_chat_settings(db: tauri::State<'_, crate::DbState>, chat_id: i64
             if e.len() > 20 || !e.chars().all(|c| c.is_ascii_alphanumeric()) {
                 return Err("[AI] BAD_EFFORT".into());
             }
+        }
+        // A limit of 0 would have every message refused by the provider.
+        if new.settings.max_tokens == Some(0) {
+            return Err("[AI] BAD_MAX_TOKENS: at least 1".into());
         }
         let provider_name = |id: Option<i64>| id.and_then(|id| s.provider(id).ok()).map(|p| p.view.name);
         let mut changes = Vec::new();
@@ -827,6 +960,268 @@ pub struct SendInput {
     /// the assistant's tool calls are refused as "not connected".
     #[serde(default)]
     pub session_id: Option<String>,
+    /// A chat with several servers: the open session of each that has one,
+    /// by the server's uuid.
+    #[serde(default)]
+    pub sessions: Option<HashMap<String, String>>,
+}
+
+/// The sessions a run of a chat with several servers may act through: each
+/// one given that is the session of one of the chat's servers now, and open.
+/// One that closed meanwhile is left out (its server reads as not
+/// connected); one that isn't its server's is refused.
+async fn member_sessions(app: &tauri::AppHandle, db: &crate::DbState, chat_id: i64, generation: u64, given: Option<HashMap<String, String>>) -> Result<HashMap<String, String>, String> {
+    let given = given.unwrap_or_default();
+    let members = with_store_at(generation, move |s| {
+        let chat = s.chat(chat_id)?;
+        Ok(if chat.multi { s.members(chat_id)? } else { Vec::new() })
+    })
+    .await?;
+    let mut out = HashMap::new();
+    for m in members.iter().filter(|m| !m.removed) {
+        let Some(sid) = given.get(&m.uuid) else { continue };
+        match check_session(app, db, &m.uuid, sid).await {
+            Ok(()) => {
+                out.insert(m.uuid.clone(), sid.clone());
+            }
+            Err(e) if e.starts_with("[AI] NOT_CONNECTED") => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(out)
+}
+
+/// The names the chat's servers have now: a server renamed since it was
+/// added goes by its new name in the next list. One that was deleted keeps
+/// the name it had.
+async fn refresh_member_labels(db: &crate::DbState, chat_id: i64, generation: u64) -> Result<(), String> {
+    let members = with_store_at(generation, move |s| {
+        let chat = s.chat(chat_id)?;
+        Ok(if chat.multi { s.members(chat_id)? } else { Vec::new() })
+    })
+    .await?;
+    let renamed: Vec<(String, String)> = members
+        .iter()
+        .filter(|m| !m.removed)
+        .filter_map(|m| server_name(db, &m.uuid).ok().filter(|n| *n != m.label).map(|n| (m.uuid.clone(), n)))
+        .collect();
+    if renamed.is_empty() {
+        return Ok(());
+    }
+    with_store_at(generation, move |s| {
+        for (uuid, name) in &renamed {
+            s.set_member_label(chat_id, uuid, name)?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// The note listing a chat's servers (several), when the model hasn't been
+/// told the list as it is now: a server added or taken out, renamed, its
+/// facts found, its level changed. A chat that never had a server sends
+/// none: its system prompt covers that.
+pub fn servers_note_due(s: &mut Store, chat_id: i64, sessions: &HashMap<String, String>) -> Result<Option<String>, String> {
+    use sha2::Digest;
+    let members: Vec<store::Member> = s.members(chat_id)?.into_iter().filter(|m| !m.removed).collect();
+    let key = format!("servers_told:{chat_id}");
+    let told = s.meta(&key)?;
+    if members.is_empty() && told.is_none() {
+        return Ok(None);
+    }
+    let mut levels = Vec::new();
+    for m in &members {
+        levels.push(effective_level(s.level(&m.uuid)?, &m.uuid, sessions.get(&m.uuid).map(String::as_str), s.generation));
+    }
+    let listed: Vec<prompt::ListedServer<'_>> = members
+        .iter()
+        .zip(&levels)
+        .map(|(m, level)| prompt::ListedServer { handle: &m.handle, label: &m.label, ftp: m.ftp, level: *level, facts: m.facts.as_ref() })
+        .collect();
+    let text = prompt::servers_note(&listed, note_tag(s, chat_id)?.as_deref());
+    let digest = hex::encode(sha2::Sha256::digest(text.as_bytes()));
+    if told.as_deref() == Some(digest.as_str()) {
+        return Ok(None);
+    }
+    s.set_meta(&key, &digest)?;
+    Ok(Some(text))
+}
+
+/// The note about the chat's workspace folder, when the model hasn't been
+/// told about it as it is now: a folder picked, changed or taken away. Only
+/// for a chat that has the workspace tools.
+pub fn workspace_note_due(s: &mut Store, chat_id: i64) -> Result<Option<String>, String> {
+    use sha2::Digest;
+    let tools = s.chat(chat_id)?.tools;
+    if !workspace::in_list(&tools) {
+        return Ok(None);
+    }
+    let folder = s.meta(&format!("workspace:{chat_id}"))?;
+    let key = format!("workspace_told:{chat_id}");
+    let told = s.meta(&key)?;
+    if folder.is_none() && told.is_none() {
+        return Ok(None);
+    }
+    let name = folder.as_deref().map(workspace::folder_name);
+    // A chat with no server has no copy tools, and no level.
+    let copies = workspace::has(&tools, workspace::FETCH);
+    let text = prompt::workspace_note(name.as_deref(), copies, note_tag(s, chat_id)?.as_deref());
+    let digest = hex::encode(sha2::Sha256::digest(text.as_bytes()));
+    if told.as_deref() == Some(digest.as_str()) {
+        return Ok(None);
+    }
+    s.set_meta(&key, &digest)?;
+    Ok(Some(text))
+}
+
+/// Sets the folder on this computer a chat may use as its workspace, or
+/// none (`folder` null). Desktop only. In a chat about servers their level
+/// decides what may run, and files can be copied to and from them; a chat
+/// with no server can list, read and write in the folder, every write asking
+/// first. The first folder adds the workspace tools to the chat's list,
+/// which keeps them after (a chat with no server gets a system prompt that
+/// tells of them too): the next message is read without the provider's
+/// cache, once.
+#[tauri::command]
+pub async fn ai_chat_workspace(db: tauri::State<'_, crate::DbState>, chat_id: i64, folder: Option<String>) -> Result<ChatView, String> {
+    #[cfg(mobile)]
+    {
+        let _ = (&db, chat_id, &folder);
+        Err("[AI] DESKTOP_ONLY: a workspace folder works on a computer only".into())
+    }
+    #[cfg(desktop)]
+    {
+        let keys = profile_keys(&db)?;
+        let generation = keys.generation;
+        const BUSY: &str = "[AI] RUNNING: wait for the answer, or stop it, before changing the chat's folder";
+        if shared().running_chat(chat_id, generation) {
+            return Err(BUSY.into());
+        }
+        let folder = folder.map(|f| workspace::check_folder(&f)).transpose()?;
+        with_store(keys, move |s| {
+            if shared().running_chat(chat_id, generation) {
+                return Err(BUSY.into());
+            }
+            let chat = s.chat(chat_id)?;
+            let kind = if chat.multi {
+                workspace::ChatKind::Multi
+            } else if chat.server_uuid.is_some() {
+                workspace::ChatKind::One
+            } else {
+                workspace::ChatKind::Plain
+            };
+            match &folder {
+                Some(f) => {
+                    let list = workspace::with_tools(&chat.tools, kind);
+                    if list != chat.tools {
+                        // A chat with no server: its prompt said it reaches
+                        // nothing; the new one tells of the folder, and of
+                        // the chat's number for Submarine's notes.
+                        let system = if kind == workspace::ChatKind::Plain {
+                            let tag = match note_tag(s, chat_id)? {
+                                Some(t) => t,
+                                None => {
+                                    let t = prompt::new_tag();
+                                    s.set_meta(&format!("note_tag:{chat_id}"), &t)?;
+                                    t
+                                }
+                            };
+                            Some(prompt::plain_workspace(&tag))
+                        } else {
+                            None
+                        };
+                        s.set_chat_tools(chat_id, system.as_deref(), &list)?;
+                        if !s.turns(chat_id)?.is_empty() {
+                            s.add_note(chat_id, "workspace", "This chat can use a folder on this computer now. The next message is read again without the provider's cache, so it costs more.")?;
+                        }
+                    }
+                    s.set_meta(&format!("workspace:{chat_id}"), f)?;
+                }
+                None => s.del_meta(&format!("workspace:{chat_id}"))?,
+            }
+            s.save()?;
+            s.chat_view(chat_id)
+        })
+        .await
+    }
+}
+
+/// Sets which servers a chat with several works with: `servers` is the
+/// whole list. A chat about one server, or a plain one, becomes a chat with
+/// several (its server the first of them): its prompt and tools change once,
+/// so the next message is read without the provider's cache. A server taken
+/// out keeps its handle, which no other server gets.
+#[tauri::command]
+pub async fn ai_chat_servers(app: tauri::AppHandle, db: tauri::State<'_, crate::DbState>, chat_id: i64, servers: Vec<ServerPick>) -> Result<ChatView, String> {
+    let keys = profile_keys(&db)?;
+    let generation = keys.generation;
+    if shared().running_chat(chat_id, generation) {
+        return Err("[AI] RUNNING: wait for the answer, or stop it, before changing the chat's servers".into());
+    }
+    let picks = clean_picks(servers)?;
+    let (chat, members, old_facts) = with_store(keys, move |s| Ok((s.chat(chat_id)?, s.members(chat_id)?, s.chat_facts(chat_id)?))).await?;
+    let mut active: HashSet<String> = members.iter().filter(|m| !m.removed).map(|m| m.uuid.clone()).collect();
+    // A chat about one server takes it along, as it is.
+    let legacy = if chat.multi { None } else { chat.server_uuid.clone() };
+    let legacy_ftp = match &legacy {
+        Some(uuid) => old_facts.as_ref().is_some_and(|f| f.files_only) || server_is_ftp(&db, uuid),
+        None => false,
+    };
+    if let Some(uuid) = &legacy {
+        active.insert(uuid.clone());
+    }
+    let wanted: HashSet<String> = picks.iter().map(|p| p.server_uuid.clone()).collect();
+    let adds: Vec<ServerPick> = picks.iter().filter(|p| !active.contains(&p.server_uuid)).cloned().collect();
+    let found = members_of(&app, &db, generation, &adds).await?;
+    let removes: Vec<String> = active.iter().filter(|u| !wanted.contains(*u)).cloned().collect();
+    let label_of = |uuid: &str| -> String {
+        members.iter().find(|m| m.uuid == uuid).map(|m| m.label.clone()).or_else(|| (legacy.as_deref() == Some(uuid)).then(|| chat.server_label.clone()).flatten()).unwrap_or_else(|| "a server".into())
+    };
+    let removed_names: Vec<String> = removes.iter().map(|u| label_of(u)).collect();
+    with_store_at(generation, move |s| {
+        // Asked again: a message sent while the servers were probed has started a run.
+        if shared().running_chat(chat_id, generation) {
+            return Err("[AI] RUNNING: wait for the answer, or stop it, before changing the chat's servers".into());
+        }
+        if !chat.multi {
+            let tag = match note_tag(s, chat_id)? {
+                Some(t) => t,
+                None => {
+                    let t = prompt::new_tag();
+                    s.set_meta(&format!("note_tag:{chat_id}"), &t)?;
+                    t
+                }
+            };
+            // A chat that has the workspace tools keeps them, in their form for several servers.
+            let list = if workspace::in_list(&chat.tools) { workspace::with_tools(&tools::multi_definitions(), workspace::ChatKind::Multi) } else { tools::multi_definitions() };
+            s.make_multi(chat_id, &prompt::multi(&tag), &list)?;
+            if let Some(uuid) = &legacy {
+                let fj = old_facts.as_ref().map(serde_json::to_string).transpose().map_err(|e| e.to_string())?;
+                s.add_member(chat_id, uuid, chat.server_label.as_deref().unwrap_or("Server"), legacy_ftp, fj.as_deref())?;
+            }
+            // Only a chat with messages is read again; an empty one starts as one with several.
+            if !s.turns(chat_id)?.is_empty() {
+                s.add_note(chat_id, "multi", "This chat can work on several servers now. The next message is read again without the provider's cache, so it costs more.")?;
+            }
+        }
+        for uuid in &removes {
+            s.remove_member(chat_id, uuid)?;
+        }
+        for (uuid, label, ftp, facts) in &found {
+            let fj = facts.as_ref().map(serde_json::to_string).transpose().map_err(|e| e.to_string())?;
+            s.add_member(chat_id, uuid, label, *ftp, fj.as_deref())?;
+        }
+        let added: Vec<&str> = found.iter().map(|f| f.1.as_str()).collect();
+        if !added.is_empty() {
+            s.add_note(chat_id, "servers", &format!("Added to this chat: {}", added.join(", ")))?;
+        }
+        if !removed_names.is_empty() {
+            s.add_note(chat_id, "servers", &format!("Taken out of this chat: {}", removed_names.join(", ")))?;
+        }
+        s.save()?;
+        s.chat_view(chat_id)
+    })
+    .await
 }
 
 /// The session a run of this chat may act through: the one given, once it is
@@ -937,7 +1332,10 @@ pub async fn ai_send(app: tauri::AppHandle, db: tauri::State<'_, crate::DbState>
     can_run(chat_id, generation)?;
     with_store(keys, move |_| Ok(())).await?;
     let session_id = run_session(&app, &db, chat_id, generation, input.session_id).await?;
+    let sessions = member_sessions(&app, &db, chat_id, generation, input.sessions).await?;
+    refresh_member_labels(&db, chat_id, generation).await?;
     let sid = session_id.clone();
+    let ss = sessions.clone();
     let user_seq = with_store_at(generation, move |s| {
         let chat = s.chat(chat_id)?;
         ready_provider(s, &chat)?;
@@ -947,12 +1345,21 @@ pub async fn ai_send(app: tauri::AppHandle, db: tauri::State<'_, crate::DbState>
             s.rename_chat(chat_id, &text)?;
         }
         let mut turn = canon::Turn::user_text(&text);
-        if let Some(uuid) = &chat.server_uuid {
-            if let Some(note) = level_note_due(s, chat_id, uuid, sid.as_deref())? {
-                // Before the user's words, where the system prompt says a
-                // note stands: after them it would read as their last line.
+        // Before the user's words, where the system prompt says a note
+        // stands: after them it would read as their last line.
+        if chat.multi {
+            if let Some(note) = servers_note_due(s, chat_id, &ss)? {
                 turn.blocks.insert(0, canon::Block::Text { text: note });
             }
+        } else if let Some(uuid) = &chat.server_uuid {
+            if let Some(note) = level_note_due(s, chat_id, uuid, sid.as_deref())? {
+                turn.blocks.insert(0, canon::Block::Text { text: note });
+            }
+        }
+        // Right before the user's words, after any note above.
+        if let Some(note) = workspace_note_due(s, chat_id)? {
+            let at = turn.blocks.len().saturating_sub(1);
+            turn.blocks.insert(at, canon::Block::Text { text: note });
         }
         if hidden > 0 {
             s.add_note(chat_id, "hidden", &hidden_note(hidden))?;
@@ -967,18 +1374,27 @@ pub async fn ai_send(app: tauri::AppHandle, db: tauri::State<'_, crate::DbState>
     if hidden > 0 {
         let _ = on_event.send(AiEvent::Notice { kind: "hidden".into(), text: hidden_note(hidden) });
     }
-    start_run(app, chat_id, generation, user_seq, session_id, on_event)
+    start_run(app, chat_id, generation, user_seq, session_id, sessions, on_event)
 }
 
 /// Tries the chat's last message again when it got no answer (an error, a
 /// Stop), without adding it a second time.
 #[tauri::command]
-pub async fn ai_retry(app: tauri::AppHandle, db: tauri::State<'_, crate::DbState>, chat_id: i64, session_id: Option<String>, on_event: tauri::ipc::Channel<AiEvent>) -> Result<u64, String> {
+pub async fn ai_retry(
+    app: tauri::AppHandle,
+    db: tauri::State<'_, crate::DbState>,
+    chat_id: i64,
+    session_id: Option<String>,
+    sessions: Option<HashMap<String, String>>,
+    on_event: tauri::ipc::Channel<AiEvent>,
+) -> Result<u64, String> {
     let keys = profile_keys(&db)?;
     let generation = keys.generation;
     can_run(chat_id, generation)?;
     with_store(keys, move |_| Ok(())).await?;
     let session_id = run_session(&app, &db, chat_id, generation, session_id).await?;
+    let sessions = member_sessions(&app, &db, chat_id, generation, sessions).await?;
+    refresh_member_labels(&db, chat_id, generation).await?;
     let user_seq = with_store_at(generation, move |s| {
         let chat = s.chat(chat_id)?;
         ready_provider(s, &chat)?;
@@ -996,7 +1412,7 @@ pub async fn ai_retry(app: tauri::AppHandle, db: tauri::State<'_, crate::DbState
         Ok(last.seq)
     })
     .await?;
-    start_run(app, chat_id, generation, user_seq, session_id, on_event)
+    start_run(app, chat_id, generation, user_seq, session_id, sessions, on_event)
 }
 
 /// One run per chat, and at most `MAX_RUNS` in the app.
@@ -1021,7 +1437,7 @@ fn ready_provider(s: &Store, chat: &store::ChatRow) -> Result<(), String> {
     Ok(())
 }
 
-fn start_run(app: tauri::AppHandle, chat_id: i64, generation: u64, user_seq: i64, session_id: Option<String>, channel: tauri::ipc::Channel<AiEvent>) -> Result<u64, String> {
+fn start_run(app: tauri::AppHandle, chat_id: i64, generation: u64, user_seq: i64, session_id: Option<String>, sessions: HashMap<String, String>, channel: tauri::ipc::Channel<AiEvent>) -> Result<u64, String> {
     let run_id = shared().next_run.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     {
@@ -1030,9 +1446,9 @@ fn start_run(app: tauri::AppHandle, chat_id: i64, generation: u64, user_seq: i64
         if runs.values().any(|h| h.of_chat(chat_id, generation)) {
             return Err("[AI] RUNNING: this chat is already answering".into());
         }
-        runs.insert(run_id, RunHandle { chat_id, generation, stop: stop_tx, session_id: session_id.clone() });
+        runs.insert(run_id, RunHandle { chat_id, generation, stop: stop_tx, session_id: session_id.clone(), sessions: sessions.values().cloned().collect() });
     }
-    tauri::async_runtime::spawn(run::run(run::RunInput { app, run_id, chat_id, generation, user_seq, session_id, channel, stop: stop_rx }));
+    tauri::async_runtime::spawn(run::run(run::RunInput { app, run_id, chat_id, generation, user_seq, session_id, sessions, channel, stop: stop_rx }));
     Ok(run_id)
 }
 
@@ -1056,7 +1472,7 @@ pub async fn ai_stop_session(db: tauri::State<'_, crate::DbState>, session_id: S
 
 fn stop_session(session_id: &str, generation: u64) {
     if let Ok(runs) = shared().runs.lock() {
-        for h in runs.values().filter(|h| h.generation == generation && h.session_id.as_deref() == Some(session_id)) {
+        for h in runs.values().filter(|h| h.generation == generation && h.acts_through(session_id)) {
             let _ = h.stop.send(true);
         }
     }
@@ -1102,7 +1518,7 @@ pub async fn session_closing(session_id: &str) {
     let stops: Vec<_> = shared()
         .runs
         .lock()
-        .map(|r| r.values().filter(|h| h.session_id.as_deref() == Some(base)).map(|h| h.stop.clone()).collect())
+        .map(|r| r.values().filter(|h| h.acts_through(base)).map(|h| h.stop.clone()).collect())
         .unwrap_or_default();
     if stops.is_empty() {
         return;
@@ -1152,8 +1568,8 @@ pub async fn ai_level_info(db: tauri::State<'_, crate::DbState>, server_uuid: St
 }
 
 /// Saves a server's level, or turns on Full access in the server's open
-/// session. Full access needs that session and the server's name typed, and
-/// is never saved. Any other level ends Full access on the server. A change
+/// session. Full access needs that session (the app asks first, with a
+/// button that waits a few seconds), and is never saved. Any other level ends Full access on the server. A change
 /// applies from the next tool call; the model is told in its next request.
 #[tauri::command]
 pub async fn ai_level_set(
@@ -1162,7 +1578,6 @@ pub async fn ai_level_set(
     server_uuid: String,
     level: String,
     session_id: Option<String>,
-    confirm_name: Option<String>,
 ) -> Result<String, String> {
     let level = gate::Level::parse(&level).ok_or("[AI] BAD_LEVEL")?;
     let keys = profile_keys(&db)?;
@@ -1173,10 +1588,8 @@ pub async fn ai_level_set(
         // they run, Full access isn't turned on after all.
         let ticket = shared().full.lock().map_err(|_| "[AI] LOCK")?.ticket(&sid);
         check_session(&app, &db, &server_uuid, &sid).await?;
-        let name = server_name(&db, &server_uuid)?;
-        if confirm_name.as_deref().map(str::trim) != Some(name.trim()) {
-            return Err("[AI] NAME_MISMATCH: type the server's name exactly as shown".into());
-        }
+        // The server still exists.
+        server_name(&db, &server_uuid)?;
         // The profile is still the one the session belongs to.
         with_store_at(generation, |_| Ok(())).await?;
         let mut f = shared().full.lock().map_err(|_| "[AI] LOCK")?;
@@ -1281,16 +1694,31 @@ pub struct Continued {
 /// server and settings starts with that summary in its composer. The old chat
 /// stays as it is. The summary request replays no earlier thinking.
 #[tauri::command]
-pub async fn ai_chat_continue(app: tauri::AppHandle, db: tauri::State<'_, crate::DbState>, chat_id: i64, session_id: Option<String>) -> Result<Continued, String> {
+pub async fn ai_chat_continue(
+    app: tauri::AppHandle,
+    db: tauri::State<'_, crate::DbState>,
+    chat_id: i64,
+    session_id: Option<String>,
+    sessions: Option<HashMap<String, String>>,
+) -> Result<Continued, String> {
     let keys = profile_keys(&db)?;
     let generation = keys.generation;
     can_run(chat_id, generation)?;
-    let chat = with_store(keys, move |s| {
+    let (chat, members) = with_store(keys, move |s| {
         let chat = s.chat(chat_id)?;
         ready_provider(s, &chat)?;
-        Ok(chat)
+        let members = if chat.multi { Some(s.members(chat_id)?) } else { None };
+        Ok((chat, members))
     })
     .await?;
+    // A chat with several servers goes on with those that still exist.
+    let picks: Option<Vec<ServerPick>> = members.map(|list| {
+        let given = sessions.unwrap_or_default();
+        list.into_iter()
+            .filter(|m| !m.removed && server_name(&db, &m.uuid).is_ok())
+            .map(|m| ServerPick { session_id: given.get(&m.uuid).cloned(), server_uuid: m.uuid })
+            .collect()
+    });
     // What the new chat needs is checked first: the summary costs money.
     if let Some(uuid) = &chat.server_uuid {
         server_name(&db, uuid)?;
@@ -1312,7 +1740,7 @@ pub async fn ai_chat_continue(app: tauri::AppHandle, db: tauri::State<'_, crate:
         if runs.len() >= MAX_RUNS {
             return Err("[AI] BUSY: three chats are answering already; wait for one".into());
         }
-        runs.insert(run_id, RunHandle { chat_id, generation, stop: stop_tx, session_id: None });
+        runs.insert(run_id, RunHandle { chat_id, generation, stop: stop_tx, session_id: None, sessions: Vec::new() });
     }
     let _run = RunGuard(run_id);
     let stopped = stop_rx.clone();
@@ -1324,16 +1752,20 @@ pub async fn ai_chat_continue(app: tauri::AppHandle, db: tauri::State<'_, crate:
     // The new chat, made as a new chat about the server is, facts included.
     // A session that closed meanwhile gives one without the facts, rather
     // than losing the summary.
-    let new_chat = |sid: Option<String>| NewChat {
+    let new_chat = |sid: Option<String>, with_sessions: bool| NewChat {
         provider_id: chat.settings.provider_id,
         model: Some(chat.settings.settings.model.clone()),
         server_uuid: chat.server_uuid.clone(),
         session_id: sid,
+        servers: picks.as_ref().map(|list| {
+            list.iter().map(|p| ServerPick { server_uuid: p.server_uuid.clone(), session_id: if with_sessions { p.session_id.clone() } else { None } }).collect()
+        }),
     };
     let sid = session_id.filter(|_| chat.server_uuid.is_some());
-    let new = match ai_chat_create(app.clone(), db.clone(), new_chat(sid.clone())).await {
+    let has_sessions = sid.is_some() || picks.as_ref().is_some_and(|l| l.iter().any(|p| p.session_id.is_some()));
+    let new = match ai_chat_create(app.clone(), db.clone(), new_chat(sid.clone(), true)).await {
         Ok(c) => c,
-        Err(_) if sid.is_some() => ai_chat_create(app.clone(), db.clone(), new_chat(None)).await?,
+        Err(_) if has_sessions => ai_chat_create(app.clone(), db.clone(), new_chat(None, false)).await?,
         Err(e) => return Err(e),
     };
     let old_title = chat.title.clone();
@@ -1491,7 +1923,7 @@ mod tests {
         // earlier profile has a chat 7 of its own.
         with_store(keys(&a, 1), |s| s.save()).await.unwrap();
         let (stop, stopped) = tokio::sync::watch::channel(false);
-        shared().runs.lock().unwrap().insert(u64::MAX, RunHandle { chat_id: 7, generation: 0, stop, session_id: None });
+        shared().runs.lock().unwrap().insert(u64::MAX, RunHandle { chat_id: 7, generation: 0, stop, session_id: None, sessions: Vec::new() });
         assert!(can_run(7, 1).is_ok() && !shared().running_chat(7, 1), "A's chat 7 isn't running");
         assert!(can_run(7, 0).is_err() && shared().running_chat(7, 0));
         stop_chat(7, 1);
@@ -1504,7 +1936,7 @@ mod tests {
         let mut handles = Vec::new();
         for (id, chat, generation, sid) in [(u64::MAX - 1, 1, 1, "s1"), (u64::MAX - 2, 2, 1, "s1"), (u64::MAX - 3, 3, 1, "s2"), (u64::MAX - 4, 4, 0, "s1")] {
             let (tx, rx) = tokio::sync::watch::channel(false);
-            shared().runs.lock().unwrap().insert(id, RunHandle { chat_id: chat, generation, stop: tx, session_id: Some(sid.into()) });
+            shared().runs.lock().unwrap().insert(id, RunHandle { chat_id: chat, generation, stop: tx, session_id: Some(sid.into()), sessions: Vec::new() });
             handles.push((id, rx));
         }
         stop_session("s1", 1);

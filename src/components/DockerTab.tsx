@@ -150,13 +150,13 @@ const ACTION_LABELS: Record<string, string> = {
 // An action's result as a whole line per action, so a translation needn't put
 // the English command word into its own sentence.
 const ACTION_OK: Record<string, string> = {
-  start: tk("start ok"), pause: tk("pause ok"), stop: tk("stop ok"), restart: tk("restart ok"),
+  start: tk("start ok"), pause: tk("pause ok"), unpause: tk("resume ok"), stop: tk("stop ok"), restart: tk("restart ok"),
 };
 const ACTION_OK_SUDO: Record<string, string> = {
-  start: tk("start ok (via sudo)"), pause: tk("pause ok (via sudo)"), stop: tk("stop ok (via sudo)"), restart: tk("restart ok (via sudo)"),
+  start: tk("start ok (via sudo)"), pause: tk("pause ok (via sudo)"), unpause: tk("resume ok (via sudo)"), stop: tk("stop ok (via sudo)"), restart: tk("restart ok (via sudo)"),
 };
 const ACTION_FAILED: Record<string, string> = {
-  start: tk("start failed"), pause: tk("pause failed"), stop: tk("stop failed"), restart: tk("restart failed"),
+  start: tk("start failed"), pause: tk("pause failed"), unpause: tk("resume failed"), stop: tk("stop failed"), restart: tk("restart failed"),
 };
 
 // Mobile-first sizing: h-9 (36 px) keeps the tap target above 32 px on
@@ -402,9 +402,12 @@ const ContainersView = ({
   if (state.error) return <ErrorBanner err={state.error} />;
   if (!state.data) return null;
 
+  // A paused container is still up, as `docker ps` lists it: it stays in the
+  // running list, where it can be resumed.
+  const up = (c: Container) => c.state === "running" || c.state === "paused";
   const filtered = state.data.filter(c => {
-    if (stateFilter === "running" && c.state !== "running") return false;
-    if (stateFilter === "stopped" && c.state === "running") return false;
+    if (stateFilter === "running" && !up(c)) return false;
+    if (stateFilter === "stopped" && up(c)) return false;
     if (filter.trim()) {
       const f = filter.toLowerCase();
       if (!c.names.toLowerCase().includes(f) && !c.image.toLowerCase().includes(f) && !c.id.toLowerCase().includes(f)) return false;
@@ -413,8 +416,8 @@ const ContainersView = ({
   });
 
   const counts = {
-    running: state.data.filter(c => c.state === "running").length,
-    stopped: state.data.filter(c => c.state !== "running").length,
+    running: state.data.filter(up).length,
+    stopped: state.data.filter(c => !up(c)).length,
     all: state.data.length,
   };
 
@@ -493,9 +496,15 @@ const ContainersView = ({
                     )}
                     {isRunning && (
                       <>
-                        <ActionBtn title={t("Pause")} disabled={!!busyAction} onClick={() => doAction(c, "pause")}>
-                          {busyAction === "pause" ? <Loader2 size={11} className="animate-spin" /> : <Pause size={11} />}
-                        </ActionBtn>
+                        {c.state === "paused" ? (
+                          <ActionBtn title={t("Resume")} disabled={!!busyAction} tone="green" onClick={() => doAction(c, "unpause")}>
+                            {busyAction === "unpause" ? <Loader2 size={11} className="animate-spin" /> : <Play size={11} />}
+                          </ActionBtn>
+                        ) : (
+                          <ActionBtn title={t("Pause")} disabled={!!busyAction} onClick={() => doAction(c, "pause")}>
+                            {busyAction === "pause" ? <Loader2 size={11} className="animate-spin" /> : <Pause size={11} />}
+                          </ActionBtn>
+                        )}
                         <ActionBtn title={t("Stop")} disabled={!!busyAction} tone="amber" onClick={() => doAction(c, "stop", true)}>
                           {busyAction === "stop" ? <Loader2 size={11} className="animate-spin" /> : <Square size={11} />}
                         </ActionBtn>
@@ -932,10 +941,10 @@ const ContainerDetailsModal = ({
     // knows this stream only once the start has returned, so until then this
     // function is the one that has to end it.
     const wanted = () => liveStreamIdRef.current === sid;
-    // Pre-load current tail so the viewer isn't empty until something new
-    // is written. The follow stream will append to whatever's there.
-    if (!logs) await fetchLogs(logsTail);
-    if (!wanted()) return;
+    // The follow starts with the last `logsTail` lines, and they take the
+    // place of what is shown: from "now" on, it missed what was written
+    // since the last load.
+    let first = true;
     const unlisteners: (() => void)[] = [];
     // Clean up listeners when live ends or modal closes.
     const cleanup = () => {
@@ -954,8 +963,10 @@ const ContainerDetailsModal = ({
             const chunk = logBufRef.current;
             logBufRef.current = "";
             if (!chunk) return;
+            const replace = first;
+            first = false;
             setLogs(prev => {
-              const next = prev + chunk;
+              const next = replace ? chunk : prev + chunk;
               // Trim from the front: every update lays all of this text out
               // again, so what a long live tail holds is what the page pays
               // for, up to 60 times a second.
@@ -968,7 +979,7 @@ const ContainerDetailsModal = ({
         setLive(false);
         liveStreamIdRef.current = null;
       }));
-      if (wanted()) await invoke("ssh_docker_logs_start", { sessionId, streamId: sid, container: name, tail: 0 });
+      if (wanted()) await invoke("ssh_docker_logs_start", { sessionId, streamId: sid, container: name, tail: logsTail });
       if (wanted()) {
         (liveStreamIdRef as any).cleanup = cleanup;
       } else {
@@ -1466,7 +1477,7 @@ const StatusBadge = ({ tone, children }: { tone: "green" | "amber" | "red" | "zi
 };
 
 const Card = ({ title, actions, children }: { title: string; actions?: React.ReactNode; children: React.ReactNode }) => (
-  <section className="bg-[#121215] border border-white/5 rounded-xl overflow-hidden">
+  <section className="bg-shade-121215 border border-white/5 rounded-xl overflow-hidden">
     <div className="px-3 py-1.5 border-b border-white/5 bg-white/[0.02] flex items-center gap-2">
       <span className="text-[11px] font-semibold text-zinc-400 select-text">{title}</span>
       {actions && <div className="ml-auto">{actions}</div>}
@@ -1524,7 +1535,7 @@ const ModalShell = ({ title, onClose, actions, children }: { title: string; onCl
     // card with the soft-edge look. Saves the ~24 px of viewport that a
     // floating card eats on a 360 px screen.
     <div className="fixed inset-0 z-[9999] bg-black/60 backdrop-blur-sm flex sm:items-center sm:justify-center sm:p-3 animate-in fade-in" onClick={onClose}>
-      <div onClick={(e) => e.stopPropagation()} className="bg-[#0c0c0e] sm:border sm:border-white/10 sm:rounded-xl w-full sm:max-w-3xl h-full sm:h-[80vh] flex flex-col overflow-hidden shadow-2xl">
+      <div onClick={(e) => e.stopPropagation()} className="bg-shade-0c0c0e sm:border sm:border-white/10 sm:rounded-xl w-full sm:max-w-3xl h-full sm:h-[80vh] flex flex-col overflow-hidden shadow-2xl">
         <div className="shrink-0 h-11 sm:h-10 px-3 flex items-center justify-between border-b border-white/5 bg-white/[0.02]">
           <span className="text-[12px] font-semibold text-zinc-300 truncate select-text">{title}</span>
           <div className="flex items-center gap-2 shrink-0">

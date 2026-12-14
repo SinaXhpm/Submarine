@@ -1,6 +1,6 @@
 [package]
 name = "submarine"
-version = "0.5.2"
+version = "0.6.0"
 description = "Free, open-source SSH, SFTP and FTP client with RDP, VNC and Telnet: terminal, dual-pane SFTP and FTP, port forwarding, folder mirror and encrypted profile sync"
 authors = ["Sina Xhpm (sinaxhpm.com)"]
 license = "MIT"
@@ -70,9 +70,11 @@ base64 = "0.22"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tokio = { version = "1", features = ["full"] }
-# TCP-level keepalive on the SSH transport sockets (poor-network resilience).
-# Already in the tree transitively via tokio — a direct dep adds no new crates.
-socket2 = "0.6"
+# TCP-level keepalive on the SSH transport sockets (poor-network resilience),
+# and a server's network card (netcard.rs: SO_BINDTODEVICE, IP_BOUND_IF).
+# Already in the tree transitively via tokio, with "all" — a direct dep adds no
+# new crates.
+socket2 = { version = "0.6", features = ["all"] }
 rusqlite = { version = "0.40", features = ["bundled", "backup", "serialize", "functions"] }
 argon2 = "0.6"
 aes-gcm = "0.11"
@@ -83,6 +85,11 @@ aes-gcm = "0.11"
 # secret (sha2 is already a dep).
 x25519-dalek = { version = "3", features = ["getrandom", "static_secrets"] }
 hkdf = "0.13"
+# Import from Termius (termius/secret.rs): Termius seals its fields with NaCl's
+# secretbox, XSalsa20 then a Poly1305 tag. Both are already in the tree (russh
+# and ssh-key's ssh-cipher use them), so these add no new crate.
+salsa20 = "0.11"
+poly1305 = "0.9"
 rand = "0.10"
 directories = "6.0"
 # russh >= 0.45 is pure Rust for the whole algorithm set (RSA host keys, all
@@ -199,6 +206,12 @@ open = "5.1"
 # OS font folders ourselves. Pure Rust: it only parses font name tables. Not
 # on Android, which lists no installed fonts (see fonts.rs).
 fontdb = "0.24"
+# Serial ports (#451, serial.rs): open one with its line settings, send a
+# break, list this computer's ports. NEW to the build (with nix 0.26, mach2,
+# io-kit-sys and unescaper), on the user's word: tried on adapters on all
+# three systems, macOS included. Without its libudev feature, so Linux needs
+# no libudev: ports are listed from /sys/class/tty.
+serialport = { version = "4.10", default-features = false }
 
 # ---------------------------------------------------------------------------
 # Linux-only. GTK's own crates, already in the build through Tauri (same
@@ -209,6 +222,10 @@ fontdb = "0.24"
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.18"
 gdk = "0.18"
+# The Secret Service over D-Bus, where Termius keeps the key to its data
+# (termius/secret.rs, import from Termius). Already in the build through
+# tauri-plugin-opener, with the same features.
+zbus = "5"
 
 # ---------------------------------------------------------------------------
 # Windows-only. Windows Hello, to open a profile without typing its password
@@ -222,7 +239,12 @@ gdk = "0.18"
 # gateway's pipe (gateway/ipc.rs): an access list for this user alone, the
 # process on the pipe's other end, its program file and what started it.
 # And the clipboard as a list of files, for the built-in RDP client's file
-# copy (file_clipboard.rs).
+# copy (file_clipboard.rs). And the network adapters, for a server's network
+# card, and IP_UNICAST_IF, which ties a connection to one (netcard.rs). And
+# Credential Manager, read for the key to Termius's data when the user imports
+# from Termius (termius/secret.rs). And the pseudo console and the registry's
+# WSL list, for terminals on this computer: PowerShell, Command Prompt and WSL
+# (local_term.rs, #442).
 # ---------------------------------------------------------------------------
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
@@ -231,14 +253,20 @@ windows = { version = "0.62", features = [
     "Security_Cryptography",
     "Storage_Streams",
     "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_Security_Authorization",
+    "Win32_Security_Credentials",
     "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
+    "Win32_System_Console",
     "Win32_System_DataExchange",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Memory",
     "Win32_System_Pipes",
+    "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_System_TpmBaseServices",
     "Win32_UI_WindowsAndMessaging",
@@ -253,15 +281,18 @@ ironrdp-rdpdr-native = { path = "vendor/ironrdp-rdpdr-native" }
 
 # The clipboard as a list of files on macOS (file_clipboard.rs), through
 # AppKit's pasteboard: the bindings Tauri already builds on (same versions,
-# nothing new to download), with only the parts used here.
+# nothing new to download), with only the parts used here. NSData and NSError:
+# the Mac App Store build's folder bookmarks (folder_access.rs).
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSString", "NSURL"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSError", "NSString", "NSURL"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSPasteboard"] }
 
 # The room left on a disk, before the server's copied files come over
-# (rdp_files.rs).
-[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+# (rdp_files.rs); the network interfaces, for a server's network card, and on
+# Android the lookup on one network (netcard.rs). Already in the tree through
+# tokio.
+[target.'cfg(any(target_os = "macos", target_os = "linux", target_os = "android", target_os = "ios"))'.dependencies]
 libc = "0.2"
 
 # iOS: winscard (through IronRDP's sspi) turns on flate2's C zlib, and Xcode

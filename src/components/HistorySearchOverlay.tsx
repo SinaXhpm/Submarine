@@ -81,14 +81,14 @@ const HistorySearchOverlay = ({ isOpen, onClose, filterServerId, onInsert }: Pro
   useEffect(() => {
     if (!isOpen) return;
     const handle = setTimeout(() => {
+      // The backend picks the server before the 200-row limit, so its
+      // commands show however many ran on other servers since.
       invoke<CmdHistoryEntry[]>("cmd_history_list", {
         query: query || null,
         limit: 200,
+        serverId: restrictToServer && filterServerId != null ? filterServerId : null,
       }).then((rows) => {
-        const filtered = restrictToServer && filterServerId != null
-          ? rows.filter(r => r.server_id === filterServerId)
-          : rows;
-        setEntries(filtered);
+        setEntries(rows);
         setSelectedIdx(0);
         setError(null);
       }).catch((e) => {
@@ -117,6 +117,9 @@ const HistorySearchOverlay = ({ isOpen, onClose, filterServerId, onInsert }: Pro
   }, [selectedIdx, visibleEntries.length]);
 
   const onKeyDown = (e: React.KeyboardEvent) => {
+    // A key an input method is using. keyCode 229: Safari's Enter that ends
+    // a word comes after the composition, with isComposing already false.
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (e.key === "Escape") {
       e.preventDefault();
       onClose();
@@ -152,7 +155,7 @@ const HistorySearchOverlay = ({ isOpen, onClose, filterServerId, onInsert }: Pro
         aria-labelledby="cmd-history-title"
         onClick={(e) => e.stopPropagation()}
         onKeyDown={onKeyDown}
-        className="w-full max-w-[720px] bg-[#121214] border border-white/10 rounded-xl shadow-2xl font-mono text-[12px] animate-in zoom-in-95 fade-in duration-150 overflow-hidden flex flex-col max-h-[70vh]"
+        className="w-full max-w-[720px] bg-shade-121214 border border-white/10 rounded-xl shadow-2xl font-mono text-[12px] animate-in zoom-in-95 fade-in duration-150 overflow-hidden flex flex-col max-h-[70vh]"
       >
         <div className="flex items-center gap-2 px-3 py-2 border-b border-white/10">
           <History size={14} className="text-primary" />

@@ -442,7 +442,8 @@ function CodeBlock({ lang, code, open, insert }: { lang: string; code: string; o
 
   return (
     <div dir="ltr" className="overflow-hidden rounded-lg border border-white/5 bg-black/40">
-      <div className="flex items-center gap-1.5 py-1 pe-1 ps-2.5 border-b border-white/5 bg-white/[0.03]">
+      {/* Not part of a selection: selected text copies as the reply, without the buttons' words. */}
+      <div className="flex items-center gap-1.5 py-1 pe-1 ps-2.5 border-b border-white/5 bg-white/[0.03] select-none">
         <span className="flex-1 min-w-0 truncate text-[10px] font-bold uppercase tracking-wider text-zinc-500">{lang || "code"}</span>
         {open && <span className="shrink-0 text-[10px] text-zinc-500">writing…</span>}
         {onInsert && (

@@ -16,7 +16,7 @@
 //! for garbage), as the classic telnet client does: it only answers.
 
 use crate::ssh_manager::{
-    emit_terminal_batch, page_end, ClientHandler, Outflow, PageDrawn, PtySize, TerminalCommand,
+    emit_terminal_batch, emit_terminal_closed, page_end, ClientHandler, Outflow, PageDrawn, PtySize, TerminalCommand,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -333,8 +333,18 @@ pub struct Conn {
     pub stream: Box<dyn Duplex>,
     /// The SSH connections it goes through, held for as long as it's open.
     pub route: Vec<russh::client::Handle<ClientHandler>>,
-    /// Whether it's the telnet port: then the options are asked first.
-    pub telnet_port: bool,
+    pub kind: Kind,
+}
+
+/// What runs over a connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// Telnet; `ask_first` on the telnet port: then the options are asked
+    /// first.
+    Telnet { ask_first: bool },
+    /// A serial port (serial.rs): the bytes as they are, both ways. No
+    /// options, no window size, the far end echoes (or doesn't) itself.
+    Serial,
 }
 
 /// Connections waiting for their tab's terminal, by session id.
@@ -359,12 +369,19 @@ pub fn address(host: &str, port: u16) -> String {
     }
 }
 
-/// Straight to the server, as the telnet client would.
-pub async fn connect_direct(host: &str, port: u16) -> Result<Box<dyn Duplex>, String> {
-    let connect = crate::dial::connect((host.trim(), port));
+/// Straight to the server, as the telnet client would; by the network card
+/// chosen for it, if any (netcard.rs).
+pub async fn connect_direct(host: &str, port: u16, card: Option<&crate::netcard::Found>) -> Result<Box<dyn Duplex>, String> {
+    let connect = crate::dial::connect_via(host.trim(), port, card);
     let sock = match tokio::time::timeout(std::time::Duration::from_secs(15), connect).await {
         Ok(Ok(s)) => s,
-        Ok(Err(e)) => return Err(format!("Couldn't reach {}: {e}", address(host, port))),
+        Ok(Err(e)) => {
+            let reason = format!("Couldn't reach {}: {e}", address(host, port));
+            return Err(match card {
+                Some(c) => format!("{reason} (by the network card {})", c.card.name),
+                None => reason,
+            });
+        }
         Err(_) => return Err(format!("{} didn't answer within 15 seconds", address(host, port))),
     };
     crate::tunnel::apply_tunnel_sockopts(&sock);
@@ -387,7 +404,7 @@ pub async fn connect_through(route: &[russh::client::Handle<ClientHandler>], hos
     Ok(Box::new(channel.into_stream()))
 }
 
-/// Drives a tab's telnet connection for its life: the server's text →
+/// Drives a tab's telnet connection (or serial port) for its life: the server's text →
 /// coalesced `terminal-output-{id}` events, keys and resizes → the server,
 /// then `terminal-closed-{id}`; and `session-disconnected-{session}` when the
 /// server (or the route) ended it rather than the tab. The reader and the
@@ -405,7 +422,8 @@ pub async fn run_pump(
     mut rx: mpsc::Receiver<TerminalCommand>,
     mut resize_rx: watch::Receiver<PtySize>,
 ) {
-    let Conn { stream, route, telnet_port } = conn;
+    let Conn { stream, route, kind } = conn;
+    let raw = kind == Kind::Serial;
     let size = *resize_rx.borrow();
     // The terminal's size, for the output filter below.
     let sizes = resize_rx.clone();
@@ -419,7 +437,7 @@ pub async fn run_pump(
     // false when the tab closed its terminal.
     let (stop_tx, mut stop_rx) = oneshot::channel::<bool>();
 
-    let first = if telnet_port { telnet.lock().map(|mut t| t.start()).unwrap_or_default() } else { Vec::new() };
+    let first = if kind == (Kind::Telnet { ask_first: true }) { telnet.lock().map(|mut t| t.start()).unwrap_or_default() } else { Vec::new() };
     let writer_telnet = Arc::clone(&telnet);
     let writer_page = Arc::clone(&page);
     let writer = tokio::spawn(async move {
@@ -431,7 +449,9 @@ pub async fn run_pump(
                     Some(TerminalCommand::Data(keys)) => {
                         writer_page.keys(&keys);
                         let (mut net, mut echo) = (Vec::new(), Vec::new());
-                        if let Ok(t) = writer_telnet.lock() {
+                        if raw {
+                            net = keys;
+                        } else if let Ok(t) = writer_telnet.lock() {
                             t.send(&keys, &mut net, &mut echo);
                         }
                         if !echo.is_empty() {
@@ -452,7 +472,8 @@ pub async fn run_pump(
                         break;
                     }
                     let size = *resize_rx.borrow();
-                    let naws = writer_telnet.lock().ok().and_then(|mut t| t.resize(size.cols, size.rows));
+                    // A serial port has no way to say it.
+                    let naws = if raw { None } else { writer_telnet.lock().ok().and_then(|mut t| t.resize(size.cols, size.rows)) };
                     if let Some(naws) = naws {
                         ok = write_half.write_all(&naws).await.is_ok();
                     }
@@ -486,7 +507,9 @@ pub async fn run_pump(
                 Ok(n) => {
                     let mut reply = Vec::new();
                     let mut text = Vec::new();
-                    if let Ok(mut t) = telnet.lock() {
+                    if raw {
+                        text.extend_from_slice(&buf[..n]);
+                    } else if let Ok(mut t) = telnet.lock() {
                         t.receive(&buf[..n], &mut text, &mut reply);
                     }
                     // The session log gets the text, before the filter (session_log.rs).
@@ -544,9 +567,12 @@ pub async fn run_pump(
     if page.superseded() {
         return;
     }
-    let _ = app.emit(&format!("terminal-closed-{terminal_id}"), serde_json::json!({}));
+    emit_terminal_closed(&app, &terminal_id, serde_json::json!({}));
     if server_ended {
-        let reason = if route.iter().any(|h| h.is_closed()) {
+        let reason = if raw {
+            // Unplugged, or the port failed.
+            "The serial port closed."
+        } else if route.iter().any(|h| h.is_closed()) {
             "The connection to the SSH server closed."
         } else {
             "The telnet server closed the connection."

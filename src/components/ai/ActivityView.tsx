@@ -1,6 +1,6 @@
 import { memo, useCallback, useDeferredValue, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
-  ChevronDown, FileEdit, FilePlus, FileText, FolderOpen, History, Loader2, MessageSquare, RefreshCw, Search, Server, Terminal, Trash2, Undo2, Wrench, X,
+  ChevronDown, Download, FileEdit, FilePlus, FileText, FolderOpen, History, Loader2, MessageSquare, RefreshCw, Search, Server, Terminal, Trash2, Undo2, Upload, Wrench, X,
   type LucideIcon,
 } from "lucide-react";
 import { useConfirm } from "../../ui/confirm";
@@ -34,6 +34,12 @@ const TOOLS: Record<string, { label: string; Icon: LucideIcon }> = {
   read_file: { label: "Read file", Icon: FileText },
   write_file: { label: "Write file", Icon: FilePlus },
   edit_file: { label: "Edit file", Icon: FileEdit },
+  // The workspace folder on this computer.
+  workspace_list: { label: "List workspace folder", Icon: FolderOpen },
+  workspace_read: { label: "Read workspace file", Icon: FileText },
+  workspace_write: { label: "Write workspace file", Icon: FilePlus },
+  copy_to_workspace: { label: "Copy to workspace", Icon: Download },
+  copy_from_workspace: { label: "Copy to server", Icon: Upload },
   // Only an outside agent's (the agent gateway).
   server_facts: { label: "Server facts", Icon: Server },
   delete_file: { label: "Delete file", Icon: Trash2 },
@@ -388,7 +394,7 @@ export const ActivityView = ({ serverUuid, serverName, serverNames, sessionId = 
   const spinner = <div className="flex justify-center py-6 text-zinc-500"><Loader2 size={16} className="animate-spin" /></div>;
 
   return (
-    <div ref={rootRef} tabIndex={-1} role="region" aria-labelledby={`${uid}-title`} className="flex-1 min-h-0 min-w-0 flex flex-col bg-[#121214] outline-none">
+    <div ref={rootRef} tabIndex={-1} role="region" aria-labelledby={`${uid}-title`} className="flex-1 min-h-0 min-w-0 flex flex-col bg-shade-121214 outline-none">
       <div className="h-11 px-2 flex items-center gap-1.5 border-b border-white/5 bg-white/[0.02] shrink-0">
         <History size={14} aria-hidden="true" className="text-primary shrink-0 ml-1" />
         <h2 id={`${uid}-title`} className="flex-1 min-w-0 px-1 text-[13px] font-semibold text-zinc-100 truncate">
@@ -438,7 +444,7 @@ export const ActivityView = ({ serverUuid, serverName, serverNames, sessionId = 
 
         <section aria-labelledby={`${uid}-log`}>
           {/* Stays in view over the rows, with the search. */}
-          <div className="sticky top-0 z-10 bg-[#121214] px-3 pt-3 pb-2 space-y-2">
+          <div className="sticky top-0 z-10 bg-shade-121214 px-3 pt-3 pb-2 space-y-2">
             <div className="flex items-baseline gap-2">
               <h3 id={`${uid}-log`} className="text-[11px] font-semibold text-zinc-500">What the assistant did</h3>
               {hasItems && <span className="text-[10.5px] text-zinc-600">{needle ? `${shownRows.length} of ${items.length}` : items.length}</span>}

@@ -217,6 +217,14 @@ pub struct NodeAuth {
     pub proxy_type: String,
     pub proxy_host: Option<String>,
     pub proxy_port: Option<u16>,
+    /// The node is set to log in with an ssh-agent's keys: the agent is used
+    /// whatever the device's "Use keys from an ssh-agent" setting says.
+    #[serde(default)]
+    pub via_agent: bool,
+    /// The network card chosen for the node on this device (netcard.rs),
+    /// looked for at every check: one that isn't there fails the check.
+    #[serde(default)]
+    pub card: Option<crate::netcard::Choice>,
 }
 
 /// A user-defined metric. The probe loop wraps each command in BEGIN/END
@@ -600,11 +608,9 @@ async fn run_poller(
                 Ok(h) => {
                     handle = Some(h);
                     backoff = Duration::from_secs(2);
-                    let was_outage_threshold = {
-                        let s = entry.state.lock().await;
-                        s.consecutive_failures >= threshold
-                    };
-                    record_recovery(&app, &entry, &node_name, notify, was_outage_threshold).await;
+                    // Not a recovery yet: only a sample is (below). A server
+                    // that takes the login but fails each probe would else
+                    // count 0, 1, 0, 1 and never reach the outage threshold.
                     mark_connected(&app, &entry).await;
                     // Reset differential baseline so the first sample after
                     // reconnect doesn't produce a giant nonsense CPU/net spike.
@@ -804,6 +810,10 @@ impl tokio::io::AsyncWrite for StreamBox {
 /// Same matrix as the interactive connect path, kept narrow to the three
 /// kinds we already support there.
 async fn open_transport(auth: &NodeAuth, connect_timeout: Duration) -> Result<Box<dyn AsyncStream>, String> {
+    let card = match &auth.card {
+        Some(choice) => Some(crate::netcard::find(choice).await?.ok_or_else(|| crate::netcard::missing(&choice.name, "this server"))?),
+        None => None,
+    };
     match auth.proxy_type.as_str() {
         "socks5" => {
             let p_host = auth.proxy_host.as_deref().filter(|s| !s.is_empty())
@@ -812,7 +822,7 @@ async fn open_transport(auth: &NodeAuth, connect_timeout: Duration) -> Result<Bo
             let proxy_addr = format!("{}:{}", p_host, p_port);
             let stream = tokio::time::timeout(
                 connect_timeout,
-                crate::dial::socks5(proxy_addr.as_str(), (auth.host.as_str(), auth.port)),
+                crate::dial::socks5(p_host, p_port, (auth.host.as_str(), auth.port), card.as_ref()),
             )
             .await
             .map_err(|_| format!("SOCKS5 proxy {} timed out", proxy_addr))?
@@ -828,7 +838,7 @@ async fn open_transport(auth: &NodeAuth, connect_timeout: Duration) -> Result<Bo
             let proxy_addr = format!("{}:{}", p_host, p_port);
             let mut tcp = tokio::time::timeout(
                 connect_timeout,
-                crate::dial::connect(proxy_addr.as_str()),
+                crate::dial::connect_via(p_host, p_port, card.as_ref()),
             )
             .await
             .map_err(|_| format!("HTTP proxy {} timed out", proxy_addr))?
@@ -850,7 +860,7 @@ async fn open_transport(auth: &NodeAuth, connect_timeout: Duration) -> Result<Bo
         _ => {
             let stream = tokio::time::timeout(
                 connect_timeout,
-                crate::dial::connect((auth.host.as_str(), auth.port)),
+                crate::dial::connect_via(&auth.host, auth.port, card.as_ref()),
             )
             .await
             .map_err(|_| format!("TCP connect to {}:{} timed out", auth.host, auth.port))?
@@ -871,7 +881,7 @@ enum Login {
     Password(String),
     /// Neither is saved: the keys an ssh-agent on this device holds, without
     /// its security keys (`log_in_with_agent`). Only with the device's "Use
-    /// keys from an ssh-agent" setting on.
+    /// keys from an ssh-agent" setting on, or for a node set to log in that way.
     Agent,
 }
 
@@ -888,7 +898,7 @@ fn classify_auth(auth: &NodeAuth, use_agent: bool) -> Result<Login, String> {
     }
     // A node saved without its password is asked for it at connect time
     // (issue #30), but monitoring has no UI to ask on.
-    if use_agent {
+    if (use_agent || auth.via_agent) && cfg!(desktop) {
         Ok(Login::Agent)
     } else if cfg!(desktop) {
         Err(NO_SAVED_LOGIN.into())
@@ -1646,30 +1656,29 @@ fn compute_sample(
 
 /// Pull the first numeric token (possibly with sign and decimal) out of any
 /// stdout. Tolerant: works for "42", "42.5", "load 1.2 1.0 0.9", "  3 ", etc.
+/// A token starts where a word does: the 0 of `eth0` and the dash of
+/// `vg-root 50` start none. One that isn't a number (`5.15.0`) is passed over.
 fn extract_number(s: &str) -> Option<f64> {
-    let mut chars = s.chars().peekable();
-    let mut buf = String::new();
-    let mut in_num = false;
-    while let Some(&c) = chars.peek() {
-        if !in_num {
-            if c == '-' || c == '+' || c.is_ascii_digit() {
-                in_num = true;
-                buf.push(c);
-                chars.next();
-                continue;
-            }
-            chars.next();
-        } else {
-            if c.is_ascii_digit() || c == '.' {
-                buf.push(c);
-                chars.next();
-            } else {
-                break;
-            }
+    let chars: Vec<char> = s.chars().collect();
+    let digit = |j: usize| chars.get(j).is_some_and(char::is_ascii_digit);
+    let mut i = 0;
+    while i < chars.len() {
+        let word_start = i == 0 || !chars[i - 1].is_alphanumeric();
+        // An optional sign, then a digit, or a point and a digit (bc's ".5").
+        let j = if matches!(chars[i], '-' | '+') { i + 1 } else { i };
+        if !(word_start && (digit(j) || (chars.get(j) == Some(&'.') && digit(j + 1)))) {
+            i += 1;
+            continue;
         }
+        let end = (j..chars.len()).find(|&k| !(chars[k].is_ascii_digit() || chars[k] == '.')).unwrap_or(chars.len());
+        let token: String = chars[i..end].iter().collect();
+        // A run of 400 digits parses as infinity.
+        if let Some(v) = token.parse::<f64>().ok().filter(|v| v.is_finite()) {
+            return Some(v);
+        }
+        i = end;
     }
-    // A run of 400 digits parses as infinity.
-    if buf.is_empty() { None } else { buf.parse::<f64>().ok().filter(|v| v.is_finite()) }
+    None
 }
 
 /// Apply a user-provided regex to the output and pull the first capture
@@ -1837,6 +1846,24 @@ mod probe_tests {
             assert!(apply_regex_number("(\\S+)", v).is_err(), "regex took {v}");
         }
         assert_eq!(apply_regex_number("(\\S+)", "1.5"), Ok(1.5));
+    }
+
+    #[test]
+    fn a_custom_number_is_the_first_token_that_is_one() {
+        for (out, want) in [
+            ("/dev/mapper/vg-root 50", 50.0),
+            ("cpu-temp: 54", 54.0),
+            ("eth0: 5", 5.0),
+            ("5.15.0 12", 12.0),
+            ("temp1: +45.0°C", 45.0),
+            ("x=-3.5", -3.5),
+            (".50", 0.5),
+            ("-.5", -0.5),
+            ("50%", 50.0),
+        ] {
+            assert_eq!(extract_number(out), Some(want), "{out}");
+        }
+        assert_eq!(extract_number("vg-root -"), None);
     }
 
     #[test]
@@ -2041,6 +2068,8 @@ mod login_tests {
             proxy_type: "none".into(),
             proxy_host: None,
             proxy_port: None,
+            via_agent: false,
+            card: None,
         }
     }
 
@@ -2067,6 +2096,13 @@ mod login_tests {
             assert_eq!(err, NO_SAVED_LOGIN);
             assert!(err.contains("\"Use keys from an ssh-agent\""), "{err}");
         }
+    }
+
+    #[test]
+    fn a_node_set_to_log_in_with_the_agent_uses_it_with_the_setting_off() {
+        let agent_node = NodeAuth { via_agent: true, ..node(None, None) };
+        assert_eq!(classify_auth(&agent_node, false), Ok(Login::Agent));
+        assert_eq!(classify_auth(&agent_node, true), Ok(Login::Agent));
     }
 
     // What ~/.ssh/config says rules the agent out before any agent is asked.

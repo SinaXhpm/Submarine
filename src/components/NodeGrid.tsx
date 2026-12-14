@@ -1,4 +1,4 @@
-import { Search, Plus, Server, Folder, FolderPlus, ChevronLeft, ChevronRight, Trash2, Edit2, Zap, Check, X, Copy, GripVertical, ShieldAlert, KeyRound, Sparkles, LayoutGrid, List } from "lucide-react";
+import { Search, Plus, Server, Folder, FolderPlus, ChevronLeft, ChevronRight, Trash2, Edit2, Zap, Check, X, Copy, GripVertical, ShieldAlert, KeyRound, Sparkles, LayoutGrid, List, History, Monitor, Terminal, TerminalSquare, Pin, PinOff } from "lucide-react";
 import { useState, useEffect, useLayoutEffect, useMemo, useRef, useCallback } from "react";
 import { createPortal } from "react-dom";
 import { useConfirm } from "../ui/confirm";
@@ -9,13 +9,18 @@ import { tn, useT } from "../i18n";
 import { ai, AI_LEVEL_EVENT, type Level } from "../util/aiApi";
 import { LevelMenu } from "./ai/LevelPicker";
 import { PROTOCOL_ICON, USUAL_PORT, TAB_DOT, avatarStyle, protocolOf } from "../util/serverLook";
+import { serialOf, serialSummary } from "../util/serialSettings";
+import { IS_IOS } from "../util/platform";
+import { localShellLabel, type LocalShell } from "../util/localShells";
+import { RowMenu, type MenuPlace } from "../ui/rowMenu";
+import { RECENT_MAX } from "../util/recentServers";
 
 // The servers as a grid of cards or as a list, kept on this device.
 const VIEW_KEY = "submarine-servers-view";
 // The list's columns: name, address, type, the open tab, the buttons.
-const LIST_COLS = "grid grid-cols-[minmax(0,1.3fr)_minmax(0,1.6fr)_4.5rem_minmax(0,9rem)_7rem] items-center gap-3";
+const LIST_COLS = "grid grid-cols-[minmax(0,1.3fr)_minmax(0,1.6fr)_4.5rem_minmax(0,9rem)_8.5rem] items-center gap-3";
 
-export const NodeGrid = ({ servers, folders, credentials, serverTabs, activeFolderId: activeFolderIdProp, onActiveFolderChange, onOpenServer, onEditServer, onAddClick, onQuickConnect, onRemoveServer, onRemoveFolder, onRenameFolder, onCreateFolder, onMoveServer, onMoveFolder, onCloneServer, onReorderServers, onAllowHeld, keyChange, onAcceptKey, shareGrant, onUnlockSharing, heldDeletions, onResolveDeletions, isMobile }: any) => {
+export const NodeGrid = ({ servers, folders, credentials, serverTabs, recentServers, onForgetRecent, pinnedServers, onPinServer, localShells, onOpenLocal, activeFolderId: activeFolderIdProp, onActiveFolderChange, onOpenServer, onEditServer, onAddClick, onQuickConnect, onRemoveServer, onRemoveFolder, onRenameFolder, onCreateFolder, onMoveServer, onMoveFolder, onCloneServer, onReorderServers, onAllowHeld, keyChange, onAcceptKey, shareGrant, onUnlockSharing, heldDeletions, onResolveDeletions, isMobile }: any) => {
   const t = useT();
   const [search, setSearch] = useState("");
   const searchRef = useRef<HTMLInputElement>(null);
@@ -51,17 +56,30 @@ export const NodeGrid = ({ servers, folders, credentials, serverTabs, activeFold
     return (saved ? loginUser.get(s.credential_id) : s.username) || "";
   };
   // user@host, and the port when it isn't the protocol's usual one.
+  const otherPort = (s: any): number | null => {
+    const port = Number(s.port);
+    return port > 0 && port !== USUAL_PORT[protocolOf(s)] ? port : null;
+  };
+  // A serial port (#451): its name and line settings ("COM3 · 9600 8N1").
+  const serialLine = (s: any): string | null => (protocolOf(s) === "serial" ? serialSummary(serialOf(s.serial)) : null);
   const address = (s: any) => {
     const user = loginOf(s);
-    const port = Number(s.port);
-    const other = port > 0 && port !== USUAL_PORT[protocolOf(s)];
+    const port = otherPort(s);
+    const line = serialLine(s);
     return (
       <>
         {user && <span className="text-zinc-500">{user}@</span>}
         {s.host}
-        {other && <span className="text-zinc-500">:{port}</span>}
+        {line !== null ? <span className="text-zinc-500"> · {line}</span> : port !== null && <span className="text-zinc-500">:{port}</span>}
       </>
     );
+  };
+  // The same as plain text, for a tooltip.
+  const addressText = (s: any): string => {
+    const user = loginOf(s);
+    const port = otherPort(s);
+    const line = serialLine(s);
+    return `${user ? `${user}@` : ""}${s.host}${line !== null ? ` · ${line}` : port !== null ? `:${port}` : ""}`;
   };
   const tabTitle = (st: string): string =>
     st === "waiting" ? t("Waiting for you — open this tab to answer") :
@@ -76,6 +94,7 @@ export const NodeGrid = ({ servers, folders, credentials, serverTabs, activeFold
       p === "rdp" ? ["RDP", t("RDP server"), "text-sky-300 bg-sky-500/10 border-sky-500/20"] :
       p === "telnet" ? ["TELNET", t("Telnet server (not encrypted)"), "text-amber-300 bg-amber-500/10 border-amber-500/20"] :
       p === "vnc" ? ["VNC", t("VNC server"), "text-violet-300 bg-violet-500/10 border-violet-500/20"] :
+      p === "serial" ? ["SERIAL", t("Serial port of this computer"), "text-lime-300 bg-lime-500/10 border-lime-500/20"] :
       p === "ftp" ? ["FTP", t("FTP server (not encrypted)"), "text-amber-300 bg-amber-500/10 border-amber-500/20"] :
       p === "ftps" || p === "ftps-implicit" ? ["FTPS", t("FTPS server (FTP over TLS)"), "text-teal-300 bg-teal-500/10 border-teal-500/20"] :
       ["SSH", t("SSH server"), "text-zinc-300 bg-white/[0.06] border-white/15"];
@@ -175,9 +194,12 @@ export const NodeGrid = ({ servers, folders, credentials, serverTabs, activeFold
     } catch { /* parent logs it; the input stays open for a retry */ }
   };
 
+  // One query for the name and the host: trimmed, as isSearching reads it,
+  // and in any case (a phone's keyboard capitalises the first letter).
+  const query = search.trim().toLowerCase();
   const filteredServers = servers?.filter((s: any) =>
-    s.name.toLowerCase().includes(search.toLowerCase()) ||
-    s.host.includes(search)
+    s.name.toLowerCase().includes(query) ||
+    s.host.toLowerCase().includes(query)
   ) || [];
 
   const currentFolder = folders?.find((f: any) => f.id === activeFolderId);
@@ -190,6 +212,113 @@ export const NodeGrid = ({ servers, folders, credentials, serverTabs, activeFold
     ? filteredServers
     : filteredServers.filter((s: any) => tree.serverFolder(s) === activeFolderId);
   const displayedFolders = isSearching ? [] : tree.childrenOf(activeFolderId);
+
+  // The Recent row: the pinned servers in the order they were pinned, then
+  // the ones this device connected to last, newest first; only servers still
+  // in the profile. Not while searching: the matches are what the page is for
+  // then, and on a phone the keyboard leaves little room.
+  const pinnedSet = useMemo(() => new Set<string>(pinnedServers || []), [pinnedServers]);
+  const recent = useMemo(() => {
+    const byUuid = new Map<string, any>((servers || []).filter((s: any) => s.uuid).map((s: any) => [s.uuid, s]));
+    const last = (recentServers || []) as { uuid: string; at: number }[];
+    const atOf = new Map(last.map((r) => [r.uuid, r.at]));
+    const pinned = [...pinnedSet].flatMap((uuid) => {
+      const server = byUuid.get(uuid);
+      return server ? [{ server, at: atOf.get(uuid), pinned: true }] : [];
+    });
+    const rest = last.flatMap((r) => {
+      const server = pinnedSet.has(r.uuid) ? undefined : byUuid.get(r.uuid);
+      return server ? [{ server, at: r.at as number | undefined, pinned: false }] : [];
+    });
+    return [...pinned, ...rest.slice(0, RECENT_MAX)];
+  }, [servers, recentServers, pinnedSet]);
+  const showRecent = recent.length > 0 && !isSearching && !!onForgetRecent;
+  // This computer's shells (#442): found by themselves, on Windows (util/localShells).
+  const thisPc: LocalShell[] = localShells || [];
+  const showThisPc = thisPc.length > 0 && !isSearching && !!onOpenLocal;
+  const anyUnpinned = recent.some((r) => !r.pinned);
+  // The ends of the row with chips out of sight fade, as a phone's own
+  // sideways lists do: a row cut just between two chips still shows that
+  // there are more. Measured again when the row or a chip changes size.
+  const recentRowRef = useRef<HTMLUListElement>(null);
+  const [recentFade, setRecentFade] = useState({ start: false, end: false });
+  const measureRecentRow = useCallback(() => {
+    const row = recentRowRef.current;
+    if (!row) return;
+    const start = row.scrollLeft > 1;
+    const end = row.scrollLeft + row.clientWidth < row.scrollWidth - 1;
+    setRecentFade((p) => (p.start === start && p.end === end ? p : { start, end }));
+  }, []);
+  useLayoutEffect(() => {
+    const row = recentRowRef.current;
+    if (!row) return;
+    measureRecentRow();
+    const observer = new ResizeObserver(measureRecentRow);
+    observer.observe(row);
+    for (const chip of row.children) observer.observe(chip);
+    return () => observer.disconnect();
+  }, [showRecent, recent, measureRecentRow]);
+  const recentMask =
+    recentFade.start && recentFade.end ? "linear-gradient(to right, transparent, #000 2rem, #000 calc(100% - 2rem), transparent)" :
+    recentFade.start ? "linear-gradient(to right, transparent, #000 2rem)" :
+    recentFade.end ? "linear-gradient(to left, transparent, #000 2rem)" :
+    undefined;
+  // A chip's menu (Pin, Unpin, Remove, for a touch screen, which has no hover
+  // buttons): a right-click, the menu key, or a long press. Android's web
+  // view sends contextmenu for a long press; iOS's doesn't, so there a finger
+  // held still for 500 ms opens it, and the tap it ends in doesn't open the
+  // server.
+  const [recentMenu, setRecentMenu] = useState<{ uuid: string; place: MenuPlace; from: HTMLElement | null } | null>(null);
+  const recentHold = useRef<{ x: number; y: number; fired: boolean; timer: number } | null>(null);
+  const openRecentMenu = (uuid: string, chip: HTMLElement, x: number) => {
+    const r = chip.getBoundingClientRect();
+    // Over the chip (under it only short of room), clear of the finger and
+    // of the hand below it; at the pointer's x if it has one.
+    const place = { x: x >= r.left && x <= r.right ? x : r.left, top: r.top, bottom: r.bottom, end: false, up: true };
+    setRecentMenu({ uuid, place, from: chip.querySelector("button") });
+  };
+  // A chip pinned, unpinned or taken out. From the keyboard or the chip's
+  // menu the focus stays with it if it is still in the row (it may have
+  // moved), else goes on to the next one (or back), not to the page. A chip
+  // just pinned is brought into view at the front, however it was pinned.
+  const afterChip = useRef<{ uuid: string; next: HTMLElement | null; focus: boolean; reveal: boolean } | null>(null);
+  const actOnChip = (from: HTMLElement | null, uuid: string, act: "pin" | "unpin" | "forget", focus = true) => {
+    const li = from?.closest("li");
+    const next = (li?.nextElementSibling ?? li?.previousElementSibling)?.querySelector("button") ?? null;
+    afterChip.current = { uuid, next, focus, reveal: act === "pin" };
+    if (act === "forget") onForgetRecent(uuid);
+    else onPinServer?.(uuid, act === "pin");
+  };
+  useLayoutEffect(() => {
+    const after = afterChip.current;
+    if (!after) return;
+    afterChip.current = null;
+    const same = recentRowRef.current?.querySelector<HTMLElement>(`li[data-uuid="${CSS.escape(after.uuid)}"] > button`) ?? null;
+    const to = after.focus ? same ?? (after.next?.isConnected ? after.next : null) : null;
+    to?.focus({ preventScroll: true });
+    // In view: a chip just pinned (at the front now), or one reached from
+    // the keyboard (as onFocus below does for Tab).
+    const show = after.reveal ? same : to?.matches(":focus-visible") ? to : null;
+    show?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [recent]);
+  const holdRecent = (e: React.PointerEvent<HTMLElement>, uuid: string) => {
+    clearTimeout(recentHold.current?.timer);
+    recentHold.current = null;
+    if (!IS_IOS || e.pointerType !== "touch") return;
+    const chip = e.currentTarget;
+    const hold = { x: e.clientX, y: e.clientY, fired: false, timer: 0 };
+    hold.timer = window.setTimeout(() => { hold.fired = true; openRecentMenu(uuid, chip, hold.x); }, 500);
+    recentHold.current = hold;
+  };
+  // A lifted finger, or a swipe (the row scrolls), before the 500 ms are up.
+  const dropRecentHold = () => {
+    const hold = recentHold.current;
+    if (!hold || hold.fired) return;
+    clearTimeout(hold.timer);
+    recentHold.current = null;
+  };
+  useEffect(() => () => clearTimeout(recentHold.current?.timer), []);
+  const menuChip = recentMenu && showRecent ? recent.find((r) => r.server.uuid === recentMenu.uuid) : undefined;
 
   // Drag a server or a folder onto a folder card (into it) or onto a step of
   // the path above the grid (up to it). The target under the pointer: a
@@ -508,7 +637,7 @@ export const NodeGrid = ({ servers, folders, credentials, serverTabs, activeFold
     const aiLevel: Level | undefined = s.uuid ? aiLevels.get(s.uuid) : undefined;
     // The assistant works in SSH sessions. A server with a level set keeps
     // the item, so the level can still be changed back.
-    const aiOffered = !!s.uuid && (!['rdp', 'telnet', 'vnc'].includes(s.protocol) || aiLevel !== undefined);
+    const aiOffered = !!s.uuid && (!['rdp', 'telnet', 'vnc', 'serial'].includes(s.protocol) || aiLevel !== undefined);
     const aiMenuOpen = !!aiMenu && aiMenu.uuid === s.uuid;
     const Icon = PROTOCOL_ICON[protocolOf(s)];
     const tab: string | undefined = serverTabs?.[s.id];
@@ -564,8 +693,21 @@ export const NodeGrid = ({ servers, folders, credentials, serverTabs, activeFold
       </span>
     );
 
+    // Pinned: first in the Recent row at the bottom (util/recentServers).
+    const isPinned = !!s.uuid && pinnedSet.has(s.uuid);
+    const pinLabel = isPinned ? t("Unpin from Recent") : t("Pin to Recent");
     const buttons = (
       <>
+        {s.uuid && onPinServer && (
+          <button
+            onClick={(e) => { e.stopPropagation(); onPinServer(s.uuid, !isPinned); }}
+            title={pinLabel}
+            aria-label={pinLabel}
+            className={`${isMobile ? 'h-10 px-2 flex items-center' : 'p-1.5'} rounded-lg hover:bg-white/5 transition-all ${isPinned ? 'text-primary' : 'text-zinc-500 hover:text-primary'}`}
+          >
+            <Pin size={13} className={isPinned ? 'fill-current' : undefined} />
+          </button>
+        )}
         {aiOffered && (
           <button
             onClick={(e) => {
@@ -657,12 +799,12 @@ export const NodeGrid = ({ servers, folders, credentials, serverTabs, activeFold
         onClick={open}
         className={listView
           ? 'group relative flex items-center gap-3 h-14 pl-7 pr-1 border-t border-white/5 first:border-t-0 active:bg-white/[0.03] cursor-pointer'
-          : 'group relative flex items-center gap-3 h-16 pl-6 pr-2 rounded-xl bg-gradient-to-br from-[#17171c] to-[#121216] border border-white/5 hover:border-primary/40 hover:bg-white/[0.015] transition-colors duration-150 cursor-pointer overflow-hidden'}
+          : 'group relative flex items-center gap-3 h-16 pl-6 pr-2 rounded-xl bg-gradient-to-br from-shade-17171c to-shade-121216 border border-white/5 hover:border-primary/40 hover:bg-white/[0.015] transition-colors duration-150 cursor-pointer overflow-hidden'}
       >
         {grip}
         <div className={`relative ${listView ? 'w-8 h-8' : 'w-9 h-9'} rounded-lg border flex items-center justify-center shrink-0`} style={avatarStyle(s.color)}>
           <Icon size={listView ? 14 : 16} />
-          {tabDot(tab, listView ? 'border-[#121216]' : 'border-[#16161b]')}
+          {tabDot(tab, listView ? 'border-shade-121216' : 'border-shade-16161b')}
         </div>
         <div className="min-w-0 flex-1">
           {name}
@@ -672,7 +814,7 @@ export const NodeGrid = ({ servers, folders, credentials, serverTabs, activeFold
             <span className="text-[10.5px] text-zinc-300 font-mono truncate">{address(s)}</span>
           </div>
         </div>
-        <div className={`flex items-center gap-0.5 shrink-0 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:group-has-[:focus-visible]:opacity-100 [@media(hover:none)]:!opacity-100 sm:absolute sm:right-1.5 sm:top-1/2 sm:-translate-y-1/2 sm:pl-8 sm:bg-gradient-to-l sm:from-[#121216] sm:via-[#121216] sm:to-transparent transition-all duration-200 ${aiMenuOpen ? '!opacity-100' : ''}`}>
+        <div className={`flex items-center gap-0.5 shrink-0 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:group-has-[:focus-visible]:opacity-100 [@media(hover:none)]:!opacity-100 sm:absolute sm:right-1.5 sm:top-1/2 sm:-translate-y-1/2 sm:pl-8 sm:bg-gradient-to-l sm:from-shade-121216 sm:via-shade-121216 sm:to-transparent transition-all duration-200 ${aiMenuOpen ? '!opacity-100' : ''}`}>
           {buttons}
         </div>
       </div>
@@ -738,6 +880,7 @@ export const NodeGrid = ({ servers, folders, credentials, serverTabs, activeFold
         onChange={(e) => setRenaming({ id: f.id, draft: e.target.value })}
         onClick={(e) => e.stopPropagation()}
         onKeyDown={(e) => {
+          if (e.nativeEvent.isComposing || e.keyCode === 229) return;
           if (e.key === "Enter") { e.preventDefault(); commitRename(); }
           if (e.key === "Escape") { e.preventDefault(); setRenaming(null); }
         }}
@@ -831,7 +974,7 @@ export const NodeGrid = ({ servers, folders, credentials, serverTabs, activeFold
         key={`folder-${f.id}`}
         data-drop-folder={f.id}
         onClick={openFolder}
-        className={`group relative flex items-center gap-3 h-16 pl-6 pr-2 rounded-xl bg-gradient-to-br from-[#1c1c22] to-[#141418] border transition-colors duration-150 cursor-pointer overflow-hidden ${
+        className={`group relative flex items-center gap-3 h-16 pl-6 pr-2 rounded-xl bg-gradient-to-br from-shade-1c1c22 to-shade-141418 border transition-colors duration-150 cursor-pointer overflow-hidden ${
           isTarget ? 'border-primary ring-2 ring-primary/60 bg-primary/10' : 'border-white/5 hover:border-primary/40 hover:bg-white/[0.015]'
         } ${isDragged ? 'opacity-40' : ''}`}
       >
@@ -849,7 +992,7 @@ export const NodeGrid = ({ servers, folders, credentials, serverTabs, activeFold
         {isRenaming ? renameButtons : (
           <div className="relative flex items-center shrink-0">
             <span className="text-[10px] bg-black/60 text-zinc-400 px-1.5 py-0.5 rounded-md font-mono group-hover:opacity-0 group-has-[:focus-visible]:opacity-0 transition-opacity">{serverCount}</span>
-            <div className="absolute right-0 flex items-center gap-0.5 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:group-has-[:focus-visible]:opacity-100 [@media(hover:none)]:!opacity-100 transition-all bg-gradient-to-l from-[#16161b] via-[#16161b] to-transparent pl-6">
+            <div className="absolute right-0 flex items-center gap-0.5 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:group-has-[:focus-visible]:opacity-100 [@media(hover:none)]:!opacity-100 transition-all bg-gradient-to-l from-shade-16161b via-shade-16161b to-transparent pl-6">
               {buttons}
             </div>
           </div>
@@ -863,7 +1006,7 @@ export const NodeGrid = ({ servers, folders, credentials, serverTabs, activeFold
   const newFolderDraft = !isSearching && newFolder !== null && (
     <div className={listView
       ? 'relative flex items-center gap-3 h-14 pl-7 pr-2 border-t border-white/5 first:border-t-0 bg-primary/[0.04]'
-      : 'relative flex items-center gap-3 h-16 pl-6 pr-2 rounded-xl bg-gradient-to-br from-[#1c1c22] to-[#141418] border border-primary/40 overflow-hidden'}>
+      : 'relative flex items-center gap-3 h-16 pl-6 pr-2 rounded-xl bg-gradient-to-br from-shade-1c1c22 to-shade-141418 border border-primary/40 overflow-hidden'}>
       <div className={`${listView ? 'w-8 h-8' : 'w-9 h-9'} rounded-lg border flex items-center justify-center shrink-0`} style={avatarStyle(null)}>
         <FolderPlus size={listView ? 14 : 16} />
       </div>
@@ -874,6 +1017,7 @@ export const NodeGrid = ({ servers, folders, credentials, serverTabs, activeFold
         value={newFolder}
         onChange={(e) => setNewFolder(e.target.value)}
         onKeyDown={(e) => {
+          if (e.nativeEvent.isComposing || e.keyCode === 229) return;
           if (e.key === "Enter") { e.preventDefault(); commitNewFolder(); }
           if (e.key === "Escape") { e.preventDefault(); setNewFolder(null); }
         }}
@@ -969,7 +1113,7 @@ export const NodeGrid = ({ servers, folders, credentials, serverTabs, activeFold
             type="text"
             aria-label={t("Search servers…")}
             placeholder={t("Search servers…")}
-            className="w-full h-10 sm:h-8 bg-[#1c1c21] border border-white/10 rounded-lg pl-9 pr-8 text-[13px] text-zinc-100 outline-none focus:border-primary/50 focus:bg-[#16161a] transition-all placeholder:text-zinc-600 shadow-inner"
+            className="w-full h-10 sm:h-8 bg-shade-1c1c21 border border-white/10 rounded-lg pl-9 pr-8 text-[13px] text-zinc-100 outline-none focus:border-primary/50 focus:bg-shade-16161a transition-all placeholder:text-zinc-600 shadow-inner"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             onKeyDown={(e) => {
@@ -1135,7 +1279,7 @@ export const NodeGrid = ({ servers, folders, credentials, serverTabs, activeFold
             </button>
           </div>
         ) : listView ? (
-          <div className="rounded-xl border border-white/5 bg-[#121216] overflow-hidden">
+          <div className="rounded-xl border border-white/5 bg-shade-121216 overflow-hidden">
             {!isMobile && (
               <div className={`${LIST_COLS} h-8 pl-7 pr-2 border-b border-white/5 bg-white/[0.02] text-[11px] font-semibold text-zinc-500`}>
                 <span>{t("Name")}</span>
@@ -1168,6 +1312,184 @@ export const NodeGrid = ({ servers, folders, credentials, serverTabs, activeFold
         )}
       </div>
 
+      {/* This PC (#442): PowerShell, Command Prompt and the WSL
+          distributions on this computer, found by themselves. Each click
+          opens a tab of its own. Nothing here is stored or synced. */}
+      {showThisPc && (
+        <section aria-label={t("This PC")} className="shrink-0 flex items-center gap-2 pt-3 border-t border-white/5">
+          <span aria-hidden className="flex items-center gap-1.5 shrink-0 text-[11px] font-semibold text-zinc-500">
+            <Monitor size={13} />
+            {!isMobile && t("This PC")}
+          </span>
+          <ul className="flex-1 min-w-0 flex items-center gap-1.5 p-0.5 overflow-x-auto no-scrollbar">
+            {thisPc.map((shell) => {
+              const label = localShellLabel(shell, t);
+              const Icon = shell.kind === "wsl" ? Terminal : TerminalSquare;
+              const about = shell.kind === "wsl"
+                ? [t("WSL {version}", { version: shell.version ?? "" }).trim(), shell.default ? t("Default WSL distribution") : ""]
+                : [];
+              return (
+                <li key={shell.id} className="shrink-0">
+                  <button
+                    type="button"
+                    data-local-shell={shell.id}
+                    onClick={() => onOpenLocal(shell)}
+                    title={[label, ...about, t("Opens a terminal on this computer in a new tab")].filter(Boolean).join("\n")}
+                    className="flex items-center gap-2 h-10 sm:h-8 max-w-[12rem] pl-1.5 pr-3 rounded-lg border border-white/5 bg-shade-17171c hover:border-primary/40 text-[12px] font-semibold text-zinc-200 transition-colors outline-none focus-visible:ring-2 focus-visible:ring-primary/60"
+                  >
+                    <span className="w-6 h-6 sm:w-5 sm:h-5 rounded-md border border-white/10 bg-white/[0.04] flex items-center justify-center shrink-0 text-zinc-300">
+                      <Icon size={isMobile ? 12 : 11} />
+                    </span>
+                    <span className="truncate">{label}</span>
+                    {shell.kind === "wsl" && <span className="shrink-0 text-[10px] font-semibold text-zinc-500">WSL</span>}
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      )}
+
+      {/* Recent, under the list and outside its scroll, so it is at hand at
+          every folder level however long the list. One row: what doesn't
+          fit scrolls sideways (a swipe, or the mouse wheel over it), and an
+          end with chips out of sight fades. The pinned servers come first,
+          set apart by a line. The × on hover or the Delete key takes one out
+          (unpins a pinned one); Clear takes all but the pinned. */}
+      {showRecent && (
+        <section aria-label={anyUnpinned ? t("Recent|servers") : t("Pinned|servers")} className="shrink-0 flex items-center gap-2 pt-3 border-t border-white/5">
+          <span aria-hidden className="flex items-center gap-1.5 shrink-0 text-[11px] font-semibold text-zinc-500">
+            {anyUnpinned ? <History size={13} /> : <Pin size={13} />}
+            {!isMobile && (anyUnpinned ? t("Recent|servers") : t("Pinned|servers"))}
+          </span>
+          <ul
+            ref={recentRowRef}
+            // scroll-px: room for the fade when a chip is brought into view.
+            className="flex-1 min-w-0 flex items-center gap-1.5 p-0.5 overflow-x-auto no-scrollbar scroll-px-8"
+            style={recentMask ? { maskImage: recentMask, WebkitMaskImage: recentMask } : undefined}
+            onScroll={measureRecentRow}
+            onWheel={(e) => {
+              // Nothing scrolls up and down under the row, so the wheel is free.
+              const row = e.currentTarget;
+              if (row.scrollWidth <= row.clientWidth || Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;
+              row.scrollLeft += e.deltaMode === 1 ? e.deltaY * 16 : e.deltaY;
+            }}
+          >
+            {recent.map(({ server: s, at, pinned }, i) => {
+              const Icon = PROTOCOL_ICON[protocolOf(s)];
+              const tab: string | undefined = serverTabs?.[s.id];
+              const when = at === undefined ? "" : new Date(at).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+              const remove = t("Remove {name} from recent servers", { name: s.name });
+              const pin = pinned ? t("Unpin {name}", { name: s.name }) : t("Pin {name} to the front", { name: s.name });
+              // The first recent one after the pinned: a line sets them apart.
+              const afterPinned = !pinned && i > 0 && recent[i - 1].pinned;
+              return (
+                <li
+                  key={s.uuid}
+                  data-uuid={s.uuid}
+                  className={`group relative shrink-0 ${afterPinned ? 'ml-1 pl-2.5 border-l border-white/10' : ''}`}
+                  onContextMenu={(e) => { e.preventDefault(); openRecentMenu(s.uuid, e.currentTarget, e.clientX); }}
+                  onPointerDown={(e) => holdRecent(e, s.uuid)}
+                  onPointerMove={(e) => {
+                    const hold = recentHold.current;
+                    if (hold && Math.hypot(e.clientX - hold.x, e.clientY - hold.y) > 8) dropRecentHold();
+                  }}
+                  onPointerUp={dropRecentHold}
+                  onPointerCancel={dropRecentHold}
+                  // No click (or a tap on the menu's backdrop) when the finger lifts.
+                  onTouchEnd={(e) => { if (recentHold.current?.fired) e.preventDefault(); }}
+                >
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      // Still the long press that opened the menu (a key's click has detail 0).
+                      if (recentHold.current?.fired && e.detail > 0) { recentHold.current = null; return; }
+                      onOpenServer(s);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key !== "Delete" && e.key !== "Backspace") return;
+                      e.preventDefault();
+                      actOnChip(e.currentTarget, s.uuid, pinned ? "unpin" : "forget");
+                    }}
+                    onFocus={(e) => {
+                      // Tab leaves a chip it can see where it is, even under a
+                      // fade; this moves it clear (the row's scroll padding).
+                      // Not for a click, which would move the chip under the mouse.
+                      if (e.currentTarget.matches(":focus-visible")) e.currentTarget.scrollIntoView({ block: "nearest", inline: "nearest" });
+                    }}
+                    title={[s.name, addressText(s), pinned ? t("Pinned") : "", when ? t("Last connected {when}", { when }) : "", tab ? tabTitle(tab) : ""].filter(Boolean).join("\n")}
+                    className="flex items-center gap-2 h-10 sm:h-8 max-w-[9rem] sm:max-w-[12rem] pl-1.5 pr-3 rounded-lg border border-white/5 bg-shade-17171c hover:border-primary/40 text-[12px] font-semibold text-zinc-200 transition-colors outline-none focus-visible:ring-2 focus-visible:ring-primary/60"
+                  >
+                    <span className="relative w-6 h-6 sm:w-5 sm:h-5 rounded-md border flex items-center justify-center shrink-0" style={avatarStyle(s.color)}>
+                      <Icon size={isMobile ? 12 : 11} />
+                      {tab && <span role="img" aria-label={tabTitle(tab)} className={`absolute -bottom-1 -right-1 w-2.5 h-2.5 rounded-full border-2 border-shade-17171c ${TAB_DOT[tab] ?? 'bg-zinc-500'}`} />}
+                    </span>
+                    <span className="truncate">{s.name}</span>
+                    {pinned && <Pin role="img" aria-label={t("Pinned")} size={11} className="shrink-0 -ml-1 text-primary fill-current" />}
+                  </button>
+                  {/* Over the name's end, which fades under it, as a card's
+                      buttons do. A mouse's: not Tab stops (the menu key and
+                      Delete do it from the keyboard), and not on a touch
+                      screen (a long press opens the menu there). */}
+                  <span className="absolute inset-y-px right-px flex items-center gap-0.5 pl-4 pr-1 rounded-r-lg bg-gradient-to-l from-shade-17171c via-shade-17171c to-transparent opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none [@media(hover:none)]:hidden">
+                    {onPinServer && (
+                      <button
+                        type="button"
+                        tabIndex={-1}
+                        onClick={(e) => actOnChip(e.currentTarget, s.uuid, pinned ? "unpin" : "pin", false)}
+                        title={pin}
+                        aria-label={pin}
+                        className={`pointer-events-auto w-5 h-5 rounded flex items-center justify-center hover:bg-white/10 ${pinned ? 'text-primary hover:text-zinc-100' : 'text-zinc-500 hover:text-primary'}`}
+                      >
+                        {pinned ? <PinOff size={11} /> : <Pin size={11} />}
+                      </button>
+                    )}
+                    {!pinned && (
+                      <button
+                        type="button"
+                        tabIndex={-1}
+                        onClick={() => onForgetRecent(s.uuid)}
+                        title={remove}
+                        aria-label={remove}
+                        className="pointer-events-auto w-5 h-5 rounded flex items-center justify-center text-zinc-500 hover:text-zinc-100 hover:bg-white/10"
+                      >
+                        <X size={11} />
+                      </button>
+                    )}
+                  </span>
+                </li>
+              );
+            })}
+          </ul>
+          {anyUnpinned && (
+            <button
+              type="button"
+              onClick={() => onForgetRecent(null)}
+              title={t("Clear recent servers")}
+              aria-label={t("Clear recent servers")}
+              className={`${headerButton} ${isMobile ? 'w-10 justify-center' : 'px-2.5'} border-transparent text-zinc-500 hover:text-zinc-200 hover:bg-white/5`}
+            >
+              <X size={13} /> {!isMobile && t("Clear")}
+            </button>
+          )}
+          {/* Out of the chips' tree: a right-click on its backdrop would
+              open it again from there. */}
+          {menuChip && recentMenu && (
+            <RowMenu
+              label={t("Actions for {name}", { name: menuChip.server.name })}
+              items={menuChip.pinned
+                ? [{ label: t("Unpin"), icon: <PinOff size={14} />, onSelect: () => actOnChip(recentMenu.from, recentMenu.uuid, "unpin") }]
+                : [
+                    ...(onPinServer ? [{ label: t("Pin to the front"), icon: <Pin size={14} />, onSelect: () => actOnChip(recentMenu.from, recentMenu.uuid, "pin") }] : []),
+                    { label: t("Remove from recent servers"), icon: <X size={14} />, onSelect: () => actOnChip(recentMenu.from, recentMenu.uuid, "forget") },
+                  ]}
+              place={recentMenu.place}
+              onClose={(refocus) => { setRecentMenu(null); if (refocus) recentMenu.from?.focus(); }}
+            />
+          )}
+        </section>
+      )}
+
       {/* Floating drag clone — a fixed-position copy of the node that the
           pointer carries while the grid reflows underneath. pointer-events:none
           so it never intercepts the elementFromPoint / hover logic. */}
@@ -1183,7 +1505,7 @@ export const NodeGrid = ({ servers, folders, credentials, serverTabs, activeFold
           {(() => {
             const Icon = PROTOCOL_ICON[protocolOf(draggedServer)];
             return (
-              <div className={`relative flex items-center gap-3 ${listView ? 'h-11 pl-7 rounded-lg bg-[#1b1b20]' : 'h-16 pl-6 rounded-xl bg-gradient-to-br from-[#1b1b20] to-[#141418]'} pr-2 border border-primary/50 ring-1 ring-primary/40 shadow-2xl shadow-black/60 overflow-hidden`}>
+              <div className={`relative flex items-center gap-3 ${listView ? 'h-11 pl-7 rounded-lg bg-shade-1b1b20' : 'h-16 pl-6 rounded-xl bg-gradient-to-br from-shade-1b1b20 to-shade-141418'} pr-2 border border-primary/50 ring-1 ring-primary/40 shadow-2xl shadow-black/60 overflow-hidden`}>
                 <div className={`${listView ? 'w-6 h-6 rounded-md' : 'w-9 h-9 rounded-lg'} border flex items-center justify-center shrink-0`} style={avatarStyle(draggedServer.color)}>
                   <Icon size={listView ? 12 : 16} />
                 </div>
@@ -1211,7 +1533,7 @@ export const NodeGrid = ({ servers, folders, credentials, serverTabs, activeFold
             transform: `translate(${pointerRef.current.x - grabOffsetRef.current.x}px, ${pointerRef.current.y - grabOffsetRef.current.y}px) ${tilt()}`,
           }}
         >
-          <div className={`relative flex items-center gap-3 ${listView ? 'h-11 pl-7 rounded-lg bg-[#1f1f26]' : 'h-16 pl-6 rounded-xl bg-gradient-to-br from-[#1f1f26] to-[#16161b]'} pr-2 border border-primary/50 ring-1 ring-primary/40 shadow-2xl shadow-black/60 overflow-hidden`}>
+          <div className={`relative flex items-center gap-3 ${listView ? 'h-11 pl-7 rounded-lg bg-shade-1f1f26' : 'h-16 pl-6 rounded-xl bg-gradient-to-br from-shade-1f1f26 to-shade-16161b'} pr-2 border border-primary/50 ring-1 ring-primary/40 shadow-2xl shadow-black/60 overflow-hidden`}>
             <div className={`${listView ? 'w-6 h-6 rounded-md' : 'w-9 h-9 rounded-lg'} border flex items-center justify-center shrink-0`} style={avatarStyle(draggedFolder.color)}>
               <Folder size={listView ? 12 : 16} />
             </div>

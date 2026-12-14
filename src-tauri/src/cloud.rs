@@ -388,7 +388,7 @@ fn wipe_identity(identity: &mut Option<([u8; 32], [u8; 32])>) {
 impl CloudState {
     pub fn new(app: &tauri::AppHandle) -> Arc<Self> {
         let (mut config, mut config_error) = cloud_config::load(app);
-        let http = match cloud_config::build_client(&config.base(), &config.proxy, cloud_config::REQUEST_TIMEOUT) {
+        let http = match cloud_config::build_client(&config.base(), &config.proxy, cloud_config::REQUEST_TIMEOUT, &config.cert) {
             Ok(http) => http,
             Err(e) => {
                 config_error = Some(format!(
@@ -396,7 +396,7 @@ impl CloudState {
                     e
                 ));
                 config = CloudConfig::default();
-                cloud_config::build_client(CLOUD_API_BASE, &config.proxy, cloud_config::REQUEST_TIMEOUT)
+                cloud_config::build_client(CLOUD_API_BASE, &config.proxy, cloud_config::REQUEST_TIMEOUT, "")
                     .expect("reqwest client should build")
             }
         };
@@ -525,6 +525,7 @@ impl CloudState {
             default_server: CLOUD_API_BASE.to_string(),
             is_custom: g.endpoint.base != CLOUD_API_BASE,
             proxy: g.config.proxy.clone(),
+            cert: g.config.cert.clone(),
             load_error: g.config_error.clone(),
         }
     }
@@ -537,7 +538,7 @@ impl CloudState {
         let base = config.base();
         // Built before anything changes: settings that can't make a client
         // are refused, not half applied.
-        let http = cloud_config::build_client(&base, &config.proxy, cloud_config::REQUEST_TIMEOUT)?;
+        let http = cloud_config::build_client(&base, &config.proxy, cloud_config::REQUEST_TIMEOUT, &config.cert)?;
         let mut g = self.inner.lock().await;
         cloud_config::save(app, &config)?;
         let old = if g.endpoint.base != base {

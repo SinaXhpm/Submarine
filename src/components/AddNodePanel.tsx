@@ -1,19 +1,24 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
-import { Cpu, X, Link2, ArrowLeftRight, Shield, ShieldAlert, Key, User, FolderPlus, Download, CheckSquare, Square, History, Plus, Copy, Play, FlaskConical } from "lucide-react";
+import { Cpu, X, Link2, ArrowLeft, ArrowLeftRight, ArrowRight, Shield, ShieldAlert, Key, User, FolderPlus, Download, CheckSquare, Square, History, Plus, Copy, Play, FlaskConical } from "lucide-react";
 import PasswordField from "./PasswordField";
 import { useConfirm, useTextPrompt } from "../ui/confirm";
 import { useSlideOverFocus } from "../ui/slideOverFocus";
 import { FormError, unsavedQuestion, useUnsavedGuard } from "../ui/slideOverForm";
+import { useBackdropClose } from "../ui/backdrop";
 import { folderTree } from "../util/folderTree";
 import { DEFAULT_RDP_OPTIONS, RDP_BUILTIN_EXPERIMENTAL, RDP_WINDOW_SIZES, type RdpOptions } from "../util/rdpOptions";
 import { DEFAULT_SESSION_KEEP } from "../util/sessionKeep";
 import { SwitchRow } from "./FormRows";
 import { RdpShareFields, RdpSpeedFields } from "./RdpOptionFields";
 import { VncSpeedFields } from "./VncOptionFields";
+import { NetworkCardField } from "./NetworkCardField";
+import { SerialLineFields, SerialPortField } from "./SerialOptionFields";
+import { StartFolderFields } from "./StartFolderFields";
+import { DEFAULT_SERIAL, type SerialSettings } from "../util/serialSettings";
 import { DEFAULT_VNC_OPTIONS, normalizeVncOptions, type VncOptions } from "../util/vncOptions";
-import { IS_MOBILE, IS_WINDOWS } from "../util/platform";
+import { IS_MAC, IS_MOBILE, IS_WINDOWS } from "../util/platform";
 import { TAG_COLOURS, customTagColour, pickerValue } from "../util/tagColours";
 import { USUAL_PORTS, isFtp, type FtpProtocol, type ServerProtocol } from "../util/serverProtocol";
 import { startupChoice, startupFields, type StartupChoice } from "../util/startupChoice";
@@ -38,10 +43,33 @@ function hlcTime(stamp?: string | null): Date | null {
   return Number.isFinite(ms) && ms > 0 ? new Date(ms) : null;
 }
 
+// A mirror's patterns as one line, split at commas. The text is kept as typed:
+// made from the list on each key, a comma or space just typed was gone at once.
+function PatternListInput({ value, onChange, placeholder, title }: { value: string[]; onChange: (list: string[]) => void; placeholder: string; title: string }) {
+  const split = (text: string) => text.split(",").map((s) => s.trim()).filter(Boolean);
+  const [text, setText] = useState(() => value.join(", "));
+  // A list that changed elsewhere (a mirror above removed) shows as it is.
+  const joined = value.join("\n");
+  useEffect(() => {
+    if (split(text).join("\n") !== joined) setText(value.join(", "));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [joined]);
+  return (
+    <input
+      className="flex-1 min-w-0 h-6 bg-transparent rounded px-1 text-[10.5px] font-mono text-zinc-400 placeholder:text-zinc-700 outline-none"
+      placeholder={placeholder}
+      title={title}
+      value={text}
+      onChange={(e) => { setText(e.target.value); onChange(split(e.target.value)); }}
+    />
+  );
+}
+
 // Shape returned by the `parse_ssh_config` backend command. One entry per
 // non-wildcard alias resolved from the user's OpenSSH config. FileZilla's site
 // list (read_filezilla_sites, or pasted) adds FTP sites (`protocol`) and the
-// passwords FileZilla kept.
+// passwords FileZilla kept. Termius (read_termius_hosts, or a pasted CSV) adds
+// folders (its groups), keys kept with the hosts, proxies and telnet hosts.
 type ImportedHost = {
   host_alias: string;
   hostname: string;
@@ -49,13 +77,30 @@ type ImportedHost = {
   user: string;
   identity_file: string | null;
   proxy_jump: string | null;
-  protocol?: FtpProtocol;
+  protocol?: FtpProtocol | "telnet";
   password?: string;
+  // The identity_file key's passphrase, when the list has it.
+  identity_passphrase?: string;
+  // Folder names, outermost first.
+  folder?: string[];
+  key?: { name: string; private_key: string; public_key: string; passphrase: string | null };
+  proxy?: { kind: "socks5" | "http"; host: string; port: number };
+  // A proxy of a kind Submarine has none of (e.g. "socks4").
+  proxy_left_out?: string;
+  // Port forwards (Termius's rules), saved with the server, stopped.
+  tunnels?: { kind: "L" | "R" | "D"; local: string; remote: string; name?: string }[];
+  // Host keys the source trusts for this host and port ("type base64").
+  host_keys?: string[];
 };
+
+// A Termius snippet, for the Library.
+type ImportedSnippet = { name: string; script: string };
 
 // The kind a row says it is, for its badge.
 const importKind = (h: ImportedHost) =>
-  h.protocol === "ftp" ? "FTP" : h.protocol ? "FTPS" : "SSH";
+  h.protocol === "telnet" ? "Telnet" : h.protocol === "ftp" ? "FTP" : h.protocol ? "FTPS" : "SSH";
+
+type ImportSource = "ssh" | "filezilla" | "termius" | "paste";
 
 // What `import_ssh_key_file` hands back after putting a key file in the vault.
 type ImportedSshKey = {
@@ -67,6 +112,8 @@ type ImportedSshKey = {
 
 const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credentials, sshKeys, refreshSshKeys, folders, refreshFolders, refreshServers, servers, isEditMode, formError, isMobile }: any) => {
   const t = useT();
+  // How a mirror's patterns are read (mirror.rs `Pattern`), as the Mirror panel says it.
+  const patternHelp = t("A name with * or ? is a pattern (*.sql, v?.txt). With a / it starts at the mirrored folder (db/*.sql), and a / at the end means folders only (cache/). Other text is found anywhere in the path.");
   const [isCreatingFolder, setIsCreatingFolder] = useState(false);
   // An RDP (issue #3), telnet (#179) or VNC server has a host, port, login
   // and maybe an SSH server to go through; the SSH-only parts of the form
@@ -79,15 +126,18 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
   }, [isOpen, isRdp]);
   const isTelnet = newNode.protocol === "telnet";
   const isVnc = newNode.protocol === "vnc";
+  // A serial port of this computer (#451): its name and line settings, a
+  // login typed in the terminal as with telnet; nothing over the network.
+  const isSerial = newNode.protocol === "serial";
   // FTP: FTPS with TLS after connecting (the usual), from the start, or plain.
   const ftp = isFtp(newNode.protocol);
-  const isSsh = !isRdp && !isTelnet && !isVnc && !ftp;
+  const isSsh = !isRdp && !isTelnet && !isVnc && !isSerial && !ftp;
   const setProtocol = (protocol: ServerProtocol) => {
     if (protocol === newNode.protocol) return;
     // The usual port of the new kind, unless another was typed.
     const usual = USUAL_PORTS;
     const port = !newNode.port || Object.values(usual).includes(newNode.port) ? usual[protocol] : newNode.port;
-    const authType = protocol !== "ssh" && newNode.authType === "custom_key" ? "custom_pass" : newNode.authType;
+    const authType = protocol !== "ssh" && (newNode.authType === "custom_key" || newNode.authType === "agent") ? "custom_pass" : newNode.authType;
     setNewNode({ ...newNode, protocol, port, authType });
   };
   const [newFolderName, setNewFolderName] = useState("");
@@ -170,13 +220,19 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
   // user has to follow up on (a key that still needs its passphrase).
   const [importNotice, setImportNotice] = useState<string | null>(null);
   const [importHosts, setImportHosts] = useState<ImportedHost[]>([]);
-  const [importSelected, setImportSelected] = useState<Set<string>>(new Set());
+  // Rows by their place in the list: two hosts may share a name (Termius
+  // keeps a "web" in more than one group).
+  const [importSelected, setImportSelected] = useState<Set<number>>(new Set());
   // Source selector for the import modal. `ssh` = the on-disk OpenSSH
   // config (desktop only); `paste` = a text blob pasted from PuTTY /
   // MobaXterm / a JSON export — parsed by the auto-detecting Rust
   // command so the user doesn't have to say which client it came from.
-  const [importSource, setImportSource] = useState<"ssh" | "filezilla" | "paste">("ssh");
+  const [importSource, setImportSource] = useState<ImportSource>("ssh");
   const [importPasteText, setImportPasteText] = useState("");
+  // Termius's snippets, and whether they go to the Library with the import.
+  const [importSnippets, setImportSnippets] = useState<ImportedSnippet[]>([]);
+  const [importSnippetsOn, setImportSnippetsOn] = useState(true);
+  const snippetsWanted = importSnippetsOn && importSnippets.length > 0;
 
   // Open the picker: fetch fresh from ~/.ssh/config every time so users who
   // edit the file between imports see current contents. We keep the modal
@@ -186,6 +242,29 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
   // most common source on desktop. If it errors (Android, no config file,
   // permissions), the user just switches to the "Paste" tab and drops in
   // their PuTTY/MobaXterm/JSON export instead.
+  // The read in flight. One that ends after the user moved to another tab or
+  // closed the dialog (Termius's waits for the macOS keychain's question)
+  // mustn't fill the list with its hosts.
+  const importRead = useRef(0);
+  const loadImport = async (read: () => Promise<{ hosts: ImportedHost[]; snippets?: ImportedSnippet[]; error?: string; notice?: string }>) => {
+    const mine = ++importRead.current;
+    setImportLoading(true);
+    setImportSnippets([]);
+    setImportSnippetsOn(true);
+    try {
+      const got = await read();
+      if (mine !== importRead.current) return;
+      setImportHosts(got.hosts);
+      setImportSnippets(got.snippets ?? []);
+      if (got.error) setImportError(got.error);
+      if (got.notice) setImportNotice(got.notice);
+    } catch (e: any) {
+      if (mine === importRead.current) setImportError(typeof e === "string" ? e : (e?.message || String(e)));
+    } finally {
+      if (mine === importRead.current) setImportLoading(false);
+    }
+  };
+
   const openImportModal = async () => {
     setImportOpen(true);
     setImportSource("ssh");
@@ -194,80 +273,98 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
     setImportNotice(null);
     setImportHosts([]);
     setImportSelected(new Set());
-    setImportLoading(true);
-    try {
-      const hosts = await invoke<ImportedHost[]>("parse_ssh_config", { path: null });
-      setImportHosts(hosts);
-    } catch (e: any) {
-      setImportError(typeof e === "string" ? e : (e?.message || String(e)));
-    } finally {
-      setImportLoading(false);
-    }
+    await loadImport(async () => ({ hosts: await invoke<ImportedHost[]>("parse_ssh_config", { path: null }) }));
   };
 
   // Parse whatever's in the textarea. Rust auto-detects the format so we
   // don't need three separate importers here.
   const parsePastedImport = async () => {
-    setImportLoading(true);
     setImportError(null);
     setImportNotice(null);
     setImportHosts([]);
     setImportSelected(new Set());
-    try {
-      const hosts = await invoke<ImportedHost[]>("parse_client_import", { text: importPasteText });
-      setImportHosts(hosts);
-    } catch (e: any) {
-      setImportError(typeof e === "string" ? e : (e?.message || String(e)));
-    } finally {
-      setImportLoading(false);
-    }
+    await loadImport(async () => ({ hosts: await invoke<ImportedHost[]>("parse_client_import", { text: importPasteText }) }));
   };
 
-  const switchImportSource = async (next: "ssh" | "filezilla" | "paste") => {
+  // Termius's own data on this computer (its key may need the keychain's OK
+  // on macOS, which this waits for).
+  const readTermius = async () => {
+    const read = await invoke<{ hosts: ImportedHost[]; snippets: ImportedSnippet[]; skipped: number; damaged: boolean }>("read_termius_hosts");
+    if (read.hosts.length === 0 && read.snippets.length === 0) return { hosts: [], error: t("No hosts to import from Termius.") };
+    const notice = read.skipped > 0
+      ? tn(read.skipped, "{count} host couldn't be read from Termius and isn't listed.", "{count} hosts couldn't be read from Termius and aren't listed.")
+      : read.damaged
+        ? t("Part of Termius's data couldn't be read, so a host may be missing. Quit Termius and try again.")
+        : undefined;
+    return { hosts: read.hosts, snippets: read.snippets, notice };
+  };
+
+  const switchImportSource = async (next: ImportSource) => {
     if (importBusy || importSource === next) return;
     setImportSource(next);
     setImportError(null);
     setImportNotice(null);
     setImportHosts([]);
     setImportSelected(new Set());
-    if (next === "ssh" || next === "filezilla") {
-      setImportLoading(true);
-      try {
-        const hosts = next === "ssh"
+    if (next === "termius") {
+      await loadImport(readTermius);
+    } else if (next === "ssh" || next === "filezilla") {
+      await loadImport(async () => ({
+        hosts: next === "ssh"
           ? await invoke<ImportedHost[]>("parse_ssh_config", { path: null })
-          : await invoke<ImportedHost[]>("read_filezilla_sites");
-        setImportHosts(hosts);
-      } catch (e: any) {
-        setImportError(typeof e === "string" ? e : (e?.message || String(e)));
-      } finally {
-        setImportLoading(false);
-      }
+          : await invoke<ImportedHost[]>("read_filezilla_sites"),
+      }));
+    } else {
+      // The paste tab reads nothing until asked: a read still going is dropped.
+      importRead.current++;
+      setImportLoading(false);
+      setImportSnippets([]);
     }
   };
 
   const closeImportModal = () => {
     if (importBusy) return;
+    importRead.current++;
+    setImportLoading(false);
     setImportOpen(false);
     setImportError(null);
     setImportNotice(null);
     setImportHosts([]);
     setImportSelected(new Set());
     setImportPasteText("");
+    setImportSnippets([]);
   };
+  const importBackdrop = useBackdropClose(closeImportModal);
+
+  // Termius's snippets go to the Library with the import, unless unticked.
+  const snippetsLine = (
+    <label className="mb-2 px-1 flex items-center gap-2 text-[11px] text-zinc-300 cursor-pointer select-none">
+      <input
+        type="checkbox"
+        checked={importSnippetsOn}
+        onChange={(e) => setImportSnippetsOn(e.target.checked)}
+        disabled={importBusy}
+        className="accent-primary shrink-0"
+      />
+      <span>
+        {tn(importSnippets.length, "Also add Termius's {count} snippet to the Library", "Also add Termius's {count} snippets to the Library")}
+      </span>
+    </label>
+  );
 
   const toggleSelectAll = () => {
     if (importSelected.size === importHosts.length) {
       setImportSelected(new Set());
     } else {
-      setImportSelected(new Set(importHosts.map((h) => h.host_alias)));
+      setImportSelected(new Set(importHosts.map((_, i) => i)));
     }
   };
 
-  const toggleOne = (alias: string) => {
+  const toggleOne = (row: number) => {
     setImportSelected((prev) => {
       const next = new Set(prev);
-      if (next.has(alias)) next.delete(alias);
-      else next.add(alias);
+      if (next.has(row)) next.delete(row);
+      else next.add(row);
       return next;
     });
   };
@@ -278,10 +375,11 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
   // in. Errors per-host are surfaced but don't abort the batch; the modal
   // shows how many landed and how many failed.
   const importSelectedHosts = async () => {
-    if (importSelected.size === 0 || importBusy) return;
+    if ((importSelected.size === 0 && !snippetsWanted) || importBusy) return;
     setImportBusy(true);
     setImportError(null);
     setImportNotice(null);
+    const chosen = importHosts.filter((_, i) => importSelected.has(i));
     let ok = 0;
     let failed = 0;
     let lastErr: string | null = null;
@@ -291,19 +389,26 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
     // records a path we already tried and couldn't use, so we don't retry a
     // missing file once per host that mentions it.
     const keysByPath = new Map<string, ImportedSshKey | null>();
+    // Keys that came with the hosts (Termius keeps them in its own data), by
+    // their text: one vault row for every host that uses one.
+    const keysByText = new Map<string, ImportedSshKey | null>();
     let keysAttached = 0;
     let keysNeedingPassphrase = 0;
+    let keysRefused = 0;
+    // Host keys trusted from the source (Termius's known hosts).
+    let hostKeysTrusted = 0;
     // Key files from this computer, going into a shared profile, would sync
     // to everyone it's shared with: ask first. The safe answer (Escape, or
     // the focused button) imports the hosts without them.
     const keyFiles = [
-      ...new Set(importHosts.filter((h) => importSelected.has(h.host_alias) && h.identity_file).map((h) => h.identity_file as string)),
+      ...new Set(chosen.filter((h) => h.identity_file && !h.key).map((h) => h.identity_file as string)),
+      ...new Set(chosen.filter((h) => h.key && h.protocol !== "telnet").map((h) => h.key!.name)),
     ];
     let withKeys = true;
-    // FileZilla's site list keeps passwords: in a shared profile they would go
-    // to everyone it's shared with, so they are asked about too. The safe
-    // answer leaves them out (each server asks when connecting).
-    const withPasswordsAsked = importHosts.some((h) => importSelected.has(h.host_alias) && h.password);
+    // FileZilla's site list and Termius keep passwords: in a shared profile
+    // they would go to everyone it's shared with, so they are asked about
+    // too. The safe answer leaves them out (each server asks when connecting).
+    const withPasswordsAsked = chosen.some((h) => h.password);
     const sharedProfile = keyFiles.length > 0 || withPasswordsAsked
       ? await invoke<{ current: string | null }>("share_key_state").then((s) => !!s.current).catch(() => false)
       : false;
@@ -334,10 +439,36 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
         });
       }
     }
-    for (const host of importHosts) {
-      if (!importSelected.has(host.host_alias)) continue;
+    // Folders by their path (Termius's groups), found or made once each.
+    const folderIds = new Map<string, number | null>();
+    for (const host of chosen) {
       let key: ImportedSshKey | null = null;
-      if (host.identity_file && withKeys) {
+      if (host.key && withKeys && host.protocol !== "telnet") {
+        const text = host.key.private_key;
+        if (keysByText.has(text)) {
+          key = keysByText.get(text) ?? null;
+        } else {
+          try {
+            key = await invoke<ImportedSshKey>("import_ssh_key_text", {
+              name: host.key.name,
+              privateKey: text,
+              publicKey: host.key.public_key || null,
+              passphrase: host.key.passphrase ?? null,
+              persist: false,
+            });
+          } catch {
+            // A key in a form Submarine can't use: the host comes in
+            // without it, and the summary says so.
+            key = null;
+            keysRefused++;
+          }
+          keysByText.set(text, key);
+          if (key) {
+            keysAttached++;
+            if (key.encrypted) keysNeedingPassphrase++;
+          }
+        }
+      } else if (host.identity_file && withKeys) {
         if (keysByPath.has(host.identity_file)) {
           key = keysByPath.get(host.identity_file) ?? null;
         } else {
@@ -345,6 +476,8 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
             key = await invoke<ImportedSshKey>("import_ssh_key_file", {
               path: host.identity_file,
               name: null,
+              passphrase: host.identity_passphrase ?? null,
+              persist: false,
             });
           } catch {
             // An unreadable IdentityFile isn't a reason to skip the host —
@@ -359,6 +492,21 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
           }
         }
       }
+      let folderId: number | null = null;
+      if (host.folder && host.folder.length > 0) {
+        const path = host.folder.join("\u001f");
+        if (folderIds.has(path)) {
+          folderId = folderIds.get(path) ?? null;
+        } else {
+          try {
+            folderId = await invoke<number>("ensure_folder_path", { path: host.folder, persist: false });
+          } catch {
+            // No folder: the host lands at the top level, still imported.
+            folderId = null;
+          }
+          folderIds.set(path, folderId);
+        }
+      }
       try {
         const id = await invoke<number>("add_server", {
           name: host.host_alias,
@@ -368,14 +516,23 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
           // entry without User): leave it blank, so connecting asks
           // "Login as" — where empty still means root (#72).
           username: host.user ? host.user.trim() : "",
-          // A password FileZilla kept (and, in a shared profile, allowed).
+          // A password FileZilla or Termius kept (and, in a shared profile, allowed).
           password: host.password && withPasswords && !key ? host.password : null,
           credentialId: null,
-          folderId: null,
-          proxyType: "none",
-          proxyHost: "",
-          proxyPort: 1080,
-          tunnels: [],
+          folderId,
+          proxyType: host.proxy ? host.proxy.kind : "none",
+          proxyHost: host.proxy ? host.proxy.host : "",
+          proxyPort: host.proxy ? host.proxy.port : 1080,
+          // Termius's port forwards, stopped: none opens a port until the
+          // user starts it (the server form or the Ports panel).
+          tunnels: (host.protocol ? [] : host.tunnels ?? []).map((tun, i) => ({
+            rid: `t-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 7)}`,
+            type: tun.kind,
+            local: tun.local,
+            remote: tun.remote,
+            ...(tun.name ? { name: tun.name } : {}),
+            stopped: true,
+          })),
           authType: key ? "custom_key" : "custom_pass",
           keyId: key ? key.id : null,
           autostart: false,
@@ -383,9 +540,24 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
           color: null,
           persist: false,
         });
-        // An FTP site from FileZilla's list: its kind goes with it.
+        // An FTP site from FileZilla's list, a telnet host from Termius: its
+        // kind goes with it.
         if (host.protocol) {
           await invoke("set_server_protocol", { id, value: host.protocol, persist: false });
+        }
+        // The keys Termius trusts for it: trusted here too unless a key is
+        // on file for this host and port already (then nothing changes).
+        if (host.host_keys && host.host_keys.length > 0 && !host.protocol) {
+          try {
+            hostKeysTrusted += await invoke<number>("import_host_keys", {
+              host: host.hostname || host.host_alias,
+              port: host.port || 22,
+              keys: host.host_keys,
+              persist: false,
+            });
+          } catch {
+            // Not trusted: the first connection asks, as it would have.
+          }
         }
         ok++;
       } catch (e: any) {
@@ -397,7 +569,20 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
     // grew with the square of the hosts. Until it's done they're in memory. If
     // the app dies first, the file is as it was and the import can be run again.
     let saveErr: string | null = null;
-    if (ok > 0) {
+    // Termius's snippets, to the Library (one already there isn't added again).
+    let snippetsAdded = 0;
+    if (snippetsWanted) {
+      try {
+        snippetsAdded = await invoke<number>("import_commands", {
+          commands: importSnippets.map((sn) => ({ title: sn.name, content: sn.script })),
+          persist: false,
+        });
+      } catch (e: any) {
+        failed++;
+        lastErr = typeof e === "string" ? e : (e?.message || String(e));
+      }
+    }
+    if (ok > 0 || keysAttached > 0 || folderIds.size > 0 || hostKeysTrusted > 0 || snippetsAdded > 0) {
       try {
         await invoke("persist_vault");
       } catch (e: any) {
@@ -418,17 +603,32 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
     if (keysAttached > 0 && refreshSshKeys) {
       try { await refreshSshKeys(); } catch { /* same — the list refreshes on next open */ }
     }
+    if (folderIds.size > 0 && refreshFolders) {
+      try { await refreshFolders(); } catch { /* same */ }
+    }
     // A passphrase-protected key's passphrase isn't anywhere in the config
     // file. The user can add it under Settings › SSH keys, or leave it and be
     // asked at connect time (issue #30) — either way, hold the modal open and
-    // point it out so the import isn't silently half-finished.
+    // point it out so the import isn't silently half-finished. A key
+    // Submarine can't use is said too.
+    const notes: string[] = [];
     if (keysNeedingPassphrase > 0) {
-      setImportNotice(tn(
+      notes.push(tn(
         keysAttached,
         "{ok} imported, {count} SSH key attached. {need} of them need a passphrase — add it under Settings › SSH keys, or leave it empty to be asked when connecting.",
         "{ok} imported, {count} SSH keys attached. {need} of them need a passphrase — add it under Settings › SSH keys, or leave it empty to be asked when connecting.",
         { ok, need: keysNeedingPassphrase },
       ));
+    }
+    if (keysRefused > 0) {
+      notes.push(tn(
+        keysRefused,
+        "{count} key isn't in a form Submarine can use, so its hosts came in without it.",
+        "{count} keys aren't in a form Submarine can use, so their hosts came in without them.",
+      ));
+    }
+    if (notes.length > 0) {
+      setImportNotice(notes.join(" "));
       return;
     }
     if (failed === 0 && !saveErr) {
@@ -546,15 +746,17 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                 Available on Android now that the modal supports a "Paste
                 PuTTY / MobaXterm / JSON" source that doesn't need a local
                 ~/.ssh/config. The SSH-config tab still errors gracefully
-                there — the user just picks the paste tab. */}
+                there — the user just picks the paste tab. It says
+                "Import servers": the dialog reads Termius, FileZilla and
+                pasted exports too, not only ~/.ssh/config. */}
             {!isEditMode && (isSsh || ftp) && (
               <button
                 onClick={openImportModal}
-                title={t("Import from ~/.ssh/config")}
+                title={t("Import servers")}
                 className="h-8 px-2.5 flex items-center gap-1.5 text-[11px] font-bold text-primary bg-primary/10 border border-primary/30 hover:bg-primary/20 rounded-xl transition-all"
               >
                 <Download size={12} />
-                <span className="hidden sm:inline">{t("Import from ~/.ssh/config")}</span>
+                <span className="hidden sm:inline">{t("Import servers")}</span>
                 <span className="sm:hidden">{t("Import")}</span>
               </button>
             )}
@@ -577,16 +779,21 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
               <select
                 id="server-type"
                 aria-label={t("Server type")}
-                value={isRdp ? "rdp" : isTelnet ? "telnet" : isVnc ? "vnc" : ftp ? "ftps" : "ssh"}
+                value={isRdp ? "rdp" : isTelnet ? "telnet" : isVnc ? "vnc" : isSerial ? "serial" : ftp ? "ftps" : "ssh"}
                 onChange={(e) => setProtocol(e.target.value as ServerProtocol)}
-                className="w-full h-9 bg-[#1a1a1e] rounded-lg px-3 text-[12px] text-white border border-white/10 outline-none focus:border-primary/50 focus:bg-[#232328] transition-all shadow-inner"
+                className="w-full h-9 bg-shade-1a1a1e rounded-lg px-3 text-[12px] text-white border border-white/10 outline-none focus:border-primary/50 focus:bg-shade-232328 transition-all shadow-inner"
               >
-                <option value="ssh" className="bg-[#1a1a1e] text-white">SSH</option>
-                <option value="rdp" className="bg-[#1a1a1e] text-white">{t("RDP (Remote Desktop)")}</option>
-                <option value="telnet" className="bg-[#1a1a1e] text-white">{t("Telnet (not encrypted)")}</option>
-                <option value="vnc" className="bg-[#1a1a1e] text-white">VNC</option>
-                <option value="ftps" className="bg-[#1a1a1e] text-white">{t("FTP or FTPS (files)")}</option>
+                <option value="ssh" className="bg-shade-1a1a1e text-white">SSH</option>
+                <option value="rdp" className="bg-shade-1a1a1e text-white">{t("RDP (Remote Desktop)")}</option>
+                <option value="telnet" className="bg-shade-1a1a1e text-white">{t("Telnet (not encrypted)")}</option>
+                <option value="vnc" className="bg-shade-1a1a1e text-white">VNC</option>
+                <option value="ftps" className="bg-shade-1a1a1e text-white">{t("FTP or FTPS (files)")}</option>
+                {/* A phone has no serial ports: it shows one only to edit it. */}
+                {(!IS_MOBILE || isSerial) && <option value="serial" className="bg-shade-1a1a1e text-white">{t("Serial port (this computer)")}</option>}
               </select>
+              {isSerial && IS_MOBILE && (
+                <p role="note" className="text-[11px] leading-snug text-zinc-400 ml-1">{t("Serial ports work in the desktop app (Windows, macOS, Linux).")}</p>
+              )}
               {ftp && (
                 <div className="space-y-1.5 pt-1">
                   <label htmlFor="ftp-security" className="text-[11px] font-bold text-zinc-400 ml-1">{t("Encryption")}</label>
@@ -594,11 +801,11 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                     id="ftp-security"
                     value={newNode.protocol}
                     onChange={(e) => setProtocol(e.target.value as FtpProtocol)}
-                    className="w-full h-9 bg-[#1a1a1e] rounded-lg px-3 text-[12px] text-white border border-white/10 outline-none focus:border-primary/50 focus:bg-[#232328] transition-all shadow-inner"
+                    className="w-full h-9 bg-shade-1a1a1e rounded-lg px-3 text-[12px] text-white border border-white/10 outline-none focus:border-primary/50 focus:bg-shade-232328 transition-all shadow-inner"
                   >
-                    <option value="ftps" className="bg-[#1a1a1e] text-white">{t("FTPS: TLS after connecting (usual)")}</option>
-                    <option value="ftps-implicit" className="bg-[#1a1a1e] text-white">{t("FTPS: TLS from the start (port 990)")}</option>
-                    <option value="ftp" className="bg-[#1a1a1e] text-white">{t("None: plain FTP (not encrypted)")}</option>
+                    <option value="ftps" className="bg-shade-1a1a1e text-white">{t("FTPS: TLS after connecting (usual)")}</option>
+                    <option value="ftps-implicit" className="bg-shade-1a1a1e text-white">{t("FTPS: TLS from the start (port 990)")}</option>
+                    <option value="ftp" className="bg-shade-1a1a1e text-white">{t("None: plain FTP (not encrypted)")}</option>
                   </select>
                   {newNode.protocol !== "ftp" && (
                     <p className="text-[10px] text-zinc-500 ml-1">{t("A certificate that no public authority vouches for is shown to you to check once, like an SSH host key.")}</p>
@@ -627,22 +834,22 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
 
             <div className="space-y-1.5">
               <label className="text-[11px] font-bold text-zinc-400 ml-1">{t("Name")}</label>
-              <input type="text" className="w-full h-9 bg-[#1a1a1e] rounded-lg px-3 text-[12px] text-white border border-white/10 outline-none focus:border-primary/50 focus:bg-[#232328] transition-all shadow-inner" placeholder={t("e.g. Work server")} value={newNode.name} onChange={e => setNewNode({ ...newNode, name: e.target.value })} />
+              <input type="text" className="w-full h-9 bg-shade-1a1a1e rounded-lg px-3 text-[12px] text-white border border-white/10 outline-none focus:border-primary/50 focus:bg-shade-232328 transition-all shadow-inner" placeholder={t("e.g. Work server")} value={newNode.name} onChange={e => setNewNode({ ...newNode, name: e.target.value })} />
             </div>
 
             <div className="space-y-1.5">
-              <label className="text-[11px] font-bold text-zinc-400 ml-1">{t("Folder")}</label>
+              <label className="text-[11px] font-bold text-zinc-400 ml-1">{t("Folder in the server list")}</label>
               {!isCreatingFolder ? (
                 <div className="flex gap-2">
-                  <select className="flex-1 h-9 bg-[#1a1a1e] rounded-lg px-3 text-[12px] text-white border border-white/10 outline-none focus:border-primary/50 focus:bg-[#232328] transition-all shadow-inner" value={newNode.folderId} onChange={e => setNewNode({ ...newNode, folderId: e.target.value })}>
-                    <option value="" className="bg-[#1a1a1e] text-zinc-500">{t("-- Root --")}</option>
+                  <select className="flex-1 h-9 bg-shade-1a1a1e rounded-lg px-3 text-[12px] text-white border border-white/10 outline-none focus:border-primary/50 focus:bg-shade-232328 transition-all shadow-inner" value={newNode.folderId} onChange={e => setNewNode({ ...newNode, folderId: e.target.value })}>
+                    <option value="" className="bg-shade-1a1a1e text-zinc-500">{t("No folder")}</option>
                     {/* Nested folders by their full path, in path order. */}
                     {(() => {
                       const tree = folderTree(folders);
                       return (folders ?? [])
                         .map((f: any) => ({ id: f.id, label: tree.label(f.id) }))
                         .sort((a: any, b: any) => a.label.localeCompare(b.label))
-                        .map((f: any) => <option key={f.id} value={f.id.toString()} className="bg-[#1a1a1e] text-white">{f.label}</option>);
+                        .map((f: any) => <option key={f.id} value={f.id.toString()} className="bg-shade-1a1a1e text-white">{f.label}</option>);
                     })()}
                   </select>
                   <button aria-label={t("New folder")} onClick={() => setIsCreatingFolder(true)} className="w-9 h-9 bg-white/5 border border-white/10 rounded-lg text-primary hover:bg-white/10 transition-all flex items-center justify-center shrink-0">
@@ -651,7 +858,7 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                 </div>
               ) : (
                 <div className="flex gap-2 animate-in fade-in">
-                  <input type="text" className="flex-1 h-9 bg-[#1a1a1e] rounded-lg px-3 text-[12px] text-white border border-white/10 outline-none focus:border-primary/50 transition-all shadow-inner" placeholder={t("Folder name…")} value={newFolderName} onChange={e => setNewFolderName(e.target.value)} onKeyDown={e => e.key === 'Enter' && handleCreateFolder()} />
+                  <input type="text" className="flex-1 h-9 bg-shade-1a1a1e rounded-lg px-3 text-[12px] text-white border border-white/10 outline-none focus:border-primary/50 transition-all shadow-inner" placeholder={t("Folder name…")} value={newFolderName} onChange={e => setNewFolderName(e.target.value)} onKeyDown={e => e.key === 'Enter' && handleCreateFolder()} />
                   <button onClick={handleCreateFolder} className="h-9 px-3 bg-primary text-black font-bold text-[12px] rounded-lg hover:bg-primary transition-all">{t("Add")}</button>
                   <button aria-label={t("Cancel")} onClick={() => setIsCreatingFolder(false)} className="w-9 h-9 bg-white/5 text-zinc-400 rounded-lg hover:bg-white/10 transition-all flex justify-center items-center shrink-0"><X size={14} /></button>
                 </div>
@@ -699,16 +906,26 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
               </div>
             </div>
 
+            {isSerial ? (() => {
+              const s: SerialSettings = newNode.serial || DEFAULT_SERIAL;
+              return (
+                <div className="space-y-4">
+                  <SerialPortField open={isOpen} port={newNode.host || ""} onPort={(host) => setNewNode({ ...newNode, host })} />
+                  <SerialLineFields s={s} set={(patch) => setNewNode({ ...newNode, serial: { ...s, ...patch } })} />
+                </div>
+              );
+            })() : (
             <div className="grid grid-cols-4 gap-4">
               <div className="col-span-3 space-y-1.5">
                 <label className="text-[11px] font-bold text-zinc-400 ml-1">{t("Host")}</label>
-                <input type="text" className="w-full h-9 bg-[#1a1a1e] rounded-lg px-3 text-[12px] text-white border border-white/10 outline-none focus:border-primary/50 focus:bg-[#232328] transition-all shadow-inner" placeholder={t("192.168.1.1 or example.com")} value={newNode.host} onChange={e => setNewNode({ ...newNode, host: e.target.value })} />
+                <input type="text" className="w-full h-9 bg-shade-1a1a1e rounded-lg px-3 text-[12px] text-white border border-white/10 outline-none focus:border-primary/50 focus:bg-shade-232328 transition-all shadow-inner" placeholder={t("192.168.1.1 or example.com")} value={newNode.host} onChange={e => setNewNode({ ...newNode, host: e.target.value })} />
               </div>
               <div className="space-y-1.5">
                 <label className="text-[11px] font-bold text-zinc-400 ml-1">{t("Port")}</label>
-                <input type="number" className="w-full h-9 bg-[#1a1a1e] rounded-lg px-3 text-[12px] text-white border border-white/10 outline-none focus:border-primary/50 focus:bg-[#232328] transition-all shadow-inner" value={newNode.port} onChange={e => setNewNode({ ...newNode, port: parseInt(e.target.value) })} />
+                <input type="number" className="w-full h-9 bg-shade-1a1a1e rounded-lg px-3 text-[12px] text-white border border-white/10 outline-none focus:border-primary/50 focus:bg-shade-232328 transition-all shadow-inner" value={newNode.port} onChange={e => setNewNode({ ...newNode, port: parseInt(e.target.value) })} />
               </div>
             </div>
+            )}
 
           </div>
 
@@ -720,9 +937,10 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                 value={newNode.authType}
                 onChange={(e) => setNewNode({ ...newNode, authType: e.target.value })}
               >
-                <option value="vault" className="bg-[#121215] text-primary">{t("Use a saved login")}</option>
-                <option value="custom_pass" className="bg-[#121215] text-primary">{t("Type a password")}</option>
-                {isSsh && <option value="custom_key" className="bg-[#121215] text-primary">{t("Use an SSH key")}</option>}
+                <option value="vault" className="bg-shade-121215 text-primary">{t("Use a saved login")}</option>
+                <option value="custom_pass" className="bg-shade-121215 text-primary">{t("Type a password")}</option>
+                {isSsh && <option value="custom_key" className="bg-shade-121215 text-primary">{t("Use an SSH key")}</option>}
+                {isSsh && (!IS_MOBILE || newNode.authType === "agent") && <option value="agent" className="bg-shade-121215 text-primary">{t("Use an SSH agent (1Password…)")}</option>}
               </select>
             </div>
 
@@ -732,9 +950,9 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                 <div className="space-y-3 animate-in fade-in slide-in-from-top-1">
                   <div className="space-y-1.5">
                     <label className="text-[11px] font-bold text-zinc-400 ml-1">{t("Saved login")}</label>
-                    <select className="w-full h-9 bg-[#1a1a1e] rounded-lg px-3 text-[12px] text-zinc-300 border border-white/10 outline-none focus:border-primary/50 transition-all shadow-inner" value={newNode.credentialId} onChange={e => setNewNode({ ...newNode, credentialId: e.target.value })}>
-                      <option value="" className="bg-[#1a1a1e] text-zinc-500">{t("-- Pick one --")}</option>
-                      {credentials?.map((c: any) => <option key={c.id} value={c.id.toString()} className="bg-[#1a1a1e] text-zinc-300">{c.name} ({c.username})</option>)}
+                    <select className="w-full h-9 bg-shade-1a1a1e rounded-lg px-3 text-[12px] text-zinc-300 border border-white/10 outline-none focus:border-primary/50 transition-all shadow-inner" value={newNode.credentialId} onChange={e => setNewNode({ ...newNode, credentialId: e.target.value })}>
+                      <option value="" className="bg-shade-1a1a1e text-zinc-500">{t("-- Pick one --")}</option>
+                      {credentials?.map((c: any) => <option key={c.id} value={c.id.toString()} className="bg-shade-1a1a1e text-zinc-300">{c.name} ({c.username})</option>)}
                     </select>
                   </div>
                   {selectedCred && (
@@ -753,7 +971,7 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
               <div className="space-y-3 animate-in fade-in">
                 <div className="space-y-1.5">
                   <label className="text-[11px] font-bold text-zinc-400 ml-1">{t("Username")}</label>
-                  <input type="text" placeholder={t("Asked by the RDP app")} value={newNode.username || ""} onChange={e => setNewNode({ ...newNode, username: e.target.value })} autoCapitalize="none" autoCorrect="off" spellCheck={false} className="w-full h-9 bg-[#1a1a1e] rounded-lg px-3 text-[12px] text-white border border-white/10 outline-none focus:border-primary/50 transition-all shadow-inner" />
+                  <input type="text" placeholder={t("Asked by the RDP app")} value={newNode.username || ""} onChange={e => setNewNode({ ...newNode, username: e.target.value })} autoCapitalize="none" autoCorrect="off" spellCheck={false} className="w-full h-9 bg-shade-1a1a1e rounded-lg px-3 text-[12px] text-white border border-white/10 outline-none focus:border-primary/50 transition-all shadow-inner" />
                   <p className="text-[10px] text-zinc-500 ml-1">{t("DOMAIN\\user works too.")}</p>
                 </div>
                 <div className="space-y-1.5">
@@ -761,7 +979,7 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                   <PasswordField
                     value={newNode.password || ""}
                     onChange={(v) => setNewNode({ ...newNode, password: v, password_dirty: true })}
-                    className="w-full h-9 bg-[#1a1a1e] rounded-lg px-3 text-[12px] text-white border border-white/10 outline-none focus:border-primary/50 transition-all shadow-inner"
+                    className="w-full h-9 bg-shade-1a1a1e rounded-lg px-3 text-[12px] text-white border border-white/10 outline-none focus:border-primary/50 transition-all shadow-inner"
                     placeholder="••••••"
                   />
                   <p className="text-[10px] text-zinc-500 ml-1">{t("Leave empty to be asked when connecting. Remote Desktop Connection on Windows gets it too.")}</p>
@@ -773,19 +991,21 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
               <div className="space-y-3 animate-in fade-in">
                 {!isVnc && <div className="space-y-1.5">
                   <label className="text-[11px] font-bold text-zinc-400 ml-1">{t("Username")}</label>
-                  <input type="text" placeholder={isTelnet ? t("For your reference") : ftp ? t("Empty: anonymous") : t("Ask when connecting")} value={newNode.username || ""} onChange={e => setNewNode({ ...newNode, username: e.target.value })} autoCapitalize="none" autoCorrect="off" spellCheck={false} className="w-full h-9 bg-[#1a1a1e] rounded-lg px-3 text-[12px] text-white border border-white/10 outline-none focus:border-primary/50 transition-all shadow-inner" />
+                  <input type="text" placeholder={isTelnet || isSerial ? t("For your reference") : ftp ? t("Empty: anonymous") : t("Ask when connecting")} value={newNode.username || ""} onChange={e => setNewNode({ ...newNode, username: e.target.value })} autoCapitalize="none" autoCorrect="off" spellCheck={false} className="w-full h-9 bg-shade-1a1a1e rounded-lg px-3 text-[12px] text-white border border-white/10 outline-none focus:border-primary/50 transition-all shadow-inner" />
                 </div>}
                 <div className="space-y-1.5">
                   <label className="text-[11px] font-bold text-zinc-400 ml-1">{isVnc ? t("VNC password") : t("Password")}</label>
                   <PasswordField
                     value={newNode.password || ""}
                     onChange={(v) => setNewNode({ ...newNode, password: v, password_dirty: true })}
-                    className="w-full h-9 bg-[#1a1a1e] rounded-lg px-3 text-[12px] text-white border border-white/10 outline-none focus:border-primary/50 transition-all shadow-inner"
+                    className="w-full h-9 bg-shade-1a1a1e rounded-lg px-3 text-[12px] text-white border border-white/10 outline-none focus:border-primary/50 transition-all shadow-inner"
                     placeholder="••••••"
                   />
                   <p className="text-[10px] text-zinc-500 ml-1">
                     {isTelnet
                       ? t("A telnet server asks for the login in the terminal. Type it there; at the password prompt, the terminal's key button types the saved one.")
+                      : isSerial
+                        ? t("The device asks for the login in the terminal. Type it there; at the password prompt, the terminal's key button types the saved one.")
                       : isVnc
                         ? t("Leave empty to be asked when the server wants one. VNC uses its first 8 characters.")
                         : t("Leave empty to be asked when connecting.")}
@@ -794,11 +1014,25 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
               </div>
             )}
 
+            {newNode.authType === 'agent' && isSsh && (
+              <div className="space-y-3 animate-in fade-in">
+                <div className="space-y-1.5">
+                  <label className="text-[11px] font-bold text-zinc-400 ml-1">{t("Username")}</label>
+                  <input type="text" placeholder={t("Ask when connecting")} value={newNode.username || ""} onChange={e => setNewNode({ ...newNode, username: e.target.value })} autoCapitalize="none" autoCorrect="off" spellCheck={false} className="w-full h-9 bg-shade-1a1a1e rounded-lg px-3 text-[12px] text-white border border-white/10 outline-none focus:border-primary/50 transition-all shadow-inner" />
+                </div>
+                <p className="text-[10px] text-zinc-500 ml-1">
+                  {IS_MOBILE
+                    ? t("This device has no SSH agent: the password is asked for when connecting.")
+                    : t("Logs in with a key from an SSH agent on this device: 1Password, Bitwarden, Pageant or ssh-agent. Nothing is saved here. In 1Password, turn on Settings → Developer → Use the SSH agent.")}
+                </p>
+              </div>
+            )}
+
             {newNode.authType === 'custom_key' && isSsh && (
               <div className="space-y-3 animate-in fade-in">
                 <div className="space-y-1.5">
                   <label className="text-[11px] font-bold text-zinc-400 ml-1">{t("Username")}</label>
-                  <input type="text" placeholder={t("Ask when connecting")} value={newNode.username || ""} onChange={e => setNewNode({ ...newNode, username: e.target.value })} className="w-full h-9 bg-[#1a1a1e] rounded-lg px-3 text-[12px] text-white border border-white/10 outline-none focus:border-primary/50 transition-all shadow-inner" />
+                  <input type="text" placeholder={t("Ask when connecting")} value={newNode.username || ""} onChange={e => setNewNode({ ...newNode, username: e.target.value })} className="w-full h-9 bg-shade-1a1a1e rounded-lg px-3 text-[12px] text-white border border-white/10 outline-none focus:border-primary/50 transition-all shadow-inner" />
                 </div>
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between ml-1">
@@ -829,9 +1063,9 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                       </button>
                     </div>
                   </div>
-                  <select className="w-full h-9 bg-[#1a1a1e] rounded-lg px-3 text-[12px] text-zinc-300 border border-white/10 outline-none focus:border-primary/50 transition-all shadow-inner" value={newNode.keyId} onChange={e => setNewNode({ ...newNode, keyId: e.target.value })}>
-                    <option value="" className="bg-[#1a1a1e] text-zinc-500">{t("-- Pick a key --")}</option>
-                    {sshKeys?.map((k: any) => <option key={k.id} value={k.id.toString()} className="bg-[#1a1a1e] text-zinc-300">{k.name}</option>)}
+                  <select className="w-full h-9 bg-shade-1a1a1e rounded-lg px-3 text-[12px] text-zinc-300 border border-white/10 outline-none focus:border-primary/50 transition-all shadow-inner" value={newNode.keyId} onChange={e => setNewNode({ ...newNode, keyId: e.target.value })}>
+                    <option value="" className="bg-shade-1a1a1e text-zinc-500">{t("-- Pick a key --")}</option>
+                    {sshKeys?.map((k: any) => <option key={k.id} value={k.id.toString()} className="bg-shade-1a1a1e text-zinc-300">{k.name}</option>)}
                   </select>
                   {keyBrowseNote && (
                     <div className="p-2 bg-white/5 border border-white/10 rounded-lg text-[11px] text-zinc-400 break-words">
@@ -869,23 +1103,23 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
             <div className="flex justify-between items-center">
               <label className="text-[11px] font-bold text-zinc-400">{t("Proxy")}</label>
               <select className="bg-transparent text-[12px] font-bold text-zinc-300 outline-none cursor-pointer" value={newNode.proxyType} onChange={e => setNewNode({ ...newNode, proxyType: e.target.value })}>
-                <option value="none" className="bg-[#121215] text-zinc-400">{t("No proxy")}</option>
-                <option value="socks5" className="bg-[#121215] text-zinc-400">SOCKS5</option>
-                <option value="http" className="bg-[#121215] text-zinc-400">HTTP</option>
+                <option value="none" className="bg-shade-121215 text-zinc-400">{t("No proxy")}</option>
+                <option value="socks5" className="bg-shade-121215 text-zinc-400">SOCKS5</option>
+                <option value="http" className="bg-shade-121215 text-zinc-400">HTTP</option>
               </select>
             </div>
 
             {newNode.proxyType !== 'none' && (
               <div className="grid grid-cols-4 gap-3 animate-in fade-in">
                 <input
-                  className="col-span-3 h-9 bg-[#1a1a1e] rounded-lg px-3 text-[12px] text-white border border-white/10 outline-none focus:border-primary/50 transition-all shadow-inner"
+                  className="col-span-3 h-9 bg-shade-1a1a1e rounded-lg px-3 text-[12px] text-white border border-white/10 outline-none focus:border-primary/50 transition-all shadow-inner"
                   placeholder={t("Proxy host")}
                   value={newNode.proxyHost || ""}
                   onChange={e => setNewNode({ ...newNode, proxyHost: e.target.value })}
                 />
                 <input
                   type="number"
-                  className="h-9 bg-[#1a1a1e] rounded-lg px-3 text-[12px] text-white border border-white/10 outline-none focus:border-primary/50 transition-all shadow-inner"
+                  className="h-9 bg-shade-1a1a1e rounded-lg px-3 text-[12px] text-white border border-white/10 outline-none focus:border-primary/50 transition-all shadow-inner"
                   placeholder={t("Port")}
                   value={newNode.proxyPort || ""}
                   onChange={e => setNewNode({ ...newNode, proxyPort: parseInt(e.target.value) || 0 })}
@@ -899,23 +1133,34 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                 proxy above: that's a plain TCP proxy, this is a full SSH hop
                 that opens a direct-tcpip channel to the target. Self is filtered
                 out so a node can't jump through itself. */}
+            {!isSerial && (<>
             <div className="flex justify-between items-center gap-3">
               <label className="text-[11px] font-bold text-zinc-400 shrink-0">{isSsh ? t("Jump via") : t("Through SSH server")}</label>
               <select
-                className="flex-1 min-w-0 h-9 bg-[#1a1a1e] rounded-lg px-3 text-[12px] text-zinc-300 border border-white/10 outline-none focus:border-primary/50 focus:bg-[#232328] transition-all shadow-inner"
+                className="flex-1 min-w-0 h-9 bg-shade-1a1a1e rounded-lg px-3 text-[12px] text-zinc-300 border border-white/10 outline-none focus:border-primary/50 focus:bg-shade-232328 transition-all shadow-inner"
                 value={newNode.jumpHostId || ""}
                 onChange={e => setNewNode({ ...newNode, jumpHostId: e.target.value })}
               >
-                <option value="" className="bg-[#1a1a1e] text-zinc-500">{isSsh ? t("Direct — no jump host") : t("Direct — no SSH server")}</option>
+                <option value="" className="bg-shade-1a1a1e text-zinc-500">{isSsh ? t("Direct — no jump host") : t("Direct — no SSH server")}</option>
                 {(servers || [])
                   .filter((s: any) => s.id !== newNode.id && (s.protocol ?? "ssh") === "ssh")
                   .map((s: any) => (
-                    <option key={s.id} value={s.id.toString()} className="bg-[#1a1a1e] text-zinc-300">
+                    <option key={s.id} value={s.id.toString()} className="bg-shade-1a1a1e text-zinc-300">
                       {s.name} ({s.host})
                     </option>
                   ))}
               </select>
             </div>
+
+            {/* The network card its connections leave by: this device's own
+                (util/networkCards), not synced. */}
+            <NetworkCardField
+              open={isOpen}
+              value={newNode.networkCard ?? null}
+              onChange={(networkCard) => setNewNode({ ...newNode, networkCard })}
+              via={!!newNode.jumpHostId}
+            />
+            </>)}
 
             {/* RDP options: this device's own (util/rdpOptions), not synced. */}
             {isRdp && (() => {
@@ -923,22 +1168,34 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
               const set = (patch: Partial<RdpOptions>) => setNewNode({ ...newNode, rdpOptions: { ...o, ...patch } });
               const size = `${o.width}x${o.height}`;
               const known = RDP_WINDOW_SIZES.some(([w, h]) => w === o.width && h === o.height);
-              const builtin = IS_MOBILE || o.app === "builtin";
+              // A network card chosen, straight: the RDP app can't be told which
+              // card to use, so the tab opens it (rdp::CARD_OPENS_IN_TAB). The
+              // device's own choice is kept for when the card goes.
+              const cardTab = !!newNode.networkCard && !newNode.jumpHostId;
+              const builtin = IS_MOBILE || o.app === "builtin" || cardTab;
               return (
                 <div className="space-y-3 pt-1">
                   {/* A phone has only the built-in client (offered in the tab). */}
                   {!IS_MOBILE && (
-                    <div className="flex justify-between items-center gap-3">
-                      <label className="text-[11px] font-bold text-zinc-400 shrink-0">{t("Open in")}</label>
-                      <select
-                        aria-label={t("Open in")}
-                        className="flex-1 min-w-0 h-9 bg-[#1a1a1e] rounded-lg px-3 text-[12px] text-zinc-300 border border-white/10 outline-none focus:border-primary/50 focus:bg-[#232328] transition-all shadow-inner"
-                        value={o.app}
-                        onChange={(e) => set({ app: e.target.value === "builtin" ? "builtin" : "system" })}
-                      >
-                        <option value="system" className="bg-[#1a1a1e]">{t("This computer's RDP app")}</option>
-                        <option value="builtin" className="bg-[#1a1a1e]">{t("Submarine's tab (experimental)")}</option>
-                      </select>
+                    <div className="space-y-1">
+                      <div className="flex justify-between items-center gap-3">
+                        <label className="text-[11px] font-bold text-zinc-400 shrink-0">{t("Open in")}</label>
+                        <select
+                          aria-label={t("Open in")}
+                          className="flex-1 min-w-0 h-9 bg-shade-1a1a1e rounded-lg px-3 text-[12px] text-zinc-300 border border-white/10 outline-none focus:border-primary/50 focus:bg-shade-232328 transition-all shadow-inner disabled:opacity-60"
+                          value={cardTab ? "builtin" : o.app}
+                          disabled={cardTab}
+                          onChange={(e) => set({ app: e.target.value === "builtin" ? "builtin" : "system" })}
+                        >
+                          <option value="system" className="bg-shade-1a1a1e">{t("This computer's RDP app")}</option>
+                          <option value="builtin" className="bg-shade-1a1a1e">{t("Submarine's tab (experimental)")}</option>
+                        </select>
+                      </div>
+                      {cardTab && (
+                        <p className="text-[10.5px] text-zinc-500 leading-snug ml-1">
+                          {t("With a network card chosen, it opens in Submarine's tab: the RDP app can't be told which card to use.")}
+                        </p>
+                      )}
                     </div>
                   )}
                   {builtin ? (<>
@@ -995,7 +1252,7 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                     <label className="text-[11px] font-bold text-zinc-400 shrink-0">{t("Window")}</label>
                     <select
                       aria-label={t("RDP window")}
-                      className="flex-1 min-w-0 h-9 bg-[#1a1a1e] rounded-lg px-3 text-[12px] text-zinc-300 border border-white/10 outline-none focus:border-primary/50 focus:bg-[#232328] transition-all shadow-inner"
+                      className="flex-1 min-w-0 h-9 bg-shade-1a1a1e rounded-lg px-3 text-[12px] text-zinc-300 border border-white/10 outline-none focus:border-primary/50 focus:bg-shade-232328 transition-all shadow-inner"
                       value={o.fullScreen ? "full" : size}
                       onChange={(e) => {
                         const v = e.target.value;
@@ -1004,11 +1261,11 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                         set({ fullScreen: false, width, height });
                       }}
                     >
-                      <option value="full" className="bg-[#1a1a1e]">{t("Full screen")}</option>
+                      <option value="full" className="bg-shade-1a1a1e">{t("Full screen")}</option>
                       {RDP_WINDOW_SIZES.map(([w, h]) => (
-                        <option key={`${w}x${h}`} value={`${w}x${h}`} className="bg-[#1a1a1e]">{w} × {h}</option>
+                        <option key={`${w}x${h}`} value={`${w}x${h}`} className="bg-shade-1a1a1e">{w} × {h}</option>
                       ))}
-                      {!o.fullScreen && !known && <option value={size} className="bg-[#1a1a1e]">{o.width} × {o.height}</option>}
+                      {!o.fullScreen && !known && <option value={size} className="bg-shade-1a1a1e">{o.width} × {o.height}</option>}
                     </select>
                   </div>
                   <div className="flex items-center justify-between gap-3">
@@ -1081,16 +1338,16 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                   // back to idx for legacy rows that lack it; new rows
                   // always carry rid so deletions / reorders preserve
                   // each input's focus and cursor state.
-                  <div key={tun.rid ?? idx} className="p-2 bg-[#1a1a1e] rounded-lg border border-white/5 group transition-all hover:border-primary/30 space-y-1.5">
+                  <div key={tun.rid ?? idx} className="p-2 bg-shade-1a1a1e rounded-lg border border-white/5 group transition-all hover:border-primary/30 space-y-1.5">
                     <div className="flex items-center gap-2">
                       <select
                         className="bg-transparent text-[12px] font-semibold outline-none text-primary cursor-pointer pl-1"
                         value={tun.type}
                         onChange={e => updateTunnel(idx, 'type', e.target.value)}
                       >
-                        <option value="D" className="bg-[#1a1a1e] text-primary">{t("Dynamic")}</option>
-                        <option value="L" className="bg-[#1a1a1e] text-primary">{t("Local")}</option>
-                        <option value="R" className="bg-[#1a1a1e] text-primary">{t("Remote")}</option>
+                        <option value="D" className="bg-shade-1a1a1e text-primary">{t("Dynamic")}</option>
+                        <option value="L" className="bg-shade-1a1a1e text-primary">{t("Local")}</option>
+                        <option value="R" className="bg-shade-1a1a1e text-primary">{t("Remote")}</option>
                       </select>
 
                       <div className="h-4 w-px bg-white/10 mx-1" />
@@ -1154,10 +1411,10 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
               </div>
             </div>
 
-            {/* Folder mirrors saved on this node — one-way local → remote
-                sync. Stored alongside tunnels so they roam with the vault.
-                Live management (start / stop / log) lives in the Mirror
-                panel inside an open session. */}
+            {/* Folder mirrors saved on this node — both ways or one way, of
+                every file or of the ones the patterns name. Stored alongside
+                tunnels so they roam with the vault. Live management (start /
+                stop / log) lives in the Mirror panel inside an open session. */}
             <div className="space-y-2.5">
               <div className="flex justify-between items-center">
                 <span className="text-[11px] font-bold text-zinc-400">{t("Folder mirrors")}</span>
@@ -1165,14 +1422,14 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                   type="button"
                   onClick={() => setNewNode({
                     ...newNode,
-                    mirrors: [...(newNode.mirrors || []), { local: "", remote: "", soft_delete: true, excludes: [], conflict_resolution: "local" }],
+                    mirrors: [...(newNode.mirrors || []), { local: "", remote: "", soft_delete: true, excludes: [], includes: [], direction: "both", conflict_resolution: "local" }],
                   })}
                   className="text-[11px] font-bold text-primary hover:text-primary transition-colors"
                 >{t("+ Add")}</button>
               </div>
               <div className="space-y-2">
                 {(newNode.mirrors || []).map((m: any, idx: number) => (
-                  <div key={idx} className="p-2.5 bg-[#1a1a1e] rounded-lg border border-white/5 group space-y-1.5">
+                  <div key={idx} className="p-2.5 bg-shade-1a1a1e rounded-lg border border-white/5 group space-y-1.5">
                     <div className="flex items-center gap-2">
                       <input
                         className="flex-1 min-w-0 h-7 bg-black/40 rounded px-2 text-[11.5px] font-mono text-zinc-200 border border-white/10 outline-none focus:border-primary/50"
@@ -1184,7 +1441,9 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                           setNewNode({ ...newNode, mirrors: next });
                         }}
                       />
-                      <ArrowLeftRight size={10} className="text-zinc-700 shrink-0 mx-1" />
+                      {m.direction === "download" ? <ArrowLeft size={10} className="text-zinc-700 shrink-0 mx-1" />
+                        : m.direction === "upload" ? <ArrowRight size={10} className="text-zinc-700 shrink-0 mx-1" />
+                        : <ArrowLeftRight size={10} className="text-zinc-700 shrink-0 mx-1" />}
                       <input
                         className="flex-1 min-w-0 h-7 bg-black/40 rounded px-2 text-[11.5px] font-mono text-zinc-200 border border-white/10 outline-none focus:border-primary/50"
                         placeholder="/remote/path"
@@ -1203,42 +1462,73 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                         <X size={12} />
                       </button>
                     </div>
-                    <div className="flex items-center gap-3 pl-1">
-                      <label className="flex items-center gap-1.5 text-[10.5px] text-zinc-400 select-none cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={m.soft_delete !== false}
-                          onChange={(e) => {
-                            const next = [...newNode.mirrors];
-                            next[idx] = { ...next[idx], soft_delete: e.target.checked };
-                            setNewNode({ ...newNode, mirrors: next });
-                          }}
-                          className="accent-primary"
-                        />
-                        <span>{t("Soft delete")}</span>
-                      </label>
+                    <div className="flex items-center gap-3 pl-1 flex-wrap">
                       <select
-                        value={m.conflict_resolution || "local"}
+                        value={m.direction || "both"}
                         onChange={(e) => {
                           const next = [...newNode.mirrors];
-                          next[idx] = { ...next[idx], conflict_resolution: e.target.value };
+                          next[idx] = { ...next[idx], direction: e.target.value };
                           setNewNode({ ...newNode, mirrors: next });
                         }}
-                        title={t("Initial-sync conflict resolution: which side overwrites when a file exists on both with different content. Files missing on one side always copy across.")}
+                        aria-label={t("Direction")}
                         className="h-6 px-1.5 bg-black/30 border border-white/10 rounded text-[10.5px] text-zinc-300 outline-none focus:border-primary/40"
                       >
-                        <option value="local">{t("Local wins")}</option>
-                        <option value="remote">{t("Remote wins")}</option>
-                        <option value="newer">{t("Newer wins")}</option>
+                        <option value="both">{t("Both ways")}</option>
+                        <option value="download">{t("Server → this device (once)")}</option>
+                        <option value="upload">{t("This device → server")}</option>
                       </select>
-                      <input
-                        className="flex-1 min-w-0 h-6 bg-transparent rounded px-1 text-[10.5px] font-mono text-zinc-400 placeholder:text-zinc-700 outline-none"
-                        placeholder={t("Excludes: .git, node_modules, *.swp")}
-                        value={(m.excludes || []).join(", ")}
-                        onChange={(e) => {
-                          const parts = e.target.value.split(",").map((s) => s.trim()).filter(Boolean);
+                      {/* One way, the side it copies from wins. */}
+                      {(m.direction || "both") === "both" && (
+                        <select
+                          value={m.conflict_resolution || "local"}
+                          onChange={(e) => {
+                            const next = [...newNode.mirrors];
+                            next[idx] = { ...next[idx], conflict_resolution: e.target.value };
+                            setNewNode({ ...newNode, mirrors: next });
+                          }}
+                          title={t("Initial-sync conflict resolution: which side overwrites when a file exists on both with different content. Files missing on one side always copy across.")}
+                          className="h-6 px-1.5 bg-black/30 border border-white/10 rounded text-[10.5px] text-zinc-300 outline-none focus:border-primary/40"
+                        >
+                          <option value="local">{t("Local wins")}</option>
+                          <option value="remote">{t("Remote wins")}</option>
+                          <option value="newer">{t("Newer wins")}</option>
+                        </select>
+                      )}
+                      {/* Only the live mirror deletes: one from the server runs once. */}
+                      {m.direction !== "download" && (
+                        <label className="flex items-center gap-1.5 text-[10.5px] text-zinc-400 select-none cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={m.soft_delete !== false}
+                            onChange={(e) => {
+                              const next = [...newNode.mirrors];
+                              next[idx] = { ...next[idx], soft_delete: e.target.checked };
+                              setNewNode({ ...newNode, mirrors: next });
+                            }}
+                            className="accent-primary"
+                          />
+                          <span>{t("Soft delete")}</span>
+                        </label>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2 pl-1">
+                      <PatternListInput
+                        value={m.includes || []}
+                        placeholder={t("Only these: *.sql, db/ (empty: every file)")}
+                        title={patternHelp}
+                        onChange={(list) => {
                           const next = [...newNode.mirrors];
-                          next[idx] = { ...next[idx], excludes: parts };
+                          next[idx] = { ...next[idx], includes: list };
+                          setNewNode({ ...newNode, mirrors: next });
+                        }}
+                      />
+                      <PatternListInput
+                        value={m.excludes || []}
+                        placeholder={t("Skip these: *.log, cache/, build")}
+                        title={patternHelp}
+                        onChange={(list) => {
+                          const next = [...newNode.mirrors];
+                          next[idx] = { ...next[idx], excludes: list };
                           setNewNode({ ...newNode, mirrors: next });
                         }}
                       />
@@ -1249,6 +1539,15 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
             </div>
 
             </>)}
+
+            {(isSsh || ftp) && (
+              <StartFolderFields
+                onServer={newNode.startDir || ""}
+                here={newNode.startDirHere || ""}
+                setOnServer={(startDir) => setNewNode((n: any) => ({ ...n, startDir }))}
+                setHere={(startDirHere) => setNewNode((n: any) => ({ ...n, startDirHere }))}
+              />
+            )}
 
             {/* At startup: what this server's tab does when the profile is
                 unlocked (util/startupChoice). Open and connect is for SSH
@@ -1264,7 +1563,7 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
               return (
                 <div className="space-y-1.5 pt-1">
                   <div className="text-[11px] font-bold text-zinc-300">{t("At startup")}</div>
-                  <div role="group" aria-label={t("At startup")} className="flex gap-0.5 p-0.5 rounded-lg border border-white/10 bg-[#1a1a1e]">
+                  <div role="group" aria-label={t("At startup")} className="flex gap-0.5 p-0.5 rounded-lg border border-white/10 bg-shade-1a1a1e">
                     {options.map((o) => (
                       <button
                         key={o.value}
@@ -1301,13 +1600,13 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                     <label className="text-[11px] font-bold text-zinc-400 ml-1">{label}</label>
                     <select
                       aria-label={label}
-                      className="h-8 bg-[#1a1a1e] rounded-lg px-2 text-[12px] text-zinc-300 border border-white/10 outline-none focus:border-primary/50"
+                      className="h-8 bg-shade-1a1a1e rounded-lg px-2 text-[12px] text-zinc-300 border border-white/10 outline-none focus:border-primary/50"
                       value={(newNode.sessionKeep || DEFAULT_SESSION_KEEP)[field]}
                       onChange={(e) => setNewNode({ ...newNode, sessionKeep: { ...(newNode.sessionKeep || DEFAULT_SESSION_KEEP), [field]: e.target.value } })}
                     >
-                      <option value="default" className="bg-[#1a1a1e]">{t("As in Settings")}</option>
-                      <option value="on" className="bg-[#1a1a1e]">{t("On")}</option>
-                      <option value="off" className="bg-[#1a1a1e]">{t("Off")}</option>
+                      <option value="default" className="bg-shade-1a1a1e">{t("As in Settings")}</option>
+                      <option value="on" className="bg-shade-1a1a1e">{t("On")}</option>
+                      <option value="off" className="bg-shade-1a1a1e">{t("Off")}</option>
                     </select>
                   </div>
                 ))}
@@ -1316,20 +1615,20 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
             )}
 
             {/* This device's session log choice for this server, see util/sessionLog. */}
-            {(isSsh || isTelnet) && !IS_MOBILE && (
+            {(isSsh || isTelnet || isSerial) && !IS_MOBILE && (
               <div className="space-y-2 pt-1">
                 <div className="flex items-center justify-between gap-3">
                   <label className="text-[11px] font-bold text-zinc-400 ml-1">{t("Session log")}</label>
                   <select
                     aria-label={t("Session log")}
-                    className="h-8 bg-[#1a1a1e] rounded-lg px-2 text-[12px] text-zinc-300 border border-white/10 outline-none focus:border-primary/50"
+                    className="h-8 bg-shade-1a1a1e rounded-lg px-2 text-[12px] text-zinc-300 border border-white/10 outline-none focus:border-primary/50"
                     value={newNode.logChoice || "default"}
                     onChange={(e) => setNewNode({ ...newNode, logChoice: e.target.value })}
                   >
-                    <option value="default" className="bg-[#1a1a1e]">{t("As in Settings")}</option>
-                    <option value="off" className="bg-[#1a1a1e]">{t("Off")}</option>
-                    <option value="text" className="bg-[#1a1a1e]">{t("Text only")}</option>
-                    <option value="all" className="bg-[#1a1a1e]">{t("All output")}</option>
+                    <option value="default" className="bg-shade-1a1a1e">{t("As in Settings")}</option>
+                    <option value="off" className="bg-shade-1a1a1e">{t("Off")}</option>
+                    <option value="text" className="bg-shade-1a1a1e">{t("Text only")}</option>
+                    <option value="all" className="bg-shade-1a1a1e">{t("All output")}</option>
                   </select>
                 </div>
                 <p className="text-[10px] text-zinc-500 ml-1">{t("Kept on this device only. Where logs go is in Settings.")}</p>
@@ -1352,7 +1651,7 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                 onChange={(e) => setNewNode({ ...newNode, notes: e.target.value })}
                 placeholder={t("e.g. Prod web. Reboot windows Sun 04:00 UTC. Deploy via `make ship`. Pager: @ops")}
                 rows={6}
-                className="w-full bg-[#1a1a1e] rounded-lg p-3 text-[12px] text-white border border-white/10 outline-none focus:border-primary/50 focus:bg-[#232328] transition-all shadow-inner font-mono leading-relaxed resize-y"
+                className="w-full bg-shade-1a1a1e rounded-lg p-3 text-[12px] text-white border border-white/10 outline-none focus:border-primary/50 focus:bg-shade-232328 transition-all shadow-inner font-mono leading-relaxed resize-y"
               />
               {/* Attribution — who last changed this node and when. Populated by
                   the sync layer; most useful on shared / multi-device profiles. */}
@@ -1394,7 +1693,7 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                 placeholder={t("e.g.\ncd /var/www\nsource .venv/bin/activate\ntail -f storage/logs/app.log")}
                 rows={4}
                 spellCheck={false}
-                className="w-full bg-[#1a1a1e] rounded-lg p-3 text-[12px] text-white border border-white/10 outline-none focus:border-primary/50 focus:bg-[#232328] transition-all shadow-inner font-mono leading-relaxed resize-y"
+                className="w-full bg-shade-1a1a1e rounded-lg p-3 text-[12px] text-white border border-white/10 outline-none focus:border-primary/50 focus:bg-shade-232328 transition-all shadow-inner font-mono leading-relaxed resize-y"
               />
               <label className="flex items-center gap-1.5 ml-1 text-[10.5px] text-zinc-400 select-none cursor-pointer">
                 <input
@@ -1425,14 +1724,14 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
       {importOpen && createPortal(
         <div
           className="fixed inset-0 z-[10000] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
-          onClick={closeImportModal}
+          {...importBackdrop}
         >
           <div
             role="dialog"
             aria-modal="true"
             aria-labelledby="ssh-import-title"
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-[520px] max-h-[80vh] flex flex-col bg-[#121214] border border-white/10 rounded-xl shadow-2xl animate-in zoom-in-95 fade-in duration-150"
+            className="w-full max-w-[520px] max-h-[80vh] flex flex-col bg-shade-121214 border border-white/10 rounded-xl shadow-2xl animate-in zoom-in-95 fade-in duration-150"
           >
             {/* Modal header */}
             <div className="flex items-center justify-between p-4 border-b border-white/5 shrink-0">
@@ -1451,17 +1750,20 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
               </button>
             </div>
 
-            {/* Source selector — two ways to feed hosts in:
-                    ssh    → parse the local OpenSSH config (desktop only)
-                    paste  → drop text from PuTTY, MobaXterm, or a JSON
-                             export; Rust auto-detects the format so the
-                             user doesn't need to say which client it came
-                             from. */}
-            <div className="px-4 py-2 border-b border-white/5 flex items-center gap-1 shrink-0">
+            {/* Source selector — the ways to feed hosts in:
+                    ssh       → parse the local OpenSSH config (desktop only)
+                    filezilla → FileZilla's site list on this computer
+                    termius   → Termius's own data on this computer
+                    paste     → drop text from PuTTY, MobaXterm, FileZilla,
+                                a Termius CSV or a JSON export; Rust
+                                auto-detects the format so the user doesn't
+                                need to say which client it came from.
+                Each label stays on one line; the row wraps when it's narrow. */}
+            <div className="px-4 py-2 border-b border-white/5 flex flex-wrap items-center gap-1 shrink-0">
               <button
                 onClick={() => switchImportSource("ssh")}
                 disabled={importBusy}
-                className={`h-7 px-3 rounded-lg text-[11.5px] font-semibold transition-all ${
+                className={`h-7 px-3 rounded-lg text-[11.5px] font-semibold whitespace-nowrap transition-all ${
                   importSource === "ssh"
                     ? "bg-primary/10 text-primary border border-primary/30"
                     : "text-zinc-400 border border-white/5 hover:text-white hover:bg-white/[0.04]"
@@ -1473,7 +1775,7 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                 <button
                   onClick={() => switchImportSource("filezilla")}
                   disabled={importBusy}
-                  className={`h-7 px-3 rounded-lg text-[11.5px] font-semibold transition-all ${
+                  className={`h-7 px-3 rounded-lg text-[11.5px] font-semibold whitespace-nowrap transition-all ${
                     importSource === "filezilla"
                       ? "bg-primary/10 text-primary border border-primary/30"
                       : "text-zinc-400 border border-white/5 hover:text-white hover:bg-white/[0.04]"
@@ -1482,16 +1784,29 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                   {t("From FileZilla")}
                 </button>
               )}
+              {!IS_MOBILE && (
+                <button
+                  onClick={() => switchImportSource("termius")}
+                  disabled={importBusy}
+                  className={`h-7 px-3 rounded-lg text-[11.5px] font-semibold whitespace-nowrap transition-all ${
+                    importSource === "termius"
+                      ? "bg-primary/10 text-primary border border-primary/30"
+                      : "text-zinc-400 border border-white/5 hover:text-white hover:bg-white/[0.04]"
+                  }`}
+                >
+                  {t("From Termius")}
+                </button>
+              )}
               <button
                 onClick={() => switchImportSource("paste")}
                 disabled={importBusy}
-                className={`h-7 px-3 rounded-lg text-[11.5px] font-semibold transition-all ${
+                className={`h-7 px-3 rounded-lg text-[11.5px] font-semibold whitespace-nowrap transition-all ${
                   importSource === "paste"
                     ? "bg-primary/10 text-primary border border-primary/30"
                     : "text-zinc-400 border border-white/5 hover:text-white hover:bg-white/[0.04]"
                 }`}
               >
-                {t("Paste PuTTY / MobaXterm / JSON")}
+                {t("Paste an export")}
               </button>
             </div>
 
@@ -1513,6 +1828,10 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                       <li>{tx("{filezilla} — File → Export in FileZilla (or its {file}): open it, paste.", {
                         filezilla: <b className="text-zinc-300">FileZilla</b>,
                         file: <code className="text-zinc-300">sitemanager.xml</code>,
+                      })}</li>
+                      <li>{tx("{termius} — a CSV with the columns of Termius's import template ({columns}), as the Termius export tools write it.", {
+                        termius: <b className="text-zinc-300">Termius</b>,
+                        columns: <code className="text-zinc-300">Groups, Label, Hostname/IP, Port, Username, Password</code>,
                       })}</li>
                       <li>{tx("{json} — an array of {shape} or Termius-style {termius}.", {
                         json: <b className="text-zinc-300">JSON</b>,
@@ -1542,7 +1861,19 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
 
               {importLoading && (
                 <div className="p-6 text-center text-[12px] text-zinc-400">
-                  {importSource === "ssh" ? t("Reading ~/.ssh/config…") : importSource === "filezilla" ? t("Reading FileZilla's site list…") : t("Parsing pasted text…")}
+                  {importSource === "ssh"
+                    ? t("Reading ~/.ssh/config…")
+                    : importSource === "filezilla"
+                      ? t("Reading FileZilla's site list…")
+                      : importSource === "termius"
+                        ? t("Reading Termius…")
+                        : t("Parsing pasted text…")}
+                  {/* Another app's keychain item: macOS asks the user first. */}
+                  {importSource === "termius" && IS_MAC && (
+                    <div className="mt-1.5 text-[11px] text-zinc-500">
+                      {t("macOS may ask to let Submarine use Termius's key in your keychain.")}
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -1558,11 +1889,13 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                 </div>
               )}
 
+              {!importLoading && importHosts.length === 0 && importSnippets.length > 0 && snippetsLine}
+
               {!importLoading && importHosts.length > 0 && (
                 <>
                   {/* Sticky select-all row so users can bulk-toggle a long
                       list without scrolling back up. */}
-                  <div className="sticky top-0 z-10 -mx-3 -mt-3 mb-2 px-4 py-2 bg-[#121214] border-b border-white/5 flex items-center justify-between">
+                  <div className="sticky top-0 z-10 -mx-3 -mt-3 mb-2 px-4 py-2 bg-shade-121214 border-b border-white/5 flex items-center justify-between">
                     <button
                       onClick={toggleSelectAll}
                       className="flex items-center gap-2 text-[11px] font-bold text-zinc-300 hover:text-white transition-colors"
@@ -1577,30 +1910,39 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                     </span>
                   </div>
 
+                  {importSnippets.length > 0 && snippetsLine}
+
                   <div className="space-y-1.5">
-                    {importHosts.map((h) => {
-                      const isSel = importSelected.has(h.host_alias);
+                    {importHosts.map((h, row) => {
+                      const isSel = importSelected.has(row);
+                      // Plain-text protocols get the amber badge (FTP, telnet).
+                      const plain = h.protocol === "ftp" || h.protocol === "telnet";
                       return (
                         <label
-                          key={h.host_alias}
+                          key={row}
                           className={`flex items-start gap-3 p-2.5 rounded-lg border cursor-pointer transition-all ${
                             isSel
                               ? "bg-primary/10 border-primary/40"
-                              : "bg-[#1a1a1e] border-white/5 hover:border-white/20"
+                              : "bg-shade-1a1a1e border-white/5 hover:border-white/20"
                           }`}
                         >
                           <input
                             type="checkbox"
                             checked={isSel}
-                            onChange={() => toggleOne(h.host_alias)}
+                            onChange={() => toggleOne(row)}
                             className="mt-0.5 accent-primary shrink-0"
                           />
                           <div className="flex-1 min-w-0">
                             <div className="flex items-center gap-1.5 min-w-0">
                               <span className="text-[12.5px] font-bold text-white truncate">{h.host_alias}</span>
                               {h.protocol && (
-                                <span className={`shrink-0 px-1 rounded text-[9px] font-bold tracking-wider leading-[14px] border ${h.protocol === "ftp" ? "text-amber-300 bg-amber-500/10 border-amber-500/20" : "text-teal-300 bg-teal-500/10 border-teal-500/20"}`}>
+                                <span className={`shrink-0 px-1 rounded text-[9px] font-bold tracking-wider leading-[14px] border ${plain ? "text-amber-300 bg-amber-500/10 border-amber-500/20" : "text-teal-300 bg-teal-500/10 border-teal-500/20"}`}>
                                   {importKind(h)}
+                                </span>
+                              )}
+                              {h.folder && h.folder.length > 0 && (
+                                <span className="ml-auto shrink min-w-0 truncate text-[10.5px] text-zinc-500" title={h.folder.join(" / ")}>
+                                  {h.folder.join(" / ")}
                                 </span>
                               )}
                             </div>
@@ -1608,10 +1950,17 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                               {h.user ? `${h.user}@` : ""}{h.hostname}:{h.port}
                               {h.password && <span className="ml-2 font-sans text-zinc-500">{t("with password")}</span>}
                             </div>
-                            {(h.identity_file || h.proxy_jump) && (
+                            {(h.identity_file || h.key || h.proxy_jump || h.proxy || h.proxy_left_out || (h.tunnels && h.tunnels.length > 0)) && (
                               <div className="mt-0.5 text-[10.5px] text-zinc-600 truncate">
-                                {h.identity_file && <span className="mr-2">{t("key: {file}", { file: h.identity_file })}</span>}
-                                {h.proxy_jump && <span>{t("jump: {host}", { host: h.proxy_jump })}</span>}
+                                {(h.identity_file || h.key) && <span className="mr-2">{t("key: {file}", { file: h.key ? h.key.name : (h.identity_file ?? "") })}</span>}
+                                {h.proxy_jump && <span className="mr-2">{t("jump: {host}", { host: h.proxy_jump })}</span>}
+                                {h.tunnels && h.tunnels.length > 0 && (
+                                  <span className="mr-2">{tn(h.tunnels.length, "{count} forward", "{count} forwards")}</span>
+                                )}
+                                {h.proxy && <span className="mr-2">{t("proxy: {proxy}", { proxy: `${h.proxy.kind.toUpperCase()} ${h.proxy.host}:${h.proxy.port}` })}</span>}
+                                {h.proxy_left_out && (
+                                  <span className="text-amber-300/80">{t("{kind} proxy not imported", { kind: h.proxy_left_out.toUpperCase() })}</span>
+                                )}
                               </div>
                             )}
                           </div>
@@ -1646,11 +1995,15 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
               </button>
               <button
                 onClick={importSelectedHosts}
-                disabled={importBusy || importSelected.size === 0 || importLoading}
+                disabled={importBusy || (importSelected.size === 0 && !snippetsWanted) || importLoading}
                 className="px-3 h-8 rounded-lg text-[12px] font-semibold bg-primary/15 border border-primary/40 text-primary hover:bg-primary/25 disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-1.5"
               >
                 <Download size={11} />
-                {importBusy ? t("Importing…") : t("Import {count} selected", { count: importSelected.size })}
+                {importBusy
+                  ? t("Importing…")
+                  : importSelected.size === 0 && snippetsWanted
+                    ? t("Import the snippets")
+                    : t("Import {count} selected", { count: importSelected.size })}
               </button>
             </div>
           </div>

@@ -50,6 +50,9 @@ pub struct RunInput {
     /// The open session of the chat's server, checked; the tools act only
     /// through it.
     pub session_id: Option<String>,
+    /// A chat with several servers: the open session of each of them that is
+    /// connected, by the server's uuid, checked.
+    pub sessions: std::collections::HashMap<String, String>,
     pub channel: tauri::ipc::Channel<AiEvent>,
     pub stop: tokio::sync::watch::Receiver<bool>,
 }
@@ -298,6 +301,11 @@ async fn stream(mut resp: reqwest::Response, kind: Kind, mut stop: tokio::sync::
     if *stop.borrow() {
         return Err(Fail::Stopped(partial));
     }
+    // One deadline for the whole read, moved on by each chunk. A timeout
+    // made inside the loop would start again each time the batch tick won
+    // the select, every 40 ms, and so never end.
+    let idle = tokio::time::sleep(IDLE);
+    tokio::pin!(idle);
     loop {
         tokio::select! {
             changed = stop.changed() => {
@@ -307,12 +315,13 @@ async fn stream(mut resp: reqwest::Response, kind: Kind, mut stop: tokio::sync::
                 }
             }
             _ = tick.tick() => flush(&mut text, &mut thinking, emit),
-            chunk = tokio::time::timeout(IDLE, resp.chunk()) => {
+            _ = &mut idle => return Err(Fail::Provider(ProviderError::ours("timeout", "the provider sent nothing for 2 minutes"), partial)),
+            chunk = resp.chunk() => {
+                idle.as_mut().reset(tokio::time::Instant::now() + IDLE);
                 let bytes = match chunk {
-                    Err(_) => return Err(Fail::Provider(ProviderError::ours("timeout", "the provider sent nothing for 2 minutes"), partial)),
-                    Ok(Err(e)) => return Err(Fail::Provider(ProviderError::ours("connection", crate::cloud::describe_send_error(&e)), partial)),
-                    Ok(Ok(None)) => break,
-                    Ok(Ok(Some(b))) => b,
+                    Err(e) => return Err(Fail::Provider(ProviderError::ours("connection", crate::cloud::describe_send_error(&e)), partial)),
+                    Ok(None) => break,
+                    Ok(Some(b)) => b,
                 };
                 let events = framer.push(&bytes).map_err(|e| Fail::Provider(ProviderError::bad_reply(e), partial.clone()))?;
                 for ev in events {
@@ -368,6 +377,11 @@ struct Prepared {
     history: Vec<Value>,
     target: Target,
     strip: bool,
+    /// A chat with several servers: all it has had, removed ones too.
+    members: Option<Vec<super::store::Member>>,
+    /// The history holds a tool call: the tools go with every request then
+    /// (providers refuse tool calls in a history without them).
+    called: bool,
 }
 
 /// Why a run got no answer, and the text that arrived before it failed.
@@ -386,13 +400,13 @@ impl From<String> for Failure {
 const MAX_STEPS: usize = 40;
 
 pub async fn run(input: RunInput) {
-    let RunInput { app, run_id, chat_id, generation, user_seq, session_id, channel, stop } = input;
+    let RunInput { app, run_id, chat_id, generation, user_seq, session_id, sessions, channel, stop } = input;
     let send_ev = |e: AiEvent| {
         let _ = channel.send(e);
     };
     // The newest user turn: the message, or the results of the last step.
     let mut last_user = user_seq;
-    let outcome = answer(&app, run_id, chat_id, generation, &mut last_user, session_id, stop, &send_ev).await;
+    let outcome = answer(&app, run_id, chat_id, generation, &mut last_user, session_id, sessions, stop, &send_ev).await;
     let (stop, error) = match outcome {
         Ok(s) => (s, None),
         Err(f) => {
@@ -528,7 +542,17 @@ async fn request(a: &Ask<'_>, history: &mut Vec<Value>, stripped: &mut bool, sto
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn answer(app: &tauri::AppHandle, run_id: u64, chat_id: i64, generation: u64, last_user: &mut i64, session_id: Option<String>, stop: tokio::sync::watch::Receiver<bool>, send_ev: &(dyn Fn(AiEvent) + Send + Sync)) -> Result<String, Failure> {
+async fn answer(
+    app: &tauri::AppHandle,
+    run_id: u64,
+    chat_id: i64,
+    generation: u64,
+    last_user: &mut i64,
+    session_id: Option<String>,
+    sessions: std::collections::HashMap<String, String>,
+    stop: tokio::sync::watch::Receiver<bool>,
+    send_ev: &(dyn Fn(AiEvent) + Send + Sync),
+) -> Result<String, Failure> {
     let p = with_store_at(generation, move |s| {
         let chat = s.chat(chat_id)?;
         let facts = s.chat_facts(chat_id)?;
@@ -550,29 +574,65 @@ async fn answer(app: &tauri::AppHandle, run_id: u64, chat_id: i64, generation: u
             history.extend(entries);
         }
         let strip = s.meta(&format!("strip_thinking:{chat_id}"))?.is_some();
-        Ok(Prepared { row, settings: chat.settings.settings, system: chat.system_prompt, server_uuid: chat.server_uuid, tools: chat.tools, facts, history, target, strip })
+        let members = if chat.multi { Some(s.members(chat_id)?) } else { None };
+        let called = rows.iter().any(|r| r.turn.blocks.iter().any(|b| matches!(b, canon::Block::ToolCall { .. })));
+        Ok(Prepared { row, settings: chat.settings.settings, system: chat.system_prompt, server_uuid: chat.server_uuid, tools: chat.tools, facts, history, target, strip, members, called })
     })
     .await?;
-    let Prepared { row, settings, system, server_uuid, tools, facts, mut history, target, strip } = p;
+    let Prepared { row, settings, system, server_uuid, tools, facts, mut history, target, strip, members, called } = p;
     if strip && target == Target::Anthropic {
         strip_thinking(&mut history);
     }
     send_ev(AiEvent::RunStarted { run_id, chat_id, model: settings.model.clone() });
     // The server side, for a chat with tools: they act only through the
-    // session given, and are refused when there is none.
-    let mut server = match (&server_uuid, tools.is_null()) {
-        (Some(uuid), false) => Some(act::Server::new(app, uuid.clone(), session_id.clone(), chat_id, generation, facts).await?),
+    // session given, and are refused when there is none. A chat with several
+    // servers has one per server it has now, each through its own session.
+    let mut crew = match (&members, &server_uuid, tools.is_null()) {
+        (Some(list), _, false) => {
+            let mut live = Vec::new();
+            let mut gone = Vec::new();
+            for m in list {
+                if m.removed {
+                    gone.push(m.handle.clone());
+                    continue;
+                }
+                let sid = sessions.get(&m.uuid).cloned();
+                live.push((m.handle.clone(), act::Server::member(app, m.uuid.clone(), sid, chat_id, generation, m.facts.clone()).await?));
+            }
+            Some(act::Crew::many(live, gone))
+        }
+        (None, Some(uuid), false) => Some(act::Crew::one(act::Server::new(app, uuid.clone(), session_id.clone(), chat_id, generation, facts).await?)),
+        // A chat with no server whose tools are the workspace folder's.
+        (None, None, false) => Some(act::Crew::local()),
         _ => None,
+    };
+    // The folder on this computer the chat may use, when its tools have the
+    // workspace ones: as it is when the run starts.
+    if let Some(c) = crew.as_mut() {
+        if super::workspace::in_list(&tools) {
+            c.set_workspace(act::Workspace::load(chat_id, generation).await?);
+        }
+    }
+    // A chat with several servers and none now sends no tools: it can't use
+    // them. Its tool list itself stays as it was made. One whose history holds
+    // a call sends them anyway: providers refuse such a history without them
+    // (and each call is refused here, with why).
+    let no_members = !called && members.as_ref().is_some_and(|l| l.iter().all(|m| m.removed));
+    // The server a provider's "through the chat's server" route goes out
+    // through: in a chat with several, the first of them.
+    let route_server = match &members {
+        Some(list) => list.iter().find(|m| !m.removed).map(|m| m.uuid.clone()),
+        None => server_uuid.clone(),
     };
 
     let db = app.state::<crate::DbState>();
     let ep = endpoint(&row);
-    let client = net::client(&ep.base, &via(app, &db, &row, server_uuid.as_deref()).await?)?;
+    let client = net::client(&ep.base, &via(app, &db, &row, route_server.as_deref()).await?)?;
     let caps = if ep.kind == Kind::Anthropic {
         // Stop works while the model's limits are asked for, too.
         let mut st = stop.clone();
         tokio::select! {
-            c = caps(app, &db, &row, &settings.model, server_uuid.as_deref()) => c.ok(),
+            c = caps(app, &db, &row, &settings.model, route_server.as_deref()) => c.ok(),
             _ = st.changed() => {
                 finish_failed(generation, chat_id, *last_user, Some(("", "")), true).await?;
                 return Ok("stopped".into());
@@ -592,7 +652,7 @@ async fn answer(app: &tauri::AppHandle, run_id: u64, chat_id: i64, generation: u
         }
     }
 
-    let ask = Ask { client: &client, ep: &ep, row: &row, system: &system, tools: (!tools.is_null()).then_some(&tools), settings: &settings, caps: caps.as_ref(), chat_id, generation };
+    let ask = Ask { client: &client, ep: &ep, row: &row, system: &system, tools: (!tools.is_null() && !no_members).then_some(&tools), settings: &settings, caps: caps.as_ref(), chat_id, generation };
     let key = target.key();
     let mut stripped = strip;
     for _ in 0..MAX_STEPS {
@@ -625,6 +685,23 @@ async fn answer(app: &tauri::AppHandle, run_id: u64, chat_id: i64, generation: u
             .await?;
             return Ok("refused".into());
         }
+        if !has_answer(&reply.turn) {
+            // A reply with no text and no call isn't stored either: providers
+            // refuse a history with an empty answer in it, so every later
+            // message in the chat would fail. The chat says what happened,
+            // and Retry asks again.
+            let note = if reply.stop == Stop::CutOff {
+                "The reply reached the output limit before any answer."
+            } else {
+                "The model sent an empty reply."
+            };
+            with_store_at(generation, move |s| {
+                s.add_note(chat_id, "empty", note)?;
+                s.save()
+            })
+            .await?;
+            return Ok("empty".into());
+        }
         let calls: Vec<(String, String, Value)> = reply
             .turn
             .blocks
@@ -647,7 +724,22 @@ async fn answer(app: &tauri::AppHandle, run_id: u64, chat_id: i64, generation: u
                 _ => None,
             })
             .collect();
-        let pending: Vec<Value> = calls.iter().map(|(id, name, input)| json!({"id": id, "tool": name, "input": input, "state": "pending", "summary": "", "result": ""})).collect();
+        // In a chat with several servers each card knows its server from the
+        // start: an AI terminal that replays the chat meanwhile shows only its own.
+        let server_of = |input: &Value| -> Option<String> {
+            let named = input.get("server").and_then(Value::as_str)?.trim().to_ascii_lowercase();
+            members.as_ref()?.iter().find(|m| !m.removed && m.handle.eq_ignore_ascii_case(&named)).map(|m| m.uuid.clone())
+        };
+        let pending: Vec<Value> = calls
+            .iter()
+            .map(|(id, name, input)| {
+                let mut card = json!({"id": id, "tool": name, "input": input, "state": "pending", "summary": "", "result": ""});
+                if let Some(uuid) = server_of(input) {
+                    card["server"] = Value::String(uuid);
+                }
+                card
+            })
+            .collect();
         let mut ui = json!({
             "text": reply.turn.text(),
             "thinking": thinking.join("\n\n"),
@@ -681,23 +773,30 @@ async fn answer(app: &tauri::AppHandle, run_id: u64, chat_id: i64, generation: u
         // Every call gets its answer before anything else is sent.
         let records = if reply.stop == Stop::CutOff {
             calls.iter().map(|(id, name, input)| act::unanswered(id, name, input, "not run: the reply was cut off by the output limit")).collect()
-        } else if let Some(server) = server.as_mut() {
+        } else if let Some(crew) = crew.as_mut() {
             let step = act::Step { app, run_id, stop: stop.clone(), emit: send_ev };
-            act::run_calls(&step, server, &calls).await
+            act::run_calls(&step, crew, &calls).await
         } else {
             calls.iter().map(|(id, name, input)| act::unanswered(id, name, input, "tools aren't available in this chat")).collect()
         };
         let mut turn = canon::Turn { role: Role::User, blocks: act::results(&records) };
         let records: Vec<Value> = records.into_iter().map(|r| serde_json::to_value(act::trimmed(r)).unwrap_or(Value::Null)).collect();
-        let (uuid, sid, k) = (server_uuid.clone(), session_id.clone(), key.clone());
+        let (uuid, sid, k, multi, ss) = (server_uuid.clone(), session_id.clone(), key.clone(), members.is_some(), sessions.clone());
         let (seq, entries) = with_store_at(generation, move |s| {
             ui["calls"] = Value::Array(records);
             s.set_turn_ui(chat_id, assistant_seq, &ui)?;
-            if let Some(uuid) = &uuid {
-                if let Some(note) = super::level_note_due(s, chat_id, uuid, sid.as_deref())? {
-                    // After the results: providers want those first in the turn.
+            // After the results: providers want those first in the turn.
+            if multi {
+                if let Some(note) = super::servers_note_due(s, chat_id, &ss)? {
                     turn.blocks.push(canon::Block::Text { text: note });
                 }
+            } else if let Some(uuid) = &uuid {
+                if let Some(note) = super::level_note_due(s, chat_id, uuid, sid.as_deref())? {
+                    turn.blocks.push(canon::Block::Text { text: note });
+                }
+            }
+            if let Some(note) = super::workspace_note_due(s, chat_id)? {
+                turn.blocks.push(canon::Block::Text { text: note });
             }
             let entries = canon::render(&turn, target);
             let seq = s.append_turn(chat_id, &turn, None, None, &json!({"results": true}))?;
@@ -724,6 +823,16 @@ async fn answer(app: &tauri::AppHandle, run_id: u64, chat_id: i64, generation: u
     })
     .await?;
     Ok("end".into())
+}
+
+/// Whether a reply says or does anything: some text, or a tool call.
+/// Reasoning alone isn't an answer.
+fn has_answer(turn: &Turn) -> bool {
+    turn.blocks.iter().any(|b| match b {
+        canon::Block::Text { text } => !text.trim().is_empty(),
+        canon::Block::ToolCall { .. } => true,
+        _ => false,
+    })
 }
 
 /// A request's input tokens, cache included: Anthropic counts the cached part
@@ -847,7 +956,9 @@ pub async fn summarize(app: &tauri::AppHandle, chat_id: i64, generation: u64, st
         let row = s.provider(provider_id)?;
         let target = endpoint(&row).target();
         let text = transcript(&s.turns(chat_id)?, super::note_tag(s, chat_id)?.as_deref());
-        Ok((row, chat.settings.settings, chat.server_uuid, text, target))
+        // A chat with several servers goes "through the chat's server" by the first of them.
+        let server_uuid = if chat.multi { s.members(chat_id)?.into_iter().find(|m| !m.removed).map(|m| m.uuid) } else { chat.server_uuid };
+        Ok((row, chat.settings.settings, server_uuid, text, target))
     })
     .await?;
     if text.trim().is_empty() {
@@ -908,6 +1019,16 @@ async fn finish_failed(generation: u64, chat_id: i64, user_seq: i64, failure: Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_empty_or_thinking_only_reply_is_no_answer() {
+        let turn = |blocks: Vec<canon::Block>| Turn { role: Role::Assistant, blocks };
+        assert!(!has_answer(&turn(vec![])));
+        assert!(!has_answer(&turn(vec![canon::Block::Text { text: " \n".into() }])));
+        assert!(!has_answer(&turn(vec![canon::Block::Reasoning { text: "hmm".into() }])));
+        assert!(has_answer(&turn(vec![canon::Block::Text { text: "Done.".into() }])));
+        assert!(has_answer(&turn(vec![canon::Block::ToolCall { id: "a".into(), name: "read_file".into(), input: json!({}) }])));
+    }
 
     #[test]
     fn server_text_in_a_transcript_cant_pass_for_the_user() {
@@ -1031,6 +1152,49 @@ mod tests {
         let e = send_within(Duration::from_millis(300), &client, reqwest::Method::GET, &format!("{base}/models"), &[], None).await.unwrap_err();
         assert!(e.starts_with("[AI] TIMEOUT"), "{e}");
         silent.abort();
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_goes_silent_ends_after_two_minutes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (done, held) = tokio::sync::oneshot::channel::<()>();
+        // Starts a streamed reply, sends one piece of it, and then nothing,
+        // with the connection still open.
+        let server = tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut got: Vec<u8> = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = conn.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+            }
+            let piece = "event: ping\ndata: {\"type\":\"ping\"}\n\n";
+            let head = format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n{:x}\r\n{piece}\r\n", piece.len());
+            conn.write_all(head.as_bytes()).await.unwrap();
+            let _ = held.await;
+            drop(conn);
+        });
+        let client = net::client(&base, &Via::Direct).unwrap();
+        let resp = client.get(format!("{base}/messages")).send().await.unwrap();
+        // From here the clock moves on whenever everything waits.
+        tokio::time::pause();
+        let (_keep, never) = tokio::sync::watch::channel(false);
+        let started = tokio::time::Instant::now();
+        let out = tokio::time::timeout(Duration::from_secs(600), stream(resp, Kind::Anthropic, never, &mut |_: AiEvent| {})).await;
+        match out {
+            Ok(Err(Fail::Provider(e, _))) => assert!(e.to_user().contains("sent nothing for 2 minutes"), "{}", e.to_user()),
+            Ok(Err(Fail::Stopped(_))) => panic!("stopped"),
+            Ok(Ok(_)) => panic!("the reply ended"),
+            Err(_) => panic!("still waiting after 10 minutes"),
+        }
+        assert!(started.elapsed() >= IDLE && started.elapsed() < IDLE + Duration::from_secs(1));
+        let _ = done.send(());
+        server.abort();
     }
 
     #[tokio::test]

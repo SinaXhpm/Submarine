@@ -23,8 +23,8 @@ import { readUseSshAgent } from '../util/sshAgent';
 import { readSendKeepalives } from '../util/sessionKeep';
 import { IS_MOBILE, IS_ANDROID, IS_IOS, IS_MAC } from '../util/platform';
 import {
-  TERMINAL_SHORTCUTS, comboOf, isWebviewEditKey, leftToWebview, matchShortcut, reachesTerminal, shortcutFor,
-  type ShortcutAction,
+  TERMINAL_SHORTCUTS, comboOf, isWebviewEditKey, leftToWebview, matchClick, matchShortcut, reachesTerminal,
+  shortcutFor, type Combo, type ShortcutAction,
 } from '../util/shortcuts';
 import { lastInputWasTouch } from '../util/lastInput';
 import { allText, cellCount, isBefore, ordered, wordAt, type Cell, type CellRange } from '../util/touchSelect';
@@ -34,6 +34,8 @@ import { parseOsc1337, parseOsc7, type ShellFolder } from '../util/shellFolder';
 import { titleReporter, type TitleReporter } from '../util/terminalTitle';
 import { tn, useT } from '../i18n';
 import { readClipboardText, copyText } from '../util/clipboard';
+import { copyFromServer, osc52Copies, parseOsc52, readServerCopy, takeServerCopyHint } from '../util/osc52';
+import { exportTerminal, holdTerminalOutput, isLeaving, markLeaving, releaseTerminalOutput, takeArrival, type TermSnapshot } from '../util/detach';
 
 // Does the recent remote OUTPUT look like a no-echo password / passphrase
 // prompt? Used to skip command-history capture so typed secrets (sudo, su,
@@ -132,6 +134,31 @@ const WALL_TILE_CLOSED = 'submarine-wall-tile-closed';
 // would keep the connection up. Not when a newer view has the terminal by then:
 // a server tab closed and opened again has the same first terminal.
 const shellViews = new Map<string, object>();
+// What xterm-addon-serialize leaves out of a terminal's state, for a move to
+// another window: the scroll region, the mouse report format and a hidden
+// cursor, which full-screen programs set. From xterm's private fields; when
+// they aren't there, the program puts things right at its next full redraw.
+const MOUSE_ENCODINGS: Record<string, string> = { SGR: '1006', SGR_PIXELS: '1016' };
+const unserializedModes = (term: Terminal): string => {
+  try {
+    const core = (term as any)._core;
+    let out = '';
+    const top = core?.buffers?.active?.scrollTop;
+    const bottom = core?.buffers?.active?.scrollBottom;
+    if (typeof top === 'number' && typeof bottom === 'number' && (top !== 0 || bottom !== term.rows - 1)) {
+      // Setting the region moves the cursor home: it goes back after.
+      const cursor = term.buffer.active;
+      const row = cursor.cursorY + 1 - (term.modes.originMode ? top : 0);
+      out += `\x1b[${top + 1};${bottom + 1}r\x1b[${row};${Math.min(cursor.cursorX, term.cols - 1) + 1}H`;
+    }
+    const encoding = MOUSE_ENCODINGS[String(core?.coreMouseService?.activeEncoding)];
+    if (encoding) out += `\x1b[?${encoding}h`;
+    if (core?.coreService?.isCursorHidden) out += '\x1b[?25l';
+    return out;
+  } catch {
+    return '';
+  }
+};
 // How long a terminal's size must hold before its PTY gets it. A layout
 // change passes through sizes for a few frames: the narrow and the wide
 // layout swap at 640 px (the terminal is 2 columns wide for a frame) and
@@ -143,6 +170,8 @@ const PTY_SIZE_SETTLE_MS = 150;
 // output comes in. The backend hands it no more than it draws (Outflow in
 // ssh_manager.rs), so a flood waits there, bounded, not in this page.
 const DRAWN_REPORT_MS = 50;
+// How long a hint toast stays: long enough to read a sentence.
+const HINT_TOAST_MS = 8000;
 // The end of the output that the password-prompt check looks at.
 const PROMPT_TAIL = 2048;
 // xterm parses a write in one go and only looks at the clock (12 ms, then the
@@ -251,6 +280,7 @@ const TerminalView = ({
   serverUuid,
   attachOnly = false,
   telnet = false,
+  localShell,
   ownLogin = false,
   quickAuth = null,
   onFolder,
@@ -309,6 +339,10 @@ const TerminalView = ({
   /// made (`telnet_open_terminal`) instead of a shell over SSH. The rest —
   /// keys, sizes, the saved-password button — works the same.
   telnet?: boolean;
+  /// A shell on this computer (#442): its id from `local_shells`. It opens
+  /// with `local_open_terminal` instead of a shell over SSH; the rest works
+  /// the same.
+  localShell?: string;
   /// Bumped by the parent SessionView on every successful reconnect.
   /// When the value changes we re-open a fresh PTY against the new SSH
   /// handle WITHOUT disposing xterm — the user keeps their scroll-back
@@ -352,7 +386,16 @@ const TerminalView = ({
   // (`ownLogin`), `<tab>::term-<terminal>`, which the backend takes as the
   // tab's for what was typed there (a password asked for, a host key).
   const ownConn = `${sessionId}::term-${terminalId}`;
-  const shellConnRef = useRef(sessionId);
+  // Came from another window (util/detach): what it showed there, and its
+  // shell, which is open already.
+  const [arrival] = useState(() => (attachOnly ? undefined : takeArrival<TermSnapshot>(terminalId)));
+  const shellConnRef = useRef(arrival?.ownConn ?? sessionId);
+  // A shell is being opened (or opened again): the terminal can't move to
+  // another window meanwhile. The input hold of that opening (holdInput).
+  const openingRef = useRef<object | null>(null);
+  // Handed over to another window: what still comes here is for the view
+  // there (the backend sends a held terminal's output to every window).
+  const frozenRef = useRef(false);
   // Ends the wait of this terminal's own login while it is in progress.
   const cancelOwnRef = useRef<(() => void) | null>(null);
   // Logs in on this terminal's own connection; resolves to the session to
@@ -670,6 +713,18 @@ const TerminalView = ({
     return false;
   };
 
+  // Keys wait while the shell opens (holdTerminalInput), and the terminal
+  // can't move to another window meanwhile (openingRef).
+  const holdInput = () => {
+    const release = holdTerminalInput(terminalId);
+    const hold = {};
+    openingRef.current = hold;
+    return (opened: boolean) => {
+      if (openingRef.current === hold) openingRef.current = null;
+      release(opened);
+    };
+  };
+
   // Reconnect handler: when the parent bumps connectionEpoch we re-open
   // the PTY against the new SSH handle and write a divider line into the
   // existing xterm so the user can scroll up to see everything they did
@@ -699,7 +754,7 @@ const TerminalView = ({
     // already did it and this instance just needs to keep reading
     // events off the same terminal_id.
     if (attachOnly) return;
-    const releaseInput = holdTerminalInput(terminalId);
+    const releaseInput = holdInput();
     releaseInputRef.current = releaseInput;
     // As on the first open: the backend only takes resizes once the shell is
     // up, so a resize that landed while it was starting again (the window
@@ -727,7 +782,15 @@ const TerminalView = ({
       setTimeout(() => { if (!disabledRef.current && xtermRef.current === term) term.writeln(`\x1b[31m${text}\x1b[0m`); }, 500);
     };
     const ce = containerExecRef.current;
-    if (telnet) {
+    if (localShell) {
+      invoke('local_open_terminal', {
+        shellId: localShell,
+        terminalId,
+        cols: term.cols || 80,
+        rows: term.rows || 24,
+        sessionLog: logRequest(),
+      }).then(syncSize, e => failed(e, t('Reconnect failed: {error}', { error: String(e) })));
+    } else if (telnet) {
       invoke('telnet_open_terminal', {
         sessionId,
         terminalId,
@@ -807,7 +870,7 @@ const TerminalView = ({
   // Not said for a connection that dropped: the banner and the badge do that.
   useEffect(() => {
     const off = listen(`terminal-closed-${terminalId}`, (e: any) => {
-      if (!e.payload?.shell_ended) return;
+      if (!e.payload?.shell_ended || frozenRef.current) return;
       shellEndedRef.current = true;
       xtermRef.current?.write("\r\n\x1b[33m" + t("── this shell has ended; + opens a new terminal ──") + "\x1b[0m\r\n");
     });
@@ -939,12 +1002,13 @@ const TerminalView = ({
   // keeps the component self-contained without a global toast provider.
   // The colour scheme's background also fills the padding around xterm.
   const [termBg, setTermBg] = useState(() => readScheme().theme.background ?? '#09090b');
-  const [toast, setToast] = useState<{ msg: string; tone: "ok" | "err" } | null>(null);
+  // A toast given its own time (a hint to read) wraps instead of being cut.
+  const [toast, setToast] = useState<{ msg: string; tone: "ok" | "err" | "info"; long: boolean } | null>(null);
   const toastTimerRef = useRef<number | null>(null);
-  const notify = (msg: string, tone: "ok" | "err" = "ok") => {
-    setToast({ msg, tone });
+  const notify = (msg: string, tone: "ok" | "err" | "info" = "ok", ms?: number) => {
+    setToast({ msg, tone, long: ms !== undefined });
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => setToast(null), 1400);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), ms ?? 1400);
   };
 
   // A long press on a touch screen (see longPress): on text it selects the
@@ -1135,6 +1199,19 @@ const TerminalView = ({
     };
     term.parser.registerOscHandler(7, (data) => { folder(parseOsc7(data)); return true; });
     term.parser.registerOscHandler(1337, (data) => folder(parseOsc1337(data)));
+    // Text a program copied (OSC 52), when Settings lets programs copy (off
+    // unless turned on), and only from the terminal in use: one out of sight
+    // doesn't change the clipboard. A read gets no answer. While Settings
+    // doesn't let programs copy, the first copy on this device says where to
+    // allow it (not on an iPhone or iPad, which have no such setting).
+    term.parser.registerOscHandler(52, (data) => {
+      if (!document.hasFocus() || document.activeElement !== term.textarea) return true;
+      if (readServerCopy()) copyFromServer(parseOsc52(data));
+      else if (!IS_IOS && osc52Copies(data) && takeServerCopyHint()) {
+        notify(t("A program on the server tried to copy to the clipboard. You can allow it in Settings, under Terminal configuration."), 'info', HINT_TOAST_MS);
+      }
+      return true;
+    });
     // The title a program sets itself (OSC 0/2, #391): xterm reads the
     // sequence; the parent shows the title on the tabs.
     const titles = titleReporter((title) => onTitleRef.current?.(terminalId, title));
@@ -1240,9 +1317,20 @@ const TerminalView = ({
 
     // Its shell is this view's (shellViews).
     if (!attachOnly) shellViews.set(terminalId, viewRef.current);
+    // Came from another window: its shell is open already, and it starts
+    // with what it showed there, at the size it had there (the fit below
+    // gives it this window's).
+    if (arrival) {
+      openedRef.current = true;
+      shellEndedRef.current = arrival.shellEnded;
+      recentOutputRef.current = arrival.recent;
+      markLeaving([terminalId], false);
+      if (arrival.cols > 0 && arrival.rows > 0) term.resize(arrival.cols, arrival.rows);
+      term.write(arrival.data);
+    }
     // Keys are taken from now on, the shell comes a little later.
     if (!openedRef.current && !attachOnly && !releaseInputRef.current) {
-      releaseInputRef.current = holdTerminalInput(terminalId);
+      releaseInputRef.current = holdInput();
     }
 
     const openTimer = window.setTimeout(() => {
@@ -1274,7 +1362,18 @@ const TerminalView = ({
           resendPtySize(terminalId, term.cols, term.rows);
           return true;
         };
-        if (telnet) {
+        if (localShell) {
+          invoke('local_open_terminal', {
+            shellId: localShell,
+            terminalId,
+            cols: term.cols || 80,
+            rows: term.rows || 24,
+            sessionLog: logRequest(),
+          }).then(syncSize, e => {
+            releaseInput(false);
+            term.writeln(`\x1b[31m${t('Failed to open terminal: {error}', { error: String(e) })}\x1b[0m`);
+          });
+        } else if (telnet) {
           invoke('telnet_open_terminal', {
             sessionId,
             terminalId,
@@ -1467,6 +1566,16 @@ const TerminalView = ({
     // they're broadcast and recorded exactly like typed input.
     inputRef.current = handleData;
     const onDataDisposable = term.onData(handleData);
+    // Mouse reports in the old form (a program that turned on 9 or 1000
+    // without 1006) come from xterm here, not through onData: one character
+    // per byte, past 127 from column 96 on. They go out as those bytes, not
+    // as UTF-8. Like the other reports they're for this program alone: no
+    // broadcast, no history, and none while the old program's modes are
+    // still on after a reconnect.
+    const onBinaryDisposable = term.onBinary((data) => {
+      if (disabledRef.current || staleModesRef.current) return;
+      writeTerminal(terminalId, Array.from(data, (c) => c.charCodeAt(0) & 0xff));
+    });
 
     // With a modifier on, the first letter of a composition is the key it
     // combines with, so it doesn't wait for the word to end.
@@ -1694,9 +1803,10 @@ const TerminalView = ({
       }
       if (toast) notify(t('Pasted'));
     };
-    // The clipboard's text comes from util/clipboard: on Linux and Android the
-    // backend reads it, since WebKitGTK refuses the page's own read (#89) and
-    // can crash on an empty clipboard, and Android's WebView refuses it outright.
+    // The clipboard's text comes from util/clipboard: on Windows, Linux and
+    // Android the backend reads it, since WebView2 asks the user to allow the
+    // page's own read (and a Block stays), WebKitGTK refuses it (#89) and can
+    // crash on an empty clipboard, and Android's WebView refuses it outright.
     const pasteClipboard = async (toast: boolean) => {
       if (disabledRef.current) return;
       let text = '';
@@ -2238,7 +2348,13 @@ const TerminalView = ({
         return undefined;
       }
       if (leftToWebview(action, combo)) return true;
-      const first = !ev.repeat;
+      if (!runAction(action, combo, !ev.repeat)) return true;
+      ev.preventDefault();
+      return false;
+    };
+    // An action, on its keys or its click. False when it leaves them to the
+    // terminal after all (copy, with nothing selected).
+    const runAction = (action: ShortcutAction, combo: Combo, first: boolean): boolean => {
       switch (action) {
         case 'closeTerminal':
           if (first) onCloseRef.current?.();
@@ -2270,7 +2386,7 @@ const TerminalView = ({
           // After a copy on such keys the selection goes, so the next press
           // reaches the program again.
           if (!selectedText().trim()) {
-            if (reachesTerminal(combo)) return true;
+            if (reachesTerminal(combo)) return false;
           } else if (first) {
             void copySelectionIfAny();
             if (reachesTerminal(combo)) term.clearSelection();
@@ -2281,8 +2397,40 @@ const TerminalView = ({
           if (first) void pasteClipboard(false);
           break;
       }
+      return true;
+    };
+    // A middle click set for one of these actions (none by default): on the
+    // terminal under the pointer, even one without the keyboard (a split's
+    // other pane). Taken in the capture phase, before xterm sends it to a
+    // program that takes the mouse (htop, vim) or, on Linux, pastes the
+    // selected text with it; the wheel button's own scrolling doesn't start,
+    // and the focus stays where it was. It acts on the button's release, as a
+    // browser's middle click does, and not at all when the pointer left the
+    // terminal before. Copy with nothing selected leaves the click to the
+    // terminal, as it does its keys.
+    let clickTaken = false;
+    const clickAction = (ev: MouseEvent): ShortcutAction | null => {
+      const action = matchClick(ev, TERMINAL_SHORTCUTS);
+      return action === 'copy' && !selectedText().trim() ? null : action;
+    };
+    const onMiddleDown = (ev: MouseEvent) => {
+      clickTaken = ev.button === 1 && !!clickAction(ev);
+      if (!clickTaken) return;
       ev.preventDefault();
-      return false;
+      ev.stopPropagation();
+    };
+    const onMiddleUp = (ev: MouseEvent) => {
+      if (ev.button !== 1 || !clickTaken) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+    };
+    const onMiddleClick = (ev: MouseEvent) => {
+      if (ev.button !== 1 || !clickTaken) return;
+      clickTaken = false;
+      ev.preventDefault();
+      ev.stopPropagation();
+      const action = clickAction(ev);
+      if (action) runAction(action, { ctrl: ev.ctrlKey, alt: ev.altKey, shift: ev.shiftKey, meta: ev.metaKey, key: 'Middle' }, true);
     };
     term.attachCustomKeyEventHandler((ev) => {
       // A held key's repeats (see noKeySinceFocus).
@@ -2322,6 +2470,9 @@ const TerminalView = ({
     // on (htop, vim) those send the click to the program and stop it there.
     // The new-terminal click goes first, so it can keep the copy out.
     terminalRef.current.addEventListener('mousedown', onNewTerminalClick, true);
+    terminalRef.current.addEventListener('mousedown', onMiddleDown, true);
+    terminalRef.current.addEventListener('mouseup', onMiddleUp, true);
+    terminalRef.current.addEventListener('auxclick', onMiddleClick, true);
     terminalRef.current.addEventListener('mousedown', onMouseDown, true);
     document.addEventListener('mouseup', onDocMouseUp, true);
     window.addEventListener('blur', onWindowBlur);
@@ -2431,6 +2582,7 @@ const TerminalView = ({
 
     // Handle Output with proper async cleanup for StrictMode
     const unlistenPromise = listen(`terminal-output-${terminalId}`, (event: any) => {
+      if (frozenRef.current) return;
       // The backend now coalesces output and sends it base64-encoded (was a raw
       // JSON byte array — ~4x larger and one event per SSH packet, which flooded
       // this main-thread handler and froze the tab on big output). Decode back
@@ -2453,6 +2605,55 @@ const TerminalView = ({
         recentOutputRef.current = combined.length > 512 ? combined.slice(-512) : combined;
         showPasswordButton(looksLikePasswordPrompt(recentOutputRef.current));
       } catch { /* decode hiccup on a split multibyte chunk — ignore */ }
+    });
+    // What was held for it while it moved comes once it listens here.
+    if (arrival) void unlistenPromise.then(() => releaseTerminalOutput(terminalId));
+
+    // Moving to another window (util/detach): the backend holds the output
+    // from here on, this view draws what came before, then hands over its
+    // screen and stops; back here (thaw) when the move breaks off.
+    const unexport = attachOnly ? () => {} : exportTerminal(terminalId, {
+      blocked: () => (openingRef.current || cancelOwnRef.current || !openedRef.current
+        ? t('This terminal is still opening.')
+        : null),
+      freeze: async () => {
+        await holdTerminalOutput(terminalId);
+        frozenRef.current = true;
+        try {
+          await new Promise<void>((resolve) => term.write('', resolve));
+          // What it drew is told now: the backend waits for that.
+          window.clearTimeout(drawnTimer);
+          drawnTimer = 0;
+          if (drawnBytes) invoke('terminal_drawn', { terminalId, bytes: drawnBytes }).catch(() => {});
+          drawnBytes = 0;
+          const { SerializeAddon } = await import('xterm-addon-serialize');
+          const serializer = new SerializeAddon();
+          term.loadAddon(serializer);
+          let data: string;
+          try {
+            data = serializer.serialize() + unserializedModes(term);
+          } finally {
+            serializer.dispose();
+          }
+          return {
+            data,
+            cols: term.cols,
+            rows: term.rows,
+            shellEnded: shellEndedRef.current,
+            ownConn: shellConnRef.current === ownConn ? ownConn : null,
+            recent: recentOutputRef.current,
+          };
+        } catch (e) {
+          frozenRef.current = false;
+          await releaseTerminalOutput(terminalId);
+          throw e;
+        }
+      },
+      thaw: async () => {
+        frozenRef.current = false;
+        markLeaving([terminalId], false);
+        await releaseTerminalOutput(terminalId);
+      },
     });
 
     // Coalesce resize bursts via rAF, and skip the refit on hidden tabs
@@ -2586,6 +2787,7 @@ const TerminalView = ({
       window.removeEventListener('submarine-settings-changed', handleSettingsChange);
       resizeObserver.disconnect();
       onDataDisposable.dispose();
+      onBinaryDisposable.dispose();
       titleDisposable.dispose();
       titlesRef.current = null;
       if (titles.dispose()) onTitleRef.current?.(terminalId, "");
@@ -2609,6 +2811,9 @@ const TerminalView = ({
       window.clearTimeout(drawnTimer);
       if (container) {
         container.removeEventListener('mousedown', onNewTerminalClick, true);
+        container.removeEventListener('mousedown', onMiddleDown, true);
+        container.removeEventListener('mouseup', onMiddleUp, true);
+        container.removeEventListener('auxclick', onMiddleClick, true);
         container.removeEventListener('mousedown', onMouseDown, true);
         container.removeEventListener('pointerdown', onPointerDown, true);
         container.removeEventListener('contextmenu', onContextMenu, true);
@@ -2639,13 +2844,20 @@ const TerminalView = ({
       // Attach-only viewers unmount without closing so the primary
       // xterm (in the session tab) keeps working.
       if (!attachOnly) {
+        unexport();
+        // Gone to another window (util/detach): its shell and its own login
+        // go on there.
+        const moved = isLeaving(terminalId);
+        if (moved) markLeaving([terminalId], false);
         // Keys kept for a shell still opening go nowhere: it opens for no
         // one, and what they do there would go unseen. That shell is closed
         // once it's open (keepShell): the close below comes too early for it.
         releaseInputRef.current?.(false);
         if (shellViews.get(terminalId) === viewRef.current) shellViews.delete(terminalId);
-        invoke('close_terminal', { terminalId }).catch(console.error);
-        closeOwn();
+        if (!moved) {
+          invoke('close_terminal', { terminalId }).catch(console.error);
+          closeOwn();
+        }
         window.removeEventListener(WALL_TILE_CLOSED, onWallTileClosed);
         ptySizes.delete(terminalId);
       } else {
@@ -2683,7 +2895,7 @@ const TerminalView = ({
     // pane (between xterm and the system soft keyboard). On desktop the bar
     // isn't rendered at all, so the xterm child claims the full height as
     // before.
-    <div className="h-full w-full p-2 pr-2 pb-0 relative flex flex-col" style={{ background: termBg }}>
+    <div className="theme-dark h-full w-full p-2 pr-2 pb-0 relative flex flex-col" style={{ background: termBg }}>
       <div
         ref={terminalRef}
         className="flex-1 min-h-0 w-full overflow-hidden select-text"
@@ -2853,12 +3065,15 @@ const TerminalView = ({
           Pointer-events off so a stray hover never blocks selection /
           right-click. */}
       {toast && (
-        <div className="absolute bottom-3 right-3 z-20 max-w-[calc(100%-1.5rem)] pointer-events-none">
+        <div className={`absolute bottom-3 right-3 z-20 pointer-events-none ${toast.long ? 'max-w-[min(28rem,calc(100%-1.5rem))]' : 'max-w-[calc(100%-1.5rem)]'}`}>
           <span
-            className={`block truncate px-2.5 py-1 rounded text-[11.5px] font-mono border ${
+            role={toast.long ? 'status' : undefined}
+            className={`block ${toast.long ? 'whitespace-normal leading-snug' : 'truncate'} px-2.5 py-1 rounded text-[11.5px] font-mono border ${
               toast.tone === 'err'
                 ? 'bg-rose-500/15 border-rose-500/30 text-rose-300'
-                : 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
+                : toast.tone === 'info'
+                  ? 'bg-zinc-900/95 border-white/10 text-zinc-200'
+                  : 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
             }`}
           >
             {toast.msg}
@@ -2900,13 +3115,13 @@ const TerminalView = ({
       {disabled && (
         <div className="absolute top-2 left-1/2 -translate-x-1/2 z-10 pointer-events-none">
           {reconnecting ? (
-            <span className="whitespace-nowrap px-2.5 py-1 rounded text-[11.5px] font-mono border bg-[#2c1f0b] border-amber-500/30 text-amber-200 shadow-lg flex items-center gap-1.5">
+            <span className="whitespace-nowrap px-2.5 py-1 rounded text-[11.5px] font-mono border bg-shade-2c1f0b border-amber-500/30 text-amber-200 shadow-lg flex items-center gap-1.5">
               <span className="w-1.5 h-1.5 rounded-full bg-amber-300 animate-pulse-brief" aria-hidden="true" />
               <span className="sm:hidden">{t('Reconnecting…')}</span>
               <span className="hidden sm:inline">{t('Reconnecting… buffer is read-only')}</span>
             </span>
           ) : (
-            <span className="whitespace-nowrap px-2.5 py-1 rounded text-[11.5px] font-mono border bg-[#2c1117] border-rose-500/30 text-rose-300 shadow-lg">
+            <span className="whitespace-nowrap px-2.5 py-1 rounded text-[11.5px] font-mono border bg-shade-2c1117 border-rose-500/30 text-rose-300 shadow-lg">
               <span className="sm:hidden">{t('Read-only')}</span>
               <span className="hidden sm:inline">{t('Disconnected — buffer is read-only')}</span>
             </span>

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, forwardRef, useImperativeHandle } from "react";
+import { useEffect, useMemo, useRef, useState, forwardRef, useImperativeHandle, type MutableRefObject } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { File as FileIcon, Download, Upload, AlertTriangle, Check, X, Ban, Folder, Rows, Columns, LayoutPanelTop, Shield, ShieldAlert, Trash2, GitCompare } from "lucide-react";
@@ -56,6 +56,12 @@ interface SftpWorkspaceProps {
   // The unlocked profile: with the server id it keys the panes' bookmarks
   // (util/sftpBookmarks). A server that isn't saved (Quick Connect) has none.
   profile?: string | null;
+  // The server's start folders (#463), on this computer and on the server:
+  // where each side opens the first time in its tab. `opened`, the tab's, says
+  // which sides have: one that comes back (another tool was open, the tab went
+  // to a window of its own) is where it was left.
+  start?: () => { local?: string; remote?: string };
+  opened?: MutableRefObject<OpenedSides>;
   // Follow (#245), the button in the SFTP panel's title bar: the folder the
   // active terminal's shell reported, where the remote pane goes. Null while
   // the shell hasn't said (the pane shows how to make it); undefined while
@@ -66,6 +72,9 @@ interface SftpWorkspaceProps {
   // owners' names). The mirror works over FTP too (mirror.rs, Files::Ftp).
   ftp?: boolean;
 }
+/** The sides of a tab's files that have listed a folder. */
+export type OpenedSides = { local?: boolean; remote?: boolean };
+
 // "split" is Local above Remote; the name predates "side" and stays because
 // it is what earlier versions saved.
 type FilesLayout = "tabs" | "split" | "side";
@@ -105,7 +114,7 @@ const DragGhost = forwardRef<DragGhostHandle>((_props, ref) => {
         pointerEvents: "none",
         zIndex: 10000,
       }}
-      className="bg-[#0c0c0e]/95 border border-indigo-500/40 rounded-lg px-3 py-1.5 text-[11px] font-mono text-zinc-100 shadow-2xl backdrop-blur-md flex items-center gap-2"
+      className="bg-shade-0c0c0e/95 border border-indigo-500/40 rounded-lg px-3 py-1.5 text-[11px] font-mono text-zinc-100 shadow-2xl backdrop-blur-md flex items-center gap-2"
     >
       {drag.entries.length === 1 && drag.entries[0].isDir
         ? <Folder size={12} className="text-indigo-300 shrink-0" />
@@ -288,7 +297,7 @@ function FollowSetup({ onCopy }: { onCopy: (line: string) => void }) {
   );
 }
 
-const SftpWorkspace = ({ sessionId, disabled = false, serverId = 0, mirrorsConfig = [], view = "files", profile, follow, ftp = false }: SftpWorkspaceProps) => {
+const SftpWorkspace = ({ sessionId, disabled = false, serverId = 0, mirrorsConfig = [], view = "files", profile, start, opened, follow, ftp = false }: SftpWorkspaceProps) => {
   const t = useT();
   // Mirror needs a saved server; without one the files always show.
   const shownView: SftpView = view === "mirror" && serverId ? "mirror" : "files";
@@ -460,8 +469,9 @@ const SftpWorkspace = ({ sessionId, disabled = false, serverId = 0, mirrorsConfi
   ) : null;
 
   // Persist the last directory each panel was in per (session, side) so the
-  // user lands on the same path next time they open this server. If the
-  // saved path no longer exists, FilePanel falls back to provider.homePath().
+  // user lands on the same path next time they open this server, unless its
+  // settings name a start folder. If the saved path no longer exists, FilePanel
+  // falls back to provider.homePath().
   const storageKey = `submarine-server-dirs:${profile}:${sessionId}`;
   const savedDirsRef = useRef<{ local?: string; remote?: string }>(
     (() => {
@@ -471,7 +481,15 @@ const SftpWorkspace = ({ sessionId, disabled = false, serverId = 0, mirrorsConfi
       } catch { return {}; }
     })()
   );
+  const [startDirs] = useState(() => {
+    const dirs = start?.();
+    return {
+      local: (!opened?.current.local && dirs?.local) || undefined,
+      remote: (!opened?.current.remote && dirs?.remote) || undefined,
+    };
+  });
   const saveDir = (side: "local" | "remote", path: string) => {
+    if (opened) opened.current[side] = true;
     savedDirsRef.current[side] = path;
     try { localStorage.setItem(storageKey, JSON.stringify(savedDirsRef.current)); }
     catch { /* quota or private-mode storage — ignore */ }
@@ -575,7 +593,7 @@ const SftpWorkspace = ({ sessionId, disabled = false, serverId = 0, mirrorsConfi
   }, []);
 
   return (
-    <div ref={rootRef} className="flex-1 flex flex-col h-full overflow-hidden bg-[#0a0a0c] relative">
+    <div ref={rootRef} className="flex-1 flex flex-col h-full overflow-hidden bg-shade-0a0a0c relative">
       {/* Files view — dual-pane browser. Stays mounted when Mirror is on top
           so directory state and selection don't reset across tab toggles.
           Both FilePanels are ALWAYS mounted (one is just CSS-hidden in
@@ -688,6 +706,7 @@ const SftpWorkspace = ({ sessionId, disabled = false, serverId = 0, mirrorsConfi
               sessionId={sessionId}
               disabled={disabled}
               onDragMove={handleDragMove}
+              startPath={startDirs.local}
               initialPath={savedDirsRef.current.local}
               onPathChange={(p) => saveDir("local", p)}
               getOppositeDir={() => remoteRef.current?.currentDir()}
@@ -711,6 +730,7 @@ const SftpWorkspace = ({ sessionId, disabled = false, serverId = 0, mirrorsConfi
               sessionId={sessionId}
               disabled={disabled}
               onDragMove={handleDragMove}
+              startPath={startDirs.remote}
               initialPath={savedDirsRef.current.remote}
               onPathChange={(p) => saveDir("remote", p)}
               getOppositeDir={() => localRef.current?.currentDir()}

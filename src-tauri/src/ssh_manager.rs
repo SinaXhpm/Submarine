@@ -288,14 +288,131 @@ pub struct PtySize {
 /// whole terminal tab until it was closed. Batching cuts the event count, and
 /// base64 (~1.33x) keeps each payload compact. Bytes are sent (not a decoded
 /// string) so xterm can buffer a multibyte sequence split across batches.
+///
+/// While the terminal's view moves to another window, the batch waits
+/// instead (Hold).
 pub fn emit_terminal_batch(app: &AppHandle, terminal_id: &str, buf: &mut Vec<u8>) {
     if buf.is_empty() {
         return;
     }
     use base64::Engine;
     let b64 = base64::engine::general_purpose::STANDARD.encode(&buf);
-    let _ = app.emit(&format!("terminal-output-{}", terminal_id), b64);
+    let mut holds = holds();
+    match holds.get_mut(terminal_id) {
+        Some(hold) => hold.keep(terminal_id, buf),
+        None => {
+            let _ = app.emit(&format!("terminal-output-{}", terminal_id), b64);
+        }
+    }
+    drop(holds);
     buf.clear();
+}
+
+/// `terminal-closed-{id}`, or kept for the view on its way (Hold).
+pub fn emit_terminal_closed(app: &AppHandle, terminal_id: &str, payload: serde_json::Value) {
+    let mut holds = holds();
+    match holds.get_mut(terminal_id) {
+        Some(hold) => hold.closed = Some(payload),
+        None => {
+            let _ = app.emit(&format!("terminal-closed-{terminal_id}"), payload);
+        }
+    }
+}
+
+/// A terminal whose view moves to another window (detach.rs): its output and
+/// its end wait here until the view is there (`release_terminal`), so none of
+/// it goes to the window it left or before the new one listens.
+struct Hold {
+    out: Vec<u8>,
+    /// Bytes cut (HOLD_MAX) and not told yet.
+    skipped: u64,
+    /// `terminal-closed`'s payload, when the terminal ended meanwhile.
+    closed: Option<serde_json::Value>,
+    /// Which hold this is: an expiry ends only its own.
+    generation: u64,
+}
+
+/// What a held terminal keeps; past it, the newest half, from a line start,
+/// with a note of what was skipped. A page that draws is handed no more than
+/// about IN_FLIGHT_MAX ahead of it (Outflow), so this is for one that didn't.
+const HOLD_MAX: usize = 8 << 20;
+/// A hold not released by then ends by itself: a move that broke off mustn't
+/// keep the terminal's output for good.
+pub(crate) const HOLD_EXPIRY: std::time::Duration = std::time::Duration::from_secs(15);
+
+fn holds() -> std::sync::MutexGuard<'static, HashMap<String, Hold>> {
+    static HOLDS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Hold>>> = std::sync::OnceLock::new();
+    HOLDS.get_or_init(Default::default).lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl Hold {
+    fn keep(&mut self, terminal_id: &str, bytes: &[u8]) {
+        self.out.extend_from_slice(bytes);
+        if self.out.len() <= HOLD_MAX {
+            return;
+        }
+        let cut = self.out.len() - HOLD_MAX / 2;
+        let cut = self.out[cut..].iter().position(|&b| b == b'\n').map_or(cut, |i| cut + i + 1);
+        self.out.drain(..cut);
+        self.skipped += cut as u64;
+        // Handed to the page, as far as the pump knows, and never to be
+        // drawn: counted as drawn, or the pump would wait for them.
+        page_drew(terminal_id, cut as u64);
+    }
+}
+
+/// Hold a terminal's output and end (Hold), and tell its page so:
+/// `terminal-fence-{id}` with the hold's generation (returned), after all the
+/// output sent before. A hold not released within HOLD_EXPIRY ends by itself.
+pub fn hold_terminal(app: &AppHandle, terminal_id: &str) -> u64 {
+    static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let generation = GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    {
+        let mut holds = holds();
+        let hold = holds.entry(terminal_id.to_string()).or_insert_with(|| Hold { out: Vec::new(), skipped: 0, closed: None, generation });
+        hold.generation = generation;
+        let _ = app.emit(&format!("terminal-fence-{terminal_id}"), generation);
+    }
+    let app = app.clone();
+    let terminal_id = terminal_id.to_string();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(HOLD_EXPIRY).await;
+        end_hold(&app, &terminal_id, Some(generation));
+    });
+    generation
+}
+
+/// A held terminal's output, then its end, go out in order to whichever page
+/// listens now. False when it wasn't held.
+pub fn release_terminal(app: &AppHandle, terminal_id: &str) -> bool {
+    end_hold(app, terminal_id, None)
+}
+
+fn end_hold(app: &AppHandle, terminal_id: &str, generation: Option<u64>) -> bool {
+    let mut holds = holds();
+    if let Some(generation) = generation {
+        if holds.get(terminal_id).is_none_or(|hold| hold.generation != generation) {
+            return false;
+        }
+    }
+    let Some(hold) = holds.remove(terminal_id) else {
+        return false;
+    };
+    use base64::Engine;
+    let emit = |bytes: &[u8]| {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+        let _ = app.emit(&format!("terminal-output-{terminal_id}"), b64);
+    };
+    if hold.skipped > 0 {
+        emit(skipped_note(hold.skipped).as_bytes());
+    }
+    for part in hold.out.chunks(PART_MAX) {
+        emit(part);
+    }
+    if let Some(payload) = hold.closed {
+        let _ = app.emit(&format!("terminal-closed-{terminal_id}"), payload);
+    }
+    true
 }
 
 /// What a terminal's page has drawn of the output handed to it (the page
@@ -720,7 +837,7 @@ pub async fn run_pty_pump(
     let page = page_start(&terminal_id);
     let shell_ended = pty_pump(channel, log, rx, resize_rx, Arc::clone(&page), |buf| emit_terminal_batch(&app, &terminal_id, buf)).await;
     page_end(&terminal_id, &page);
-    let _ = app.emit(&format!("terminal-closed-{}", terminal_id), serde_json::json!({ "shell_ended": shell_ended }));
+    emit_terminal_closed(&app, &terminal_id, serde_json::json!({ "shell_ended": shell_ended }));
 }
 
 /// The pump behind `run_pty_pump`, with the output sink abstracted (`flush`

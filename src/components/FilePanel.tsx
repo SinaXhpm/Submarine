@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useLayoutEffect, useMemo, useRef, useImperativeHandle, forwardRef } from "react";
-import { createPortal } from "react-dom";
+import { createPortal, flushSync } from "react-dom";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { invoke } from "@tauri-apps/api/core";
 import {
   Folder, File, ArrowUp, RefreshCw, Trash2, Edit3, Shield,
@@ -16,11 +17,16 @@ import {
 import { localDir, localJoin, pathCrumbs } from "../fs/localPath";
 import { COMPARE_LABEL, CompareMark, compareListings } from "../fs/compare";
 import { useConfirm, useOverwritePrompt, OverwriteChoice } from "../ui/confirm";
+import { useBackdropClose } from "../ui/backdrop";
 import { IS_ANDROID, IS_IOS, IS_MOBILE, IS_WINDOWS } from "../util/platform";
+import { FILE_SHORTCUTS, matchClick, matchShortcut } from "../util/shortcuts";
 import { nameFilterMatcher } from "../util/nameFilter";
 import { BOOKMARKS_MAX, readBookmarks, writeBookmarks } from "../util/sftpBookmarks";
+import { minWidthOf, roomForNames, useWidths, writeWidth, type FileColumn } from "../util/fileColumns";
+import { expandHome } from "../util/startFolders";
 import { t, tk, tn, tx, useLanguage, useT } from "../i18n";
 import { copyText as copyToClipboard } from "../util/clipboard";
+import { markBusy } from "../util/detach";
 
 // Batch overwrite state shared across items in a single download/upload run.
 // Once the user picks "Overwrite all", "Skip all" or Cancel the kind is sticky
@@ -145,7 +151,8 @@ const headerFitIndex = (inner: number) => HEADER_FITS.findIndex((s) => inner >= 
 // the end of the row instead of opening a gap between a name and its size.
 // When a pane can't fit a column beside a NAME_MIN name, the columns give way
 // from the end (owner, rights, changed, then size), and what they showed moves
-// to a line under the name.
+// to a line under the name. A width the user set by dragging a heading's edge
+// (util/fileColumns) takes the place of a column's own.
 type MetaColumn = "size" | "modified" | "permissions" | "owner";
 type ColumnWidths = Record<MetaColumn, number>;
 const REMOTE_COLUMNS: MetaColumn[] = ["size", "modified", "permissions", "owner"];
@@ -180,11 +187,11 @@ const MENU_WIDTH = 16;  // a row's options button
 const COLUMN_GAP = 6;   // gap-1.5
 const LIST_INSET = 30;  // the list's padding, and a row's border and padding
 
-// How many of `columns` fit beside a NAME_MIN name in a list `width` px wide.
-// Selection mode's boxes come out of the name's room, not a column's, so
-// starting a selection never moves a column under the names.
-const columnsThatFit = (width: number, columns: MetaColumn[], widths: ColumnWidths) => {
-  let need = LIST_INSET + NAME_MIN + COLUMN_GAP + MENU_WIDTH;
+// How many of `columns` fit beside a name column of `names` px in a list
+// `width` px wide. Selection mode's boxes come out of the name's room, not a
+// column's, so starting a selection never moves a column under the names.
+const columnsThatFit = (width: number, columns: MetaColumn[], widths: ColumnWidths, names: number) => {
+  let need = LIST_INSET + names + COLUMN_GAP + MENU_WIDTH;
   let fit = 0;
   for (const column of columns) {
     need += COLUMN_GAP + widths[column];
@@ -227,6 +234,19 @@ const measureColumns = (family: string): ColumnWidths => {
     widths[column] = Math.ceil(Math.max(value, heading)) + 2 + COLUMN_LEAD[column];
   }
   return widths;
+};
+
+// The heading and the rows share their columns through a property on the list,
+// so dragging a column's edge redraws none of the rows. While one is dragged
+// the list also sets the other two, and the browser leaves the rows out of
+// sight alone: with 2,000 files, laying them all out took a fifth of a second
+// for every step of the pointer.
+const GRID_COLUMNS: React.CSSProperties = { gridTemplateColumns: "var(--fs-columns)" };
+const ROW_STYLE: React.CSSProperties = { ...GRID_COLUMNS, ...({ contentVisibility: "var(--fs-skip)", containIntrinsicHeight: "var(--fs-row)" } as object) };
+const contentHeight = (row: Element | null | undefined) => {
+  if (!row) return 0;
+  const style = getComputedStyle(row);
+  return row.getBoundingClientRect().height - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom) - parseFloat(style.borderTopWidth) - parseFloat(style.borderBottomWidth);
 };
 
 // Typed letters within this many ms of each other make one name to jump to.
@@ -278,10 +298,15 @@ export interface FilePanelProps {
    * icon), which says how much such a control should spell out at this width.
    */
   headerExtra?: React.ReactNode;
+  /// A pane on its own, with no other pane to send to (a WSL tab's files,
+  /// #442): no Upload. Its folder opens in the system's file manager instead.
+  standalone?: boolean;
   /** A line of its own under the header's buttons (remote: why sudo failed). */
   headerNote?: React.ReactNode;
   /** File operations in this pane run as root — tint the header so it's unmistakable. */
   rootMode?: boolean;
+  /** The folder to open first, from the server's settings (#463). One that can't be listed is said, and `initialPath` comes next. */
+  startPath?: string;
   /** Where this pane keeps its bookmarked folders (util/sftpBookmarks). None: no bookmarks (a server that isn't saved). */
   bookmarksKey?: string;
   /** Why archive and extract can't run in this pane right now (remote: sudo root mode). None: they can. */
@@ -329,9 +354,11 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
   onDragMove,
   onTransferred,
   initialPath,
+  startPath,
   onPathChange,
   getOppositeDir,
   headerExtra,
+  standalone = false,
   headerNote,
   rootMode = false,
   bookmarksKey,
@@ -409,6 +436,7 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
   // "archive": v1 is the name without its extension, v2 the format, `items`
   // what was selected when the dialog opened.
   const [modal, setModal] = useState<{ type: "rename" | "mkdir" | "properties" | "move" | "move-bulk" | "archive"; entry?: FileEntry; items?: FileEntry[]; v1?: string; v2?: string; orig?: { mode: number; uid?: number } } | null>(null);
+  const modalBackdrop = useBackdropClose(() => setModal(null));
   const [notification, setNotification] = useState<{ msg: string; type: "info" | "success" | "error" } | null>(null);
   const notifyTimerRef = useRef<number | null>(null);
   const [jobs, setJobs] = useState<ArchiveJob[]>([]);
@@ -456,30 +484,88 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
   // once, for measuring names and columns.
   const listRef = useRef<HTMLDivElement | null>(null);
   const [listFont, setListFont] = useState("");
-  const [columnWidths, setColumnWidths] = useState(COLUMN_FALLBACK);
+  const [ownWidths, setOwnWidths] = useState(COLUMN_FALLBACK);
   const [columnsFit, setColumnsFit] = useState(3);
   const metaColumns = provider.id === "remote" ? REMOTE_COLUMNS : LOCAL_COLUMNS;
+  // What the user set by dragging a heading's edge, and the one being dragged
+  // now (kept when it is let go).
+  const keptWidths = useWidths(provider.id);
+  const [dragged, setDragged] = useState<{ column: FileColumn; width: number; row: number } | null>(null);
+  const setWidths = useMemo(() => (dragged ? { ...keptWidths, [dragged.column]: dragged.width } : keptWidths), [keptWidths, dragged]);
+  const columnWidths = useMemo<ColumnWidths>(() => {
+    const widths = { ...ownWidths };
+    for (const c of metaColumns) widths[c] = setWidths[c] ?? ownWidths[c];
+    return widths;
+  }, [ownWidths, setWidths, metaColumns]);
+  const fitColumns = () => {
+    // 0 while the pane is hidden (the other tab): keep the last fit.
+    const width = dropTargetRef.current?.clientWidth ?? 0;
+    if (width <= 0) return;
+    setColumnsFit(columnsThatFit(width, metaColumns, columnWidths, roomForNames(setWidths.name, NAME_MIN, width)));
+  };
+  const fitColumnsRef = useRef(fitColumns);
+  fitColumnsRef.current = fitColumns;
   useLayoutEffect(() => {
     const scroller = dropTargetRef.current;
     const rows = listRef.current;
     if (!scroller || !rows) return;
     const style = getComputedStyle(rows);
     setListFont(`${style.fontWeight} ${style.fontSize} ${style.fontFamily}`);
-    const widths = measureColumns(style.fontFamily);
-    setColumnWidths(widths);
+    setOwnWidths(measureColumns(style.fontFamily));
     if (typeof ResizeObserver === "undefined") return;
-    const measure = () => {
-      // 0 while the pane is hidden (the other tab): keep the last fit.
-      const width = scroller.clientWidth;
-      if (width <= 0) return;
-      setColumnsFit(columnsThatFit(width, metaColumns, widths));
-    };
-    const observer = new ResizeObserver(measure);
+    const observer = new ResizeObserver(() => fitColumnsRef.current());
     observer.observe(scroller);
-    measure();
     return () => observer.disconnect();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+  useLayoutEffect(() => { fitColumnsRef.current(); }, [columnWidths, setWidths.name]);
+
+  // Drag the edge of a column's heading: the column follows the pointer and
+  // keeps the width it is let go at. Widening one may take the room of the
+  // columns after it, which then give way as in a narrower pane, but not its
+  // own: the edge would go from under the pointer.
+  const startColumnDrag = (e: React.PointerEvent<HTMLElement>, column: FileColumn) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const edge = e.currentTarget;
+    const cell = edge.parentElement as HTMLElement;
+    const list = dropTargetRef.current?.clientWidth ?? 0;
+    // From what's on screen: a name column set in a wider pane shows narrower.
+    const startWidth = cell.getBoundingClientRect().width;
+    const startX = e.clientX;
+    let room = list - LIST_INSET - MENU_WIDTH - COLUMN_GAP;
+    if (column !== "name") {
+      room -= roomForNames(setWidths.name, NAME_MIN, list) + COLUMN_GAP;
+      for (const before of metaColumns.slice(0, metaColumns.indexOf(column))) room -= columnWidths[before] + COLUMN_GAP;
+    }
+    const widest = Math.max(minWidthOf(column), room);
+    const row = contentHeight(listRef.current?.querySelector("[data-fs-row-path]"));
+    let width: number | null = null;
+    const move = (ev: PointerEvent) => {
+      // A click, or the first of a double-click, moves the pointer a little.
+      if (width === null && Math.abs(ev.clientX - startX) < 3) return;
+      width = Math.min(widest, Math.max(minWidthOf(column), Math.round(startWidth + ev.clientX - startX)));
+      setDragged({ column, width, row });
+    };
+    const end = (ev: PointerEvent) => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", end);
+      window.removeEventListener("pointercancel", end);
+      if (width !== null && ev.type === "pointerup") {
+        // As wide as it shows, which for the names can be less than the
+        // pointer asked for: the next drag starts where this one ended.
+        const asked = width;
+        flushSync(() => setDragged({ column, width: asked, row }));
+        writeWidth(provider.id, column, Math.min(asked, Math.ceil(cell.getBoundingClientRect().width)));
+      }
+      setDragged(null);
+    };
+    // Keeps the resize cursor while the pointer is off the thin edge.
+    edge.setPointerCapture(e.pointerId);
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", end);
+    window.addEventListener("pointercancel", end);
+  };
 
   // ---- helpers ----------------------------------------------------------------
 
@@ -554,6 +640,14 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
   // answer would land last and put the pane back in the folder just left.
   const listSeqRef = useRef(0);
 
+  // The path box shows the folder listed, but not over a path being typed in
+  // it (focused, and its text no longer the folder shown).
+  const syncPathBox = (path: string) => {
+    const box = pathInputRef.current;
+    if (box && document.activeElement === box && box.value !== currentPathRef.current) return;
+    setTempInput(path);
+  };
+
   // `reveal`: a row to select in the new folder if it is there (going up
   // selects the folder just left).
   // `fallback`: another path to list if this one can't be (see the path box).
@@ -569,7 +663,7 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
       setEntries(result.entries);
       setViaShell(!!result.viaShell);
       setCurrentPath(result.currentPath);
-      setTempInput(result.currentPath);
+      syncPathBox(result.currentPath);
       if (result.currentPath === currentPathRef.current) {
         // A refresh keeps the selection and the keyboard's row, less what
         // is gone. It ends a run of Shift ranges, whose base may be gone.
@@ -606,10 +700,11 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
     }
   };
 
-  // Initial load: try the caller-supplied `initialPath` first (the
-  // per-server-saved directory), and fall back to the provider's home if it
-  // no longer exists — that way a saved path being removed doesn't strand
-  // the user with an error screen.
+  // Initial load: the server's start folder when it has one, then the
+  // caller-supplied `initialPath` (the per-server-saved directory), and the
+  // provider's home if that no longer exists — that way a saved path being
+  // removed doesn't strand the user with an error screen. A start folder was
+  // typed by the user, so one that can't be opened is said.
   useEffect(() => {
     const seq = ++listSeqRef.current;
     (async () => {
@@ -619,21 +714,31 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
         setEntries(result.entries);
         setViaShell(!!result.viaShell);
         setCurrentPath(result.currentPath);
-        setTempInput(result.currentPath);
+        syncPathBox(result.currentPath);
         setSelected(new Set());
         setAnchor(null);
         setCursor(null);
         onPathChange?.(result.currentPath);
         pushRecent(result.currentPath);
       };
-      setLoading(true);
-      try {
+      const lastOrHome = async () => {
         if (initialPath) {
           try { await tryFetch(initialPath); return; }
           catch { /* fall through to home */ }
         }
         const home = await provider.homePath();
         await tryFetch(home);
+      };
+      setLoading(true);
+      try {
+        if (!startPath) { await lastOrHome(); return; }
+        // The local pane goes to the Desktop by itself; `~` is the home folder.
+        const home = () => (provider.id === "local" ? invoke<string>("local_home_dir") : provider.homePath());
+        try { await tryFetch(await expandHome(startPath, home)); }
+        catch (err) {
+          await lastOrHome();
+          if (seq === listSeqRef.current) notify(t("The start folder {path} can't be opened: {error}", { path: startPath, error: String(err) }), "error", 8000);
+        }
       } catch (err: any) {
         if (seq === listSeqRef.current) notify(t("Failed to load: {error}", { error: String(err) }), "error");
       } finally {
@@ -840,6 +945,9 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
   // Files and folders alike. A row that is part of the selection takes the
   // whole selection along; any other row goes alone.
   const handleRowMouseDown = (e: React.MouseEvent, entry: FileEntry) => {
+    // Copy path's click (see onRowAuxClick): the wheel button's own scrolling
+    // doesn't start.
+    if (e.button === 1 && matchClick(e.nativeEvent, FILE_SHORTCUTS)) e.preventDefault();
     if (disabled || e.button !== 0) return;
 
     const startX = e.clientX;
@@ -884,8 +992,8 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
   // full text from the backend.
   useEffect(() => {
     if (!sessionId) return;
-    let unlisten: (() => void) | null = null;
-    listen<{ status: string; message?: string }>(
+    // Unlistened through the promise: the panel can close before it settles.
+    const sub = listen<{ status: string; message?: string }>(
       `sftp-sync-status-${sessionId}`,
       (event) => {
         const { status, message } = event.payload || ({} as any);
@@ -895,14 +1003,15 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
           notify(message || t("Auto-sync failed"), "error");
         }
       },
-    ).then((u) => { unlisten = u; });
-    return () => { if (unlisten) unlisten(); };
+    );
+    return () => { sub.then((fn) => fn()); };
   }, [sessionId]);
 
   // ---- OS-level drag-drop into this pane --------------------------------------
   // Tauri 2 routes OS file drops through `tauri://drag-drop`; HTML5 drop events
-  // fire too but their `File.path` is empty inside Tauri. We listen globally and
-  // dispatch only when the cursor landed inside our root: anywhere in the
+  // fire too but their `File.path` is empty inside Tauri. We listen to this
+  // window's drops (a tab moved to a window of its own has its panes there)
+  // and dispatch only when the cursor landed inside our root: anywhere in the
   // pane, the selection bar over the list's end included.
   //
   // Only the remote pane takes OS drops (they're uploads). The local pane is
@@ -912,8 +1021,8 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
 
   useEffect(() => {
     if (!sessionId || provider.id !== "remote") return;
-    let unlisten: (() => void) | null = null;
-    listen<{ paths: string[]; position: { x: number; y: number } }>(
+    // Unlistened through the promise: the panel can close before it settles.
+    const sub = getCurrentWebviewWindow().listen<{ paths: string[]; position: { x: number; y: number } }>(
       "tauri://drag-drop",
       async (event) => {
         const { paths, position } = event.payload || ({} as any);
@@ -929,34 +1038,41 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
         const batch: OverwriteBatch = { kind: "ask" };
         let count = 0;
         let cancelled = false;
-        for (const p of paths) {
-          if (cancelled) break;
-          const name = p.split(/[\\/]/).pop() || "file";
-          notify(t("Uploading {name}...", { name }), "info");
-          try {
-            // A folder goes as in uploadItems: it is given the folder it goes
-            // into. As a file, Unix opens it, and the remote file is created
-            // or emptied before the first read fails.
-            const isDir = await invoke<boolean>("local_is_dir", { path: p }).catch(() => false);
-            const cmd = isDir ? "sftp_upload_dir" : "sftp_upload_file";
-            const remote = isDir ? dir : dir.endsWith("/") ? `${dir}${name}` : `${dir}/${name}`;
-            const res = await transferWithOverwriteCheck(
-              (ow) => invoke(cmd, { sessionId, localPath: p, remotePath: remote, overwrite: ow }),
-              name, "upload", paths.length, batch, overwritePrompt
-            );
-            if (res === "done") { count++; notify(t("Uploaded {name}", { name }), "success"); }
-            if (res === "cancelled") { cancelled = true; }
-          } catch (err: any) {
-            // Stopped from its card: the rest of the batch stops with it.
-            if (String(err) === "cancelled") { cancelled = true; break; }
-            notify(t("Upload failed: {error}", { error: String(err) }), "error");
+        // The rest starts from this window: the tab can't move meanwhile.
+        const done = markBusy(sessionId, t("Wait for the file transfers to finish."));
+        try {
+          for (const p of paths) {
+            if (cancelled) break;
+            const name = (IS_WINDOWS ? p.split(/[\\/]/) : p.split("/")).pop() || "file";
+            notify(t("Uploading {name}...", { name }), "info");
+            try {
+              // A folder goes as in uploadItems: it is given the folder it goes
+              // into. As a file, Unix opens it, and the remote file is created
+              // or emptied before the first read fails.
+              const isDir = await invoke<boolean>("local_is_dir", { path: p }).catch(() => false);
+              const cmd = isDir ? "sftp_upload_dir" : "sftp_upload_file";
+              const remote = isDir ? dir : dir.endsWith("/") ? `${dir}${name}` : `${dir}/${name}`;
+              const res = await transferWithOverwriteCheck(
+                (ow) => invoke(cmd, { sessionId, localPath: p, remotePath: remote, overwrite: ow }),
+                name, "upload", paths.length, batch, overwritePrompt
+              );
+              if (res === "done") { count++; notify(t("Uploaded {name}", { name }), "success"); }
+              if (res === "cancelled") { cancelled = true; }
+            } catch (err: any) {
+              // Stopped from its card: the rest of the batch stops with it.
+              if (String(err) === "cancelled") { cancelled = true; break; }
+              notify(t("Upload failed: {error}", { error: String(err) }), "error");
+            }
           }
+        } finally {
+          done();
         }
         if (cancelled) notify(count > 0 ? t("Upload stopped after {count} of {total} items", { count, total: paths.length }) : t("Upload batch cancelled"), "info");
-        await fetch(dir);
+        // Only if the pane is still there: the user may have moved on.
+        await refreshAfterJob(dir);
       }
-    ).then((fn) => { unlisten = fn; });
-    return () => { if (unlisten) unlisten(); };
+    );
+    return () => { sub.then((fn) => fn()); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId, provider.id]);
 
@@ -1071,7 +1187,7 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
         if (chmodded) await provider.chmod(entry.path, mode);
         notify(chowned || chmodded ? t("Properties updated") : t("Nothing changed"), chowned || chmodded ? "success" : "info");
       }
-      await fetch(currentPath);
+      await refreshAfterJob(currentPath);
     } catch (err: any) {
       notify(t("Failed: {error}", { error: String(err) }), "error");
     } finally {
@@ -1151,8 +1267,9 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
       notify(items.length === 1 ? t("Deleted {name}", { name: items[0].name }) : t("Deleted {count} of {total} items", { count, total: items.length }), "success");
     }
     // A folder that could not be removed completely, or whose delete was
-    // stopped, may have lost part of its contents: show what is there now.
-    await fetch(currentPath);
+    // stopped, may have lost part of its contents: show what is there now,
+    // if the pane is still there.
+    await refreshAfterJob(currentPath);
   };
 
   // ---- archive and extract ------------------------------------------------------
@@ -1174,6 +1291,8 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
     const key = newArchiveJobId();
     jobCallsRef.current.set(key, key);
     setJobs((cur) => [...cur, { id: key, label, cancelling: false }]);
+    // Its row and Cancel are this window's.
+    const done = sessionId ? markBusy(sessionId, t("Wait for the archive job to finish.")) : () => {};
     let calls = 0;
     const nextId = () => {
       if (jobCallsRef.current.get(key) === null) throw JOB_CANCELLED;
@@ -1184,6 +1303,7 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
     try {
       await work(nextId);
     } finally {
+      done();
       jobCallsRef.current.delete(key);
       setJobs((cur) => cur.filter((job) => job.id !== key));
     }
@@ -1365,6 +1485,9 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
     let count = 0;
     let cancelled = false;
     const limits = await invoke<BatchLimits>("sftp_batch_limits", { sessionId }).catch(() => ONE_BY_ONE);
+    // The rest of the batch starts from this window: the tab can't move to
+    // another one meanwhile (util/detach).
+    const done = markBusy(sessionId, t("Wait for the file transfers to finish."));
     await moveInTurn(items, limits.at_once, aloneInBatch(items, limits.alone_down), () => cancelled, async (e) => {
       try {
         // A folder is given the folder it goes into (the backend adds its
@@ -1382,7 +1505,7 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
         if (String(err) === "cancelled") { cancelled = true; return; }
         notify(t("Download failed for {name}: {error}", { name: e.name, error: String(err) }), "error");
       }
-    });
+    }).finally(done);
     if (count > 0) onTransferred?.();
     if (cancelled) {
       notify(count > 0 ? t("Download stopped after {count} of {total} items", { count, total: items.length }) : t("Download batch cancelled"), "info");
@@ -1416,6 +1539,9 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
     let count = 0;
     let cancelled = false;
     const limits = await invoke<BatchLimits>("sftp_batch_limits", { sessionId }).catch(() => ONE_BY_ONE);
+    // The rest of the batch starts from this window: the tab can't move to
+    // another one meanwhile (util/detach).
+    const done = markBusy(sessionId, t("Wait for the file transfers to finish."));
     await moveInTurn(items, limits.at_once, aloneInBatch(items, limits.alone_up), () => cancelled, async (e) => {
       try {
         // For files we pass the remote target as a full file path; for dirs
@@ -1434,7 +1560,7 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
         if (String(err) === "cancelled") { cancelled = true; return; }
         notify(t("Upload failed for {name}: {error}", { name: e.name, error: String(err) }), "error");
       }
-    });
+    }).finally(done);
     if (count > 0) onTransferred?.();
     if (cancelled) {
       notify(count > 0 ? t("Upload stopped after {count} of {total} items", { count, total: items.length }) : t("Upload batch cancelled"), "info");
@@ -1474,6 +1600,15 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
     } catch (err: any) {
       notify(t("Copy failed: {error}", { error: String(err) }), "error");
     }
+  };
+
+  // Copy path's click (Settings → Keyboard shortcuts; a middle click by
+  // default, as in MobaXterm, #437): the path of the row under the pointer,
+  // whatever is selected.
+  const onRowAuxClick = (e: React.MouseEvent, entry: FileEntry) => {
+    if (disabled || matchClick(e.nativeEvent, FILE_SHORTCUTS) !== "copyPath") return;
+    e.preventDefault();
+    void copyText(entry.path, t("Copied path"));
   };
 
   // Local: reveal in OS file manager.
@@ -1570,11 +1705,12 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
 
   // As wide as the folder's longest name needs (see NAME_MIN). Measured on
   // the whole listing, so the columns hold still while a filter is typed.
-  const nameWidth = useMemo(() => {
+  const ownNameWidth = useMemo(() => {
     if (!listFont) return NAME_MIN;
     const text = widestName(entries.map((e) => e.name), listFont, NAME_MAX - NAME_CHROME);
     return Math.min(NAME_MAX, Math.max(NAME_MIN, Math.ceil(text) + NAME_CHROME));
   }, [entries, listFont]);
+  const nameWidth = setWidths.name ?? ownNameWidth;
 
   // A new folder starts at the top; then the row `fetch` (or a dialog) asked
   // for comes into view.
@@ -1713,6 +1849,17 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
       return Math.max(1, Math.floor((dropTargetRef.current?.clientHeight ?? 0) / (row?.offsetHeight || 24)) - 2);
     };
     const typing = Date.now() - typeAheadRef.current.at <= TYPE_AHEAD_MS;
+    // Copy path's keys (none by default; Settings → Keyboard shortcuts): the
+    // selected rows' paths, one per line, as their menu copies them, or the
+    // path of the row the keys are on.
+    if (matchShortcut(e.nativeEvent, FILE_SHORTCUTS) === "copyPath") {
+      e.preventDefault();
+      e.stopPropagation();
+      const rows = selectedEntries.length > 0 ? selectedEntries : current ? [current] : [];
+      if (rows.length === 1) void copyText(rows[0].path, t("Copied path"));
+      else if (rows.length > 1) void copyText(rows.map((x) => x.path).join("\n"), t("Copied {count} paths", { count: rows.length }));
+      return;
+    }
     switch (e.key) {
       case "ArrowDown": moveCursor(at < 0 ? 0 : at + 1, e); break;
       case "ArrowUp":
@@ -1834,8 +1981,8 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
   // stands for shownColumns and movedColumns, new arrays on each render. What a
   // row does when used goes through rowActions, as it depends on far more than
   // the row shows, and has to see the pane as it is by then.
-  const rowActions = useRef({ handleRowMouseDown, openMenu, onRowClick, openEntry });
-  rowActions.current = { handleRowMouseDown, openMenu, onRowClick, openEntry };
+  const rowActions = useRef({ handleRowMouseDown, onRowAuxClick, openMenu, onRowClick, openEntry });
+  rowActions.current = { handleRowMouseDown, onRowAuxClick, openMenu, onRowClick, openEntry };
   const rows = useMemo(() => sortedEntries.map((entry) => {
     const isSel = selected.has(entry.path);
     const isCursor = entry.path === cursor;
@@ -1845,13 +1992,14 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
     <div
       key={entry.path}
       onMouseDown={(e) => rowActions.current.handleRowMouseDown(e, entry)}
+      onAuxClick={(e) => rowActions.current.onRowAuxClick(e, entry)}
       onContextMenu={(e) => rowActions.current.openMenu(e, entry)}
       onClick={(e) => rowActions.current.onRowClick(e, entry, sortedEntries)}
       onDoubleClick={() => rowActions.current.openEntry(entry)}
       data-fs-row-path={entry.path}
       data-fs-row-isdir={entry.isDir ? "1" : "0"}
       data-fs-row-selected={isSel ? "1" : "0"}
-      style={{ gridTemplateColumns }}
+      style={ROW_STYLE}
       className={`group grid gap-x-1.5 px-2.5 py-1 border-l-2 cursor-pointer transition-colors items-center scroll-mt-8 ${
         barUp ? "scroll-mb-16" : ""
       } ${
@@ -1923,7 +2071,21 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
     </div>
     );
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }), [sortedEntries, selected, cursor, keyNav, inMode, barUp, gridTemplateColumns, columnsFit, compareMarks, owners, language]);
+  }), [sortedEntries, selected, cursor, keyNav, inMode, barUp, columnsFit, compareMarks, owners, language]);
+
+  // The edge between a column's heading and the next one, to drag. Not on a
+  // phone: too thin for a finger, and most columns give way there.
+  const columnEdge = (column: FileColumn) => !IS_MOBILE && (
+    <span
+      data-fs-column-edge={column}
+      title={t("Drag to resize · double-click resets")}
+      onPointerDown={(e) => startColumnDrag(e, column)}
+      onDoubleClick={() => writeWidth(provider.id, column, null)}
+      className="group/edge absolute inset-y-0 -right-[7px] w-2 z-10 flex justify-center cursor-col-resize touch-none"
+    >
+      <span className={`my-1 w-px transition-colors ${dragged?.column === column ? "bg-primary" : "bg-white/10 group-hover/edge:bg-primary/70"}`} />
+    </span>
+  );
 
   return (
     <div
@@ -1931,7 +2093,7 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
       data-fs-pane={provider.id}
       data-fs-current-path={currentPath}
       data-elev={fit.elev}
-      className="group/pane flex-1 flex flex-col h-full bg-[#09090b] p-1.5 gap-1.5 overflow-hidden relative select-none"
+      className="group/pane flex-1 flex flex-col h-full bg-shade-09090b p-1.5 gap-1.5 overflow-hidden relative select-none"
     >
       {disabled && (
         <div className="absolute inset-0 z-30 bg-black/55 backdrop-blur-[1px] flex items-center justify-center text-zinc-300 text-xs font-mono">
@@ -1974,7 +2136,7 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
       {/* Header: the pane's name and buttons on top, the path on a row of
           its own so a long path stays readable even in a narrow pane. */}
       <div className={`w-full flex flex-col gap-1.5 p-1.5 border rounded-lg shrink-0 shadow-lg ${
-        rootMode ? "bg-rose-950/30 border-rose-500/40" : "bg-[#121214] border-white/5"
+        rootMode ? "bg-rose-950/30 border-rose-500/40" : "bg-shade-121214 border-white/5"
       }`}>
         {/* Three groups: who (the name, plus the pane's own control: Browse
             here, root/sudo on the remote side), where to go, what to make.
@@ -2056,7 +2218,7 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
           {/* Both lists open under the buttons across the header's width, so
               neither is cut off by a narrow pane. */}
           {recentOpen && (recentShown.length > 0 || bookmarks.length > 0) && (
-            <div className="absolute top-full mt-1 inset-x-0 z-50 max-h-[320px] overflow-y-auto bg-[#0c0c0e]/95 border border-white/10 rounded-lg shadow-2xl p-1 backdrop-blur-md font-mono text-[11px] text-zinc-200 no-scrollbar">
+            <div className="absolute top-full mt-1 inset-x-0 z-50 max-h-[320px] overflow-y-auto bg-shade-0c0c0e/95 border border-white/10 rounded-lg shadow-2xl p-1 backdrop-blur-md font-mono text-[11px] text-zinc-200 no-scrollbar">
               {recentShown.length > 0 && (
                 <>
                   <div className="px-2 py-1 text-[11px] text-zinc-500 font-semibold">{t("Recent")}</div>
@@ -2073,7 +2235,7 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
             </div>
           )}
           {IS_ANDROID && androidPickerOpen && androidQuickDirs && (
-            <div className="absolute top-full mt-1 inset-x-0 z-50 bg-[#0c0c0e]/95 border border-white/10 rounded-lg shadow-2xl p-1 backdrop-blur-md font-mono text-[11px]">
+            <div className="absolute top-full mt-1 inset-x-0 z-50 bg-shade-0c0c0e/95 border border-white/10 rounded-lg shadow-2xl p-1 backdrop-blur-md font-mono text-[11px]">
               {androidQuickDirs.length === 0 ? (
                 <div className="p-2 text-zinc-400 text-[10.5px]">
                   {t("No writable locations found. On Android 11+ shared storage requires SAF — the app can only read/write its own scoped storage directly.")}
@@ -2122,6 +2284,7 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
               }, 250);
             }}
             onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
               if (e.key === "Enter") {
                 e.preventDefault();
                 if (activeSuggestion >= 0 && activeSuggestion < suggestions.length) {
@@ -2211,7 +2374,7 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
             <Search size={11} />
           </button>
           {inputFocused && suggestions.length > 0 && (
-            <div className="absolute top-[28px] left-0 right-0 max-h-[220px] overflow-y-auto z-50 bg-[#0c0c0e]/95 border border-white/10 rounded-lg shadow-2xl p-1 backdrop-blur-md font-mono text-[11px] text-zinc-200 no-scrollbar">
+            <div className="absolute top-[28px] left-0 right-0 max-h-[220px] overflow-y-auto z-50 bg-shade-0c0c0e/95 border border-white/10 rounded-lg shadow-2xl p-1 backdrop-blur-md font-mono text-[11px] text-zinc-200 no-scrollbar">
               {suggestions.map((s, idx) => (
                 <button key={s.path} onClick={() => pickSuggestion(s)}
                   className={`w-full flex items-center justify-between p-1.5 rounded text-left transition-colors ${
@@ -2235,7 +2398,7 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
           sibling dirs; the X clears it, and Esc closes the row. Enter or ↓
           goes on to the rows that are left. */}
       {filterOpen && (
-        <div className="shrink-0 flex items-center gap-1 px-2 py-1 bg-[#0e0e10] border border-white/5 rounded text-[10.5px] font-mono">
+        <div className="shrink-0 flex items-center gap-1 px-2 py-1 bg-shade-0e0e10 border border-white/5 rounded text-[10.5px] font-mono">
           <Search size={11} className="text-zinc-500 shrink-0" />
           <input
             ref={filterInputRef}
@@ -2310,7 +2473,7 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
               <Download size={10} /> {t("Download")}
             </button>
           )}
-          {!isRemote && (
+          {!isRemote && !standalone && (
             <button
               onClick={(ev) => { if (ev.detail < 2) uploadItems(selectedEntries); }}
               title={getOppositeDir?.()
@@ -2355,14 +2518,15 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
         onDragOver={onDragOver}
         onDragLeave={onDragLeave}
         onDrop={onDrop}
-        className={`flex-1 border rounded-lg bg-[#121214] flex flex-col overflow-y-auto overflow-x-hidden transition-all duration-200 border-indigo-500/30 shadow-2xl shadow-indigo-950/10 outline-none focus-visible:border-indigo-400/70 ${dragOver ? "border-indigo-400 bg-indigo-950/10" : ""}`}
+        style={{ "--fs-columns": gridTemplateColumns, ...(dragged ? { "--fs-skip": "auto", "--fs-row": `${dragged.row}px` } : {}) } as React.CSSProperties}
+        className={`flex-1 border rounded-lg bg-shade-121214 flex flex-col overflow-y-auto overflow-x-hidden transition-all duration-200 border-indigo-500/30 shadow-2xl shadow-indigo-950/10 outline-none focus-visible:border-indigo-400/70 ${dragOver ? "border-indigo-400 bg-indigo-950/10" : ""}`}
       >
         {/* The rows' columns, lined up with them: its padding matches the
             list's and a row's own. In selection mode the box in front selects
             all, or clears the selection once everything is selected. */}
         <div
-          style={{ gridTemplateColumns }}
-          className="grid gap-1.5 pl-4 pr-3.5 bg-[#161619] border-b border-white/5 font-mono text-[10.5px] text-zinc-300 font-bold shrink-0 sticky top-0 z-10 shadow-md"
+          style={GRID_COLUMNS}
+          className="grid gap-1.5 pl-4 pr-3.5 bg-shade-161619 border-b border-white/5 font-mono text-[10.5px] text-zinc-300 font-bold shrink-0 sticky top-0 z-10 shadow-md"
         >
           {inMode && (
             <button
@@ -2378,16 +2542,21 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
               {allSelected ? <CheckSquare size={12} /> : <MinusSquare size={12} />}
             </button>
           )}
-          <div className="cursor-pointer hover:text-white py-1.5 truncate" onClick={() => toggleSort("name")}>
-            {t("Name")} {sortIcon("name")}
+          <div className="relative min-w-0">
+            <div className="cursor-pointer hover:text-white py-1.5 truncate" onClick={() => toggleSort("name")}>
+              {t("Name")} {sortIcon("name")}
+            </div>
+            {columnEdge("name")}
           </div>
           {shownColumns.map((c) => (
-            <div
-              key={c}
-              className={`cursor-pointer hover:text-white py-1.5 truncate ${c === "size" ? "text-right" : "pl-1.5"}`}
-              onClick={() => toggleSort(c)}
-            >
-              {t(COLUMN_LABEL[c])} {sortIcon(c)}
+            <div key={c} className="relative min-w-0">
+              <div
+                className={`cursor-pointer hover:text-white py-1.5 truncate ${c === "size" ? "text-right" : "pl-1.5"}`}
+                onClick={() => toggleSort(c)}
+              >
+                {t(COLUMN_LABEL[c])} {sortIcon(c)}
+              </div>
+              {columnEdge(c)}
             </div>
           ))}
         </div>
@@ -2425,7 +2594,7 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
         return (
         <div ref={menuRef}
           style={{ top: contextMenu.y, left: contextMenu.x }}
-          className="fixed z-[9999] min-w-[180px] bg-[#0c0c0e] border border-white/10 rounded-lg shadow-2xl p-1 backdrop-blur-md font-mono text-[11.5px] text-zinc-200">
+          className="fixed z-[9999] min-w-[180px] bg-shade-0c0c0e border border-white/10 rounded-lg shadow-2xl p-1 backdrop-blur-md font-mono text-[11.5px] text-zinc-200">
 
           {/* Primary actions: open a folder or a local file, send what is
               selected to the other pane, live-edit a remote file. */}
@@ -2447,7 +2616,7 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
               <Download size={11} className="text-emerald-400" />
               <span>{multi ? t("Download ({count})", { count: acting.length }) : t("Download…")}</span>
             </button>
-          ) : (
+          ) : standalone ? null : (
             <button onClick={() => { setContextMenu(null); uploadItems(acting); }}
               disabled={!uploadDir}
               title={uploadDir ? t("Upload to {dir}", { dir: uploadDir }) : t("Open a remote directory first…")}
@@ -2578,10 +2747,10 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
 
       {/* Modal */}
       {modal && (
-        <div className="fixed inset-0 z-[9998] bg-black/60 backdrop-blur-sm flex items-center justify-center p-4" onClick={() => setModal(null)}>
+        <div className="fixed inset-0 z-[9998] bg-black/60 backdrop-blur-sm flex items-center justify-center p-4" {...modalBackdrop}>
           <div onClick={(e) => e.stopPropagation()}
             onKeyDown={(e) => { if (e.key === "Escape") { e.preventDefault(); setModal(null); } }}
-            className="w-full max-w-[320px] bg-[#121214] border border-white/5 rounded-xl shadow-2xl p-4 font-mono text-[11px]">
+            className="w-full max-w-[320px] bg-shade-121214 border border-white/5 rounded-xl shadow-2xl p-4 font-mono text-[11px]">
             <div className="flex items-center justify-between mb-3">
               <span className="font-semibold text-zinc-300">
                 {modal.type === "rename" ? t("Rename") :
@@ -2674,7 +2843,11 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
                     </div>
                     <div className="flex-1">
                       <label className="text-[10px] text-zinc-400 block mb-1">{t("Owner UID")}</label>
-                      <input type="text" value={modal.v2 || ""} onChange={(e) => setModal({ ...modal, v2: e.target.value })}
+                      <input type="text" value={modal.v2 || ""}
+                        onChange={(e) => {
+                          // Digits only: parseInt would read "1,000" as UID 1.
+                          setModal({ ...modal, v2: e.target.value.replace(/\D/g, "") });
+                        }}
                         className="w-full h-7 px-2 bg-white/5 border border-white/5 rounded text-zinc-200 focus:outline-none focus:border-indigo-400/40 text-[11.5px]" />
                     </div>
                   </div>
@@ -2686,7 +2859,7 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
                     <input type="text" autoFocus value={modal.v1 || ""}
                       onFocus={(e) => e.currentTarget.select()}
                       onChange={(e) => setModal({ ...modal, v1: e.target.value })}
-                      onKeyDown={(e) => e.key === "Enter" && submitModal()}
+                      onKeyDown={(e) => e.key === "Enter" && !(e.nativeEvent.isComposing || e.keyCode === 229) && submitModal()}
                       className="w-full h-7 px-2 bg-white/5 border border-white/5 rounded text-zinc-200 focus:outline-none focus:border-indigo-400/40 text-[11.5px] font-mono" />
                   </div>
                   <div>
@@ -2719,7 +2892,7 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
                   </label>
                   <input type="text" autoFocus value={modal.v1 || ""}
                     onChange={(e) => setModal({ ...modal, v1: e.target.value })}
-                    onKeyDown={(e) => e.key === "Enter" && submitModal()}
+                    onKeyDown={(e) => e.key === "Enter" && !(e.nativeEvent.isComposing || e.keyCode === 229) && submitModal()}
                     className="w-full h-7 px-2 bg-white/5 border border-white/5 rounded text-zinc-200 focus:outline-none focus:border-indigo-400/40 text-[11.5px] font-mono" />
                 </div>
               )}

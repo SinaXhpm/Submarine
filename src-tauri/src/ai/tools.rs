@@ -24,6 +24,38 @@ pub fn file_definitions() -> Value {
     all
 }
 
+/// The tools of a chat with several servers: each takes `server`, the id the
+/// chat's list gives a server (s1, s2, …), first and required. FTP servers
+/// are in the same list, so run_command stays: it is refused on them.
+pub fn multi_definitions() -> Value {
+    let mut all = definitions();
+    for t in all.as_array_mut().into_iter().flatten() {
+        if let Some(d) = t["description"].as_str() {
+            t["description"] = Value::String(d.replace("this session's server", "the server given"));
+        }
+        let schema = &mut t["input_schema"];
+        if let Some(props) = schema["properties"].as_object_mut() {
+            props.insert(
+                "server".into(),
+                json!({"type": "string", "description": "The id of the server to act on, as Submarine's list of this chat's servers gives it (s1, s2, …)."}),
+            );
+        }
+        if let Some(req) = schema["required"].as_array_mut() {
+            req.insert(0, Value::String("server".into()));
+        }
+    }
+    all
+}
+
+/// The server a call of a chat with several servers names, and its input
+/// without it (the tools' own checks take no `server`). `None` when it names
+/// none, or not as a string.
+pub fn split_server(input: &Value) -> (Option<String>, Value) {
+    let mut rest = input.clone();
+    let server = rest.as_object_mut().and_then(|o| o.remove("server"));
+    (server.and_then(|s| s.as_str().map(|s| s.trim().to_string())), rest)
+}
+
 /// The tool list in its neutral form (Anthropic's shape; the other kinds are
 /// rendered from it). Its order and wording never change for a chat that has
 /// it: a different list would make the provider re-read the whole chat.
@@ -248,6 +280,26 @@ pub fn lexical(path: &str, home: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_several_servers_tools_name_the_server_first_and_check_the_rest_as_before() {
+        let list = multi_definitions();
+        assert_eq!(list.to_string(), multi_definitions().to_string(), "stable");
+        for t in list.as_array().unwrap() {
+            let schema = &t["input_schema"];
+            assert_eq!(schema["required"][0], "server", "{}", t["name"]);
+            assert_eq!(schema["properties"]["server"]["type"], "string");
+            assert_eq!(schema["additionalProperties"], false);
+            assert!(!t["description"].as_str().unwrap().contains("this session's server"));
+        }
+        assert_eq!(list.as_array().unwrap().len(), definitions().as_array().unwrap().len(), "run_command too (refused on FTP servers)");
+        let (server, rest) = split_server(&json!({"server": " s2 ", "path": "/etc"}));
+        assert_eq!(server.as_deref(), Some("s2"));
+        assert_eq!(parse("list_directory", &rest), Ok(Tool::List { path: "/etc".into() }));
+        // The plain tools still refuse a `server` they don't have.
+        assert!(parse("list_directory", &json!({"server": "s2", "path": "/etc"})).is_err());
+        assert_eq!(split_server(&json!({"path": "/etc"})).0, None);
+    }
 
     #[test]
     fn the_list_is_stable_and_well_formed() {

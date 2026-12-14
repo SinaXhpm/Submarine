@@ -6,6 +6,8 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.provider.DocumentsContract
@@ -25,6 +27,7 @@ import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
+import app.tauri.plugin.JSArray
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import java.io.File
@@ -216,6 +219,49 @@ class SubmarinePlugin(private val activity: Activity) : Plugin(activity) {
     val attached = c.keyboard != Configuration.KEYBOARD_NOKEYS &&
       c.hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_NO
     invoke.resolve(JSObject().apply { put("attached", attached) })
+  }
+
+  // The networks this device has now, for a server set to use one of them
+  // (netcard.rs): each one's handle (the Rust side ties a socket to it with
+  // android_setsocknetwork), its kind, interface and addresses, and whether
+  // it reaches the internet, as Android checked, and is the one in use.
+  @Command
+  fun networks(invoke: Invoke) {
+    try {
+      val cm = activity.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+      val active = cm.activeNetwork
+      val list = JSArray()
+      @Suppress("DEPRECATION") // allNetworks: the list as it is now, which is what is asked.
+      for (n in cm.allNetworks) {
+        val caps = cm.getNetworkCapabilities(n) ?: continue
+        val link = cm.getLinkProperties(n) ?: continue
+        val kind = when {
+          caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) -> "vpn"
+          caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+          caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
+          caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
+          caps.hasTransport(NetworkCapabilities.TRANSPORT_BLUETOOTH) -> "bluetooth"
+          Build.VERSION.SDK_INT >= 31 && caps.hasTransport(NetworkCapabilities.TRANSPORT_USB) -> "usb"
+          else -> "other"
+        }
+        val addresses = JSArray()
+        for (a in link.linkAddresses) {
+          a.address.hostAddress?.let { addresses.put(it) }
+        }
+        list.put(JSObject().apply {
+          put("handle", n.networkHandle)
+          put("kind", kind)
+          put("iface", link.interfaceName ?: "")
+          put("addresses", addresses)
+          put("internet", caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET))
+          put("validated", caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED))
+          put("default", n == active)
+        })
+      }
+      invoke.resolve(JSObject().apply { put("networks", list) })
+    } catch (e: Exception) {
+      invoke.reject(e.message ?: "The networks can't be listed")
+    }
   }
 
   // The keep-alive service runs while a connection is open: the Rust side

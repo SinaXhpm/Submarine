@@ -20,6 +20,24 @@ const ago = (unix: number) => {
   return new Date(unix * 1000).toLocaleDateString();
 };
 
+/** The servers that `chats` belong to, as [uuid, name] pairs. */
+const serversOf = (chats: ChatSummary[]): [string, string][] => {
+  const m = new Map<string, string>();
+  for (const c of chats) {
+    if (c.server_uuid) m.set(c.server_uuid, c.server_label ?? "Server");
+    for (const s of c.servers ?? []) m.set(s.uuid, s.label);
+  }
+  return [...m.entries()];
+};
+
+/** The servers a chat works with, for its line in the list. */
+const serverLine = (c: ChatSummary): string | null => {
+  if (c.server_label) return c.server_label;
+  const names = (c.servers ?? []).map((s) => s.label);
+  if (names.length === 0) return null;
+  return names.length <= 2 ? names.join(", ") : `${names.slice(0, 2).join(", ")} +${names.length - 2}`;
+};
+
 interface Props {
   active: boolean;
   /** The connected SSH session of each saved server, by uuid. */
@@ -36,6 +54,9 @@ export const AiPage = ({ active, openSessions, serverNames }: Props) => {
   const [open, setOpen] = useState<number | null>(null);
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState<string>("all");
+  // The filter box's servers, from the last load of all chats: a filtered
+  // list leaves the other servers out, and an empty one the box itself.
+  const [allServers, setAllServers] = useState<[string, string][]>([]);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [activity, setActivity] = useState(false);
@@ -62,10 +83,17 @@ export const AiPage = ({ active, openSessions, serverNames }: Props) => {
     return true;
   }, []);
 
+  // Only the last load's answer counts: an earlier one, with another search
+  // or filter, can come later.
+  const chatsSeq = useRef(0);
   const reloadChats = useCallback(async () => {
+    const seq = ++chatsSeq.current;
     try {
       const f = filter === "all" ? { kind: "all" as const } : filter === "plain" ? { kind: "plain" as const } : { kind: "server" as const, server_uuid: filter };
-      setChats(await ai.chats(f, search));
+      const list = await ai.chats(f, search);
+      if (seq !== chatsSeq.current) return;
+      setChats(list);
+      if (f.kind === "all" && !search) setAllServers(serversOf(list));
       setError(null);
     } catch (e) {
       setError(errText(e));
@@ -104,11 +132,7 @@ export const AiPage = ({ active, openSessions, serverNames }: Props) => {
     return () => window.clearInterval(t);
   }, [active, chats, reloadChats]);
 
-  const servers = useMemo(() => {
-    const m = new Map<string, string>();
-    for (const c of chats) if (c.server_uuid) m.set(c.server_uuid, c.server_label ?? "Server");
-    return [...m.entries()];
-  }, [chats]);
+  const servers = useMemo(() => [...new Map([...allServers, ...serversOf(chats)]).entries()], [allServers, chats]);
 
   const newChat = async () => {
     if (busyRef.current) {
@@ -116,6 +140,8 @@ export const AiPage = ({ active, openSessions, serverNames }: Props) => {
       return;
     }
     try {
+      // A plain chat: servers picked in it make it one with several (free
+      // while it has no messages: nothing is read again).
       const c = await ai.createChat(null, null);
       switchTo(c.id);
       await reloadChats();
@@ -172,11 +198,16 @@ export const AiPage = ({ active, openSessions, serverNames }: Props) => {
 
   const showList = !compact || open === null;
   const showChat = !compact || open !== null;
+  // The list's notes. A narrow page hides the list while a chat is open, so
+  // there they show in the chat, under its bar: Back held while the chat
+  // answers, or "Open the server" turned down, says why.
+  const heldNote = held && <div className="shrink-0 m-2 text-[11.5px] text-amber-300 bg-amber-500/10 border border-amber-500/20 rounded-lg px-3 py-2">The open chat is answering. Wait for it, or stop it, to open another.</div>;
+  const errorNote = error && <div className="shrink-0 m-2 text-[11.5px] text-rose-300 bg-rose-500/10 border border-rose-500/20 rounded-lg px-3 py-2">{error}</div>;
 
   return (
     <div className="relative flex-1 flex min-h-0 min-w-0">
       {settingsOpen && (
-        <div data-ai-overlay="" data-ai-settings="" className="absolute inset-0 z-30 flex flex-col bg-[#121214]">
+        <div data-ai-overlay="" data-ai-settings="" className="absolute inset-0 z-30 flex flex-col bg-shade-121214">
           <div className="h-11 px-3 flex items-center gap-2 border-b border-white/5 bg-white/[0.02] shrink-0">
             <Settings size={14} className="text-zinc-400 shrink-0" />
             <div className="flex-1 min-w-0 truncate text-[12px] font-semibold text-zinc-400">AI assistant settings</div>
@@ -191,7 +222,7 @@ export const AiPage = ({ active, openSessions, serverNames }: Props) => {
         </div>
       )}
       {activity && (
-        <div data-ai-overlay="" className="absolute inset-0 z-30 flex flex-col bg-[#121214]">
+        <div data-ai-overlay="" className="absolute inset-0 z-30 flex flex-col bg-shade-121214">
           <ActivityView
             serverUuid={null}
             serverNames={{ ...Object.fromEntries(servers), ...serverNames }}
@@ -230,7 +261,7 @@ export const AiPage = ({ active, openSessions, serverNames }: Props) => {
                 className={`w-full ${compact ? "h-10" : "h-8"} pl-8 pr-2 bg-zinc-950 border border-white/10 rounded-lg text-[12px] text-zinc-200 focus:outline-none focus:border-primary/50`}
               />
             </div>
-            {servers.length > 0 && (
+            {(servers.length > 0 || filter !== "all") && (
               <select value={filter} onChange={(e) => setFilter(e.target.value)} className={`w-full ${compact ? "h-10" : "h-8"} px-2 bg-zinc-950 border border-white/10 rounded-lg text-[12px] text-zinc-300`}>
                 <option value="all">All chats</option>
                 <option value="plain">Plain chats</option>
@@ -239,8 +270,8 @@ export const AiPage = ({ active, openSessions, serverNames }: Props) => {
             )}
           </div>
           {notice && <div className="m-2 text-[11.5px] text-amber-300 bg-amber-500/10 border border-amber-500/20 rounded-lg px-3 py-2">{notice}</div>}
-          {held && <div className="m-2 text-[11.5px] text-amber-300 bg-amber-500/10 border border-amber-500/20 rounded-lg px-3 py-2">The open chat is answering. Wait for it, or stop it, to open another.</div>}
-          {error && <div className="m-2 text-[11.5px] text-rose-300 bg-rose-500/10 border border-rose-500/20 rounded-lg px-3 py-2">{error}</div>}
+          {heldNote}
+          {errorNote}
           <div className="flex-1 min-h-0 overflow-y-auto p-2 space-y-1">
             {chats.length === 0 && <p className="text-[12px] text-zinc-500 text-center mt-6">No chats yet.</p>}
             {chats.map((c) => (
@@ -256,7 +287,7 @@ export const AiPage = ({ active, openSessions, serverNames }: Props) => {
                   <span className="text-[12.5px] text-zinc-100 truncate" dir="auto">{c.title}</span>
                 </div>
                 <div className="text-[10.5px] text-zinc-500 truncate flex items-center gap-1">
-                  {c.server_label ? <><Server size={10} /> {c.server_label} ·</> : null}
+                  {serverLine(c) ? <><Server size={10} className="shrink-0" /> <span className="truncate shrink-0 max-w-[60%]" dir="auto">{serverLine(c)}</span> ·</> : null}
                   {c.provider_name ?? "no provider"} · {c.model} · {ago(c.last_activity)}
                 </div>
               </button>
@@ -285,6 +316,7 @@ export const AiPage = ({ active, openSessions, serverNames }: Props) => {
             onOpenServer={openServer}
             onBusy={setPageBusy}
             elsewhere={!pageBusy && chats.find((c) => c.id === open)?.state === "running"}
+            banner={showList ? undefined : <>{heldNote}{errorNote}</>}
           />
         ) : (
           <div className="flex-1 flex items-center justify-center text-[13px] text-zinc-500">Pick a chat, or start a new one.</div>

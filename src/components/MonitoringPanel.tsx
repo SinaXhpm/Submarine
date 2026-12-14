@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
@@ -423,8 +424,9 @@ const MonitoringPanel = ({ servers, addLog, active = true }: Props) => {
 
   const availableToAdd = useMemo(
     // Only an SSH server has a shell to read numbers from (not RDP, issue
-    // #3, or telnet, #179).
-    () => servers.filter((s: any) => (s.protocol ?? "ssh") === "ssh" && !rows.some((r) => r.node_id === s.id)),
+    // #3, or telnet, #179), and one reached directly: the poller doesn't go
+    // through a jump host.
+    () => servers.filter((s: any) => (s.protocol ?? "ssh") === "ssh" && !s.jump_host_id && !rows.some((r) => r.node_id === s.id)),
     [servers, rows]
   );
   const anyRunning = rows.some((r) => !r.paused);
@@ -434,7 +436,7 @@ const MonitoringPanel = ({ servers, addLog, active = true }: Props) => {
   // ---- render -----------------------------------------------------------------
 
   return (
-    <div className="flex flex-col h-full bg-[#09090b] relative">
+    <div className="flex flex-col h-full bg-shade-09090b relative">
       {/* Header — labels collapse to icon-only on narrow viewports so the
           control row never wraps into the title. The subtitle hides at the
           same breakpoint since it's the lowest-value piece of chrome. */}
@@ -525,8 +527,9 @@ const MonitoringPanel = ({ servers, addLog, active = true }: Props) => {
         )}
       </div>
 
-      {/* Floating toast */}
-      {toast && (
+      {/* Floating toast. On the page itself, not in this view: an outage
+          toast comes while another view shows, and this one is hidden then. */}
+      {toast && createPortal(
         <div className="fixed bottom-5 right-6 z-[60] pointer-events-none">
           <div className={`px-3.5 py-2.5 rounded-lg shadow-2xl border font-mono text-[12px] flex items-start gap-2 max-w-[420px] ${
             toast.tone === "err" ? "bg-rose-950/90 border-rose-500/50 text-rose-100" :
@@ -538,7 +541,8 @@ const MonitoringPanel = ({ servers, addLog, active = true }: Props) => {
                                     <Bell size={14} className="mt-0.5 shrink-0" />}
             <span>{toast.msg}</span>
           </div>
-        </div>
+        </div>,
+        document.body,
       )}
 
       {/* Configure slide-over */}
@@ -555,7 +559,7 @@ const MonitoringPanel = ({ servers, addLog, active = true }: Props) => {
       {/* Add modal */}
       {addOpen && (
         <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-3" onClick={() => setAddOpen(false)}>
-          <div className="w-full max-w-md max-h-[90vh] flex flex-col bg-[#121214] border border-white/10 rounded-xl shadow-2xl" onClick={(e) => e.stopPropagation()}>
+          <div className="w-full max-w-md max-h-[90vh] flex flex-col bg-shade-121214 border border-white/10 rounded-xl shadow-2xl" onClick={(e) => e.stopPropagation()}>
             <div className="px-4 py-3 border-b border-white/5 flex items-center justify-between">
               <span className="text-[12px] font-semibold text-white">{t("Add node to monitor")}</span>
               <button aria-label={t("Close")} onClick={() => setAddOpen(false)} className="text-zinc-400 hover:text-white"><X size={16} /></button>
@@ -641,7 +645,7 @@ const ServerCard = ({ row, sample, history, busy, onPause, onResume, onConfig, o
   const customCells = row.custom_metrics.map((cm) => ({ kind: "custom" as const, cm }));
 
   return (
-    <div className={`bg-[#0f0f12] border ${cardBorder} rounded-lg p-2.5 flex flex-col gap-1.5`}>
+    <div className={`bg-shade-0f0f12 border ${cardBorder} rounded-lg p-2.5 flex flex-col gap-1.5`}>
       {/* Header — name + chip + actions on one row, host/age below */}
       <div className="flex items-center justify-between gap-2">
         <div className="min-w-0 flex-1">
@@ -818,7 +822,7 @@ const SettingsModal = ({ onClose, onSaved }: {
 
   return (
     <div className="fixed inset-0 z-[60] bg-black/60 backdrop-blur-sm flex items-center justify-center p-3" onClick={onClose}>
-      <div className="w-full max-w-md max-h-[90vh] flex flex-col bg-[#121214] border border-white/10 rounded-xl shadow-2xl" onClick={(e) => e.stopPropagation()}>
+      <div className="w-full max-w-md max-h-[90vh] flex flex-col bg-shade-121214 border border-white/10 rounded-xl shadow-2xl" onClick={(e) => e.stopPropagation()}>
         <div className="px-4 py-3 border-b border-white/5 flex items-center justify-between">
           <span className="text-[12px] font-semibold text-white flex items-center gap-2">
             <SettingsIcon size={13} className="text-primary" /> {t("Monitor settings")}
@@ -929,7 +933,13 @@ const SettingsModal = ({ onClose, onSaved }: {
 const NumberRow = ({ label, hint, value, min, max, step, suffix, onChange }: {
   label: string; hint: string; value: number; min: number; max: number; step: number; suffix?: string;
   onChange: (v: number) => void;
-}) => (
+}) => {
+  // The box keeps what is typed. Clamped on each key, the "1" of "15" turned
+  // into the minimum 2 and "5" then made 25; a number out of range is
+  // clamped when the box is left.
+  const [text, setText] = useState(String(value));
+  useEffect(() => { setText(String(value)); }, [value]);
+  return (
   <div className="px-3 py-2 rounded bg-white/[0.03] border border-white/10">
     <div className="flex items-center justify-between gap-3">
       <div className="min-w-0">
@@ -940,11 +950,17 @@ const NumberRow = ({ label, hint, value, min, max, step, suffix, onChange }: {
         <input
           type="number"
           min={min} max={max} step={step}
-          value={value}
+          value={text}
           onChange={(e) => {
+            setText(e.target.value);
             const v = parseInt(e.target.value);
-            if (isNaN(v)) return;
-            onChange(Math.max(min, Math.min(max, v)));
+            if (v >= min && v <= max) onChange(v);
+          }}
+          onBlur={() => {
+            const v = parseInt(text);
+            const kept = isNaN(v) ? value : Math.max(min, Math.min(max, v));
+            setText(String(kept));
+            if (kept !== value) onChange(kept);
           }}
           className="w-20 h-8 px-2 bg-black/40 border border-white/10 rounded text-[12px] font-mono font-bold text-zinc-50 outline-none focus:border-primary/40 text-right"
         />
@@ -952,7 +968,8 @@ const NumberRow = ({ label, hint, value, min, max, step, suffix, onChange }: {
       </div>
     </div>
   </div>
-);
+  );
+};
 
 // ---------- ConfigureSlideover ----------------------------------------------
 
@@ -991,7 +1008,7 @@ const ConfigureSlideover = ({ row, busy, onClose, onSetMetrics, onSetCustoms }: 
 
   return (
     <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex justify-end" onClick={onClose}>
-      <div className="w-full max-w-[480px] bg-[#121214] border-l border-white/10 h-full flex flex-col" onClick={(e) => e.stopPropagation()}>
+      <div className="w-full max-w-[480px] bg-shade-121214 border-l border-white/10 h-full flex flex-col" onClick={(e) => e.stopPropagation()}>
         <div className="shrink-0 px-4 py-3 border-b border-white/5 flex items-center justify-between">
           <div>
             <div className="text-[12px] font-semibold text-white">{t("Configure")}</div>
@@ -1066,9 +1083,9 @@ const ConfigureSlideover = ({ row, busy, onClose, onSetMetrics, onSetCustoms }: 
                         <select value={cm.parse}
                           onChange={(e) => updateDraft(idx, { parse: e.target.value as any })}
                           className="w-full h-7 px-1.5 bg-white/[0.04] border border-white/10 rounded text-[11px] text-zinc-100 outline-none">
-                          <option className="bg-[#1a1a1e]" value="number">{t("First number")}</option>
-                          <option className="bg-[#1a1a1e]" value="regex">{t("Regex capture")}</option>
-                          <option className="bg-[#1a1a1e]" value="text">{t("Raw text")}</option>
+                          <option className="bg-shade-1a1a1e" value="number">{t("First number")}</option>
+                          <option className="bg-shade-1a1a1e" value="regex">{t("Regex capture")}</option>
+                          <option className="bg-shade-1a1a1e" value="text">{t("Raw text")}</option>
                         </select>
                       </label>
                       <label className="space-y-1">
@@ -1077,9 +1094,9 @@ const ConfigureSlideover = ({ row, busy, onClose, onSetMetrics, onSetCustoms }: 
                           onChange={(e) => updateDraft(idx, { display: e.target.value as any })}
                           disabled={cm.parse === "text"}
                           className="w-full h-7 px-1.5 bg-white/[0.04] border border-white/10 rounded text-[11px] text-zinc-100 outline-none disabled:opacity-50">
-                          <option className="bg-[#1a1a1e]" value="sparkline">{t("Sparkline")}</option>
-                          <option className="bg-[#1a1a1e]" value="big_number">{t("Big number")}</option>
-                          <option className="bg-[#1a1a1e]" value="text">{t("Text")}</option>
+                          <option className="bg-shade-1a1a1e" value="sparkline">{t("Sparkline")}</option>
+                          <option className="bg-shade-1a1a1e" value="big_number">{t("Big number")}</option>
+                          <option className="bg-shade-1a1a1e" value="text">{t("Text")}</option>
                         </select>
                       </label>
                       <label className="space-y-1">

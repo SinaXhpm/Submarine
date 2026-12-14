@@ -1,6 +1,6 @@
 {
   "name": "submarine",
-  "version": "0.5.2",
+  "version": "0.6.0",
   "description": "Free, open-source SSH, SFTP and FTP client with RDP, VNC and Telnet: terminal, dual-pane SFTP and FTP, port forwarding, folder mirror and encrypted profile sync for Windows, macOS, Linux and Android. Built with Rust and Tauri.",
   "keywords": [
     "ssh",
@@ -63,7 +63,8 @@
     "react-dom": "^18.2.0",
     "xterm": "^5.3.0",
     "xterm-addon-fit": "^0.8.0",
-    "xterm-addon-search": "^0.13.0"
+    "xterm-addon-search": "^0.13.0",
+    "xterm-addon-serialize": "^0.11.0"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.12.0",

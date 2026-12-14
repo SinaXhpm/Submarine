@@ -1,13 +1,14 @@
 import { useState, useEffect, useCallback, useMemo, useRef, Suspense } from "react";
+import { flushSync } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { emitTo, listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getVersion } from "@tauri-apps/api/app";
 import {
   Plus, X, RefreshCw, Terminal, Key, Trash2,
   ArrowLeftRight, Shield, User, Cpu, TerminalSquare, List, Edit2,
   StickyNote, Search, Square, Copy, ChevronLeft, ChevronRight, MoreVertical, Radio,
-  ChevronDown, Columns, LayoutGrid, Pin, PinOff, Server, Lock, Tag
+  ChevronDown, Columns, LayoutGrid, Pin, PinOff, Server, Lock, FileCode2
 } from "lucide-react";
 import { useBroadcast } from "./ui/broadcast";
 
@@ -17,15 +18,21 @@ import PasswordField from "./components/PasswordField";
 import type { QuickAuth } from "./components/QuickConnectModal";
 import { fromWorkspace, loadWorkspace, workspaceNow } from "./workspaceLoader";
 import SecretTextarea from "./components/SecretTextarea";
-import { splitTags, tagsProblem } from "./util/commandTags";
+import { tagsProblem } from "./util/commandTags";
+import { commandFolders } from "./util/commandFolders";
+import { LibraryCommands } from "./components/LibraryCommands";
 import { useConfirm, useTextPrompt } from "./ui/confirm";
 import { useSlideOverFocus } from "./ui/slideOverFocus";
 import { RenameInput } from "./ui/renameInput";
 import { forgetServerBookmarks } from "./util/sftpBookmarks";
+import { forgetStartFolderHere, readStartFolderHere, writeStartFolderHere } from "./util/startFolders";
+import { SHOW_RECENT_KEY, forgetAllRecent, readPinned, readRecent, readShowRecent, withPin, withRecent, writePinned, writeRecent, type RecentServer } from "./util/recentServers";
+import { SHOW_THIS_PC_KEY, listLocalShells, localShellLabel, readShowThisPc, type LocalShell } from "./util/localShells";
 import { useIsNarrow } from "./hooks/useViewport";
 import { IS_MAC, IS_MOBILE } from "./util/platform";
 import { FONT_FAMILY_KEY, FONT_SIZE_KEY, FONT_SIZE_REQUEST, readFontFamily, readFontSize, requestedFontSize } from "./util/terminalFont";
 import { UI_FONT_FAMILY_KEY, applyFonts, readUiFontFamily } from "./util/uiFont";
+import { BG_COLOR_KEY, PRIMARY_COLOR_KEY, applyTheme, readBackgroundColor, readPrimaryColor } from "./util/appTheme";
 import { SCROLLBACK_KEY, readScrollback } from "./util/terminalScrollback";
 import {
   BOLD_BRIGHT_KEY, CUSTOM_THEME_KEY, MIN_CONTRAST_KEY, THEME_KEY,
@@ -33,6 +40,7 @@ import {
 } from "./util/terminalTheme";
 import { USE_LOCAL_SHELL_KEY, readUseLocalShell } from "./util/terminalShell";
 import { SHOW_TERMINAL_TITLES_KEY, readShowTerminalTitles } from "./util/terminalTitle";
+import { SERVER_COPY_KEY, readServerCopy } from "./util/osc52";
 import { USE_SSH_AGENT_KEY, readUseSshAgent } from "./util/sshAgent";
 import { type LogChoice, forgetServerLogChoice, readServerLogChoice, writeServerLogChoice } from "./util/sessionLog";
 import { AUTO_RECONNECT_KEY, DEFAULT_SESSION_KEEP, SEND_KEEPALIVES_KEY, forgetSessionKeep, readAutoReconnectDefault, readSendKeepalivesDefault, readSessionKeep, writeSessionKeep } from "./util/sessionKeep";
@@ -40,23 +48,34 @@ import { USE_SSH_CONFIG_KEY, readUseSshConfig } from "./util/sshConfig";
 import { UPDATE_BETA_KEY, readUpdateBeta } from "./util/updateChannel";
 import { DEFAULT_RDP_OPTIONS, forgetRdpOptions, readRdpOptions, writeRdpOptions } from "./util/rdpOptions";
 import { DEFAULT_VNC_OPTIONS, forgetVncOptions, readVncOptions, writeVncOptions } from "./util/vncOptions";
+import { readServerNetworkCard, writeServerNetworkCard, type NetworkCardChoice } from "./util/networkCards";
 import { Sidebar } from "./components/Sidebar";
 import { OpenServerMenu } from "./components/OpenServerMenu";
-import { APP_SHORTCUTS, matchShortcut } from "./util/shortcuts";
+import { APP_SHORTCUTS, TAB_CLICKS, matchClick, matchShortcut } from "./util/shortcuts";
 import { accentOf } from "./util/serverLook";
 import { folderTree } from "./util/folderTree";
-import { CommandScope, describeScope, parseCommandScope, scopeToJson } from "./util/commandScope";
+import { CommandScope, parseCommandScope, scopeToJson } from "./util/commandScope";
 import CommandScopePicker from "./components/CommandScopePicker";
 import type { HeldDeletion } from "./components/HeldDeletions";
+import { ScriptsTab, type ScriptItem, type ScriptsTabHandle } from "./components/ScriptsTab";
+import { forgetScriptRun, forgetScriptRuns } from "./util/sftpScript";
 import { isFtp, serverProtocol, type ServerProtocol } from "./util/serverProtocol";
+import { DEFAULT_SERIAL, SERIAL_ROW_PORT, serialOf } from "./util/serialSettings";
 import { startupChoice } from "./util/startupChoice";
-import { ai, errText, AI_OPEN_EVENT, AI_OPEN_SERVER_EVENT, type AiOpenServerDetail } from "./util/aiApi";
+import { ai, errText, AI_CHATS_DELETED_EVENT, AI_LEVEL_EVENT, AI_OPEN_EVENT, AI_OPEN_SERVER_EVENT, type AiOpenServerDetail } from "./util/aiApi";
+import { setAiServers, AI_CONNECT_EVENT, type AiConnectDetail, type AiServerState } from "./util/aiServers";
 import { clearAiFocus, clearFeeds, requestAiFocus } from "./util/aiEvents";
 import { ErrorBoundary, Guarded } from "./ui/ErrorBoundary";
 import { FormError, unsavedQuestion, useUnsavedGuard } from "./ui/slideOverForm";
 import { normalizeMirror, normalizeTunnel, parseObjectList } from "./util/serverJson";
 import { tk, tn, tx, useT } from "./i18n";
 import { joinSentences } from "./util/sentences";
+import { useWindowNote } from "./components/WindowNote";
+import {
+  AI_PAGE_ASKED, CAN_DETACH, FONT_SIZE_ASKED, MAIN_WINDOW, TAB_DRAGGING, TAB_ENDED, TAB_LOG, TAB_RENAMED, TAB_RETURNED, TAB_STATE, TERM_NEW_ASKED, WINDOW_LOST,
+  freezeSession, isSessionPackage, moveToNewWindow, relayWindowEvents, sessionBlocked, setArrivals, thawSession,
+  type Returned, type SessionPackage, type TabDragging, type TabState,
+} from "./util/detach";
 
 // The unlocked app is a chunk of its own (workspace.ts); these stand in for its
 // components and render them directly once it is loaded.
@@ -69,6 +88,7 @@ const ProfilePanel = fromWorkspace("ProfilePanel");
 const SessionView = fromWorkspace("SessionView");
 const RdpSessionView = fromWorkspace("RdpSessionView");
 const TelnetSessionView = fromWorkspace("TelnetSessionView");
+const LocalSessionView = fromWorkspace("LocalSessionView");
 const FtpSessionView = fromWorkspace("FtpSessionView");
 const VncSessionView = fromWorkspace("VncSessionView");
 const MonitoringPanel = fromWorkspace("MonitoringPanel");
@@ -85,6 +105,9 @@ const EMPTY_CRED = { id: null, name: "", auth_type: "password", username: "", pa
 const EMPTY_KEY = { id: null, name: "", public_key: "", private_key: "", passphrase: "" };
 // How long a slide-over takes to slide out (their duration-500).
 const SLIDE_OUT_MS = 500;
+// A tab dragged lower than this (80 px under the 40 px title bar) leaves for
+// a window of its own when let go (util/detach).
+const TAB_OUT_Y = 120;
 // The status words a Wall tile shows while its session isn't connected (the
 // values of sessionStatuses; tk so the translation list finds them).
 const SESSION_STATUS: Record<string, string> = {
@@ -104,7 +127,9 @@ const SESSION_STATUS: Record<string, string> = {
 // `openOnly`: opened when the profile was unlocked, without connecting (the
 // server's "At startup: Open the tab"); the tab waits for Connect
 // (hooks/useWaitToConnect).
-type Session = { id: string; serverId: number; serverName: string; serverUuid?: string | null; protocol?: ServerProtocol; mirrors?: string; runOnConnect?: string; runOnConnectEvery?: boolean; runOnConnectHeld?: boolean; quickAuth?: QuickAuth | null; openOnly?: boolean };
+type Session = { id: string; serverId: number; serverName: string; serverUuid?: string | null; protocol?: ServerProtocol; mirrors?: string; startDir?: string; runOnConnect?: string; runOnConnectEvery?: boolean; runOnConnectHeld?: boolean; quickAuth?: QuickAuth | null; openOnly?: boolean; local?: LocalTab };
+// A tab with a shell on this computer (#442, LocalSessionView): no server behind it.
+type LocalTab = { id: string; name: string; kind: string };
 
 // A saved server's tab, as a click on it opens it.
 function sessionOf(server: any): Session {
@@ -117,6 +142,8 @@ function sessionOf(server: any): Session {
     // MirrorsPanel can pre-populate "Saved on this node" without
     // another round-trip to the backend.
     mirrors: server.mirrors,
+    // Where its files open the first time in the tab (#463).
+    startDir: server.start_dir || "",
     serverUuid: server.uuid ?? null,
     // Commands to auto-run once on the first terminal (see SessionView).
     runOnConnect: server.run_on_connect || "",
@@ -127,13 +154,6 @@ function sessionOf(server: any): Session {
     runOnConnectHeld: (server.held || []).includes("run_on_connect"),
   };
 }
-
-const hexToRgb = (hex: string) => {
-  const r = parseInt(hex.slice(1, 3), 16);
-  const g = parseInt(hex.slice(3, 5), 16);
-  const b = parseInt(hex.slice(5, 7), 16);
-  return `${r} ${g} ${b}`;
-};
 
 function DesktopApp() {
   const t = useT();
@@ -312,6 +332,30 @@ function DesktopApp() {
       return next;
     });
   }, []);
+  // Tabs moved into windows of their own (util/detach), by window label: the
+  // tab as it was here, and how it is there now, as its window tells. It
+  // comes back here when its window closes.
+  // The ref is always the latest: the windows' events read it, and may come
+  // before a render.
+  type DetachedTab = { label: string; session: Session; status: string; prompt: boolean };
+  const [detached, setDetached] = useState<Record<string, DetachedTab>>({});
+  const detachedRef = useRef(detached);
+  const updateDetached = (change: (prev: Record<string, DetachedTab>) => Record<string, DetachedTab>) => {
+    const next = change(detachedRef.current);
+    if (next === detachedRef.current) return;
+    detachedRef.current = next;
+    setDetached(next);
+  };
+  const detachedTabOf = (sid: string) => Object.values(detachedRef.current).find((d) => d.session.id === sid);
+  // Windows lost before their tab had left here (detachTab sees to them).
+  const lostWindows = useRef(new Set<string>());
+  // Locks so far: a tab that finishes moving after one doesn't stay open.
+  const lockCount = useRef(0);
+  // The window whose tab is dragged over this one by its chip: letting go
+  // puts the tab back here.
+  const [dropHint, setDropHint] = useState<string | null>(null);
+  // Why a tab couldn't move, at the top of the window.
+  const [windowNote, showWindowNote] = useWindowNote();
   // Each saved server's open tab, as its dot shows it on the server's card.
   const serverTabs = useMemo(() => {
     const open: Record<number, string> = {};
@@ -319,8 +363,12 @@ function DesktopApp() {
       if (s.serverId == null) continue;
       open[s.serverId] = promptSessions.has(s.id) ? "waiting" : (sessionStatuses[s.id] ?? "connecting");
     }
+    for (const d of Object.values(detached)) {
+      if (d.session.serverId == null) continue;
+      open[d.session.serverId] = d.prompt ? "waiting" : d.status;
+    }
     return open;
-  }, [sessions, sessionStatuses, promptSessions]);
+  }, [sessions, sessionStatuses, promptSessions, detached]);
   // The tabs' order on the strip, by session id: dragging a tab changes it,
   // and a new tab goes at the end. The sessions keep their own order, so
   // their views are never moved around in the page.
@@ -335,6 +383,12 @@ function DesktopApp() {
     for (const s of sessions) if (byId.has(s.id)) out.push(s);
     return out;
   }, [sessions, tabOrder]);
+  // A closed tab leaves the order: opened again, it goes at the end, and the
+  // next profile, whose tabs are numbered the same way, doesn't get its places.
+  useEffect(() => {
+    const open = new Set(sessions.map((s) => s.id));
+    setTabOrder((prev) => (prev.every((id) => open.has(id)) ? prev : prev.filter((id) => open.has(id))));
+  }, [sessions]);
   // The tab being dragged along the strip, once it has moved.
   const [draggingTab, setDraggingTab] = useState<string | null>(null);
   // The + after the tabs: its menu opens under it.
@@ -392,7 +446,16 @@ function DesktopApp() {
   // Commands↔Notes switch lets the user narrow both lists with the same
   // typing — filter is applied against whichever array is active.
   const [libraryQuery, setLibraryQuery] = useState("");
-  const [libraryTab, setLibraryTab] = useState<"commands" | "notes">("commands");
+  const [libraryTab, setLibraryTab] = useState<"commands" | "notes" | "scripts">("commands");
+  // The commands' open folder, and the folders whose subfolders show
+  // (LibraryCommands). Here for the same reason.
+  const [libraryFolder, setLibraryFolder] = useState<string | null>(null);
+  const [libraryUnfolded, setLibraryUnfolded] = useState<ReadonlySet<string>>(new Set());
+  // The Scripts tab keeps its own list (ScriptsTab); this copy is for the
+  // count, and `scriptsReload` has the tab load again after a sync.
+  const [libraryScripts, setLibraryScripts] = useState<ScriptItem[]>([]);
+  const [scriptsReload, setScriptsReload] = useState(0);
+  const libraryScriptsRef = useRef<ScriptsTabHandle | null>(null);
 
   const [isCredPanelOpen, setIsCredPanelOpen] = useState(false);
   const [editCredData, setEditCredData] = useState<any>(EMPTY_CRED);
@@ -411,7 +474,8 @@ function DesktopApp() {
   const defaultNode = {
     id: null as number | null,
     // "ssh", "rdp" (issue #3: it opens in the system's RDP app), "telnet"
-    // (#179: it opens in a terminal, over telnet), "vnc" (its screen in the tab)
+    // (#179: it opens in a terminal, over telnet), "serial" (#451: a terminal
+    // on a serial port of this computer), "vnc" (its screen in the tab)
     // or one of the FTP kinds (its files in the tab; util/serverProtocol).
     protocol: "ssh" as ServerProtocol,
     // An RDP server's window and sharing on this device (util/rdpOptions).
@@ -422,6 +486,12 @@ function DesktopApp() {
     logChoice: "default",
     // A VNC server's speed and quality on this device (util/vncOptions).
     vncOptions: { ...DEFAULT_VNC_OPTIONS },
+    // A serial port's line settings (#451): synced with the node
+    // (util/serialSettings); its name is the host.
+    serial: { ...DEFAULT_SERIAL },
+    // The network card its connections leave by on this device; null is
+    // Automatic (util/networkCards).
+    networkCard: null as NetworkCardChoice | null,
     name: "", host: "", port: 22, username: "", password: "",
     // "custom_pass" picked as default because most users adding a new
     // server have a password in hand; the vault option is mainly useful
@@ -433,7 +503,11 @@ function DesktopApp() {
     // autoOpen = open the tab without connecting (any kind of server).
     autostart: false,
     autoOpen: false,
-    mirrors: [] as { local: string, remote: string, soft_delete: boolean, excludes: string[], conflict_resolution: string }[],
+    mirrors: [] as { local: string, remote: string, soft_delete: boolean, excludes: string[], includes: string[], direction: string, conflict_resolution: string }[],
+    // The folders its files open in (#463): on the server, synced with it, and
+    // on this computer, this device's own (util/startFolders).
+    startDir: "" as string,
+    startDirHere: "" as string,
     color: null as string | null,
     // Free-form per-node description / runbook text. Lives on the server row
     // in the encrypted vault. Empty string by default — the textarea in the
@@ -546,8 +620,8 @@ function DesktopApp() {
     return () => clearTimeout(t);
   }, [isKeyPanelOpen]);
   const [appSettings, setAppSettings] = useState({
-    primaryColor: localStorage.getItem('submarine-primary-color') || '#60a5fa',
-    backgroundColor: localStorage.getItem('submarine-bg-color') || '#0a0a0c',
+    primaryColor: readPrimaryColor(),
+    backgroundColor: readBackgroundColor(),
     terminalFontSize: readFontSize(),
     // '' = the built-in cross-platform monospace stack (see util/terminalFont).
     terminalFontFamily: readFontFamily(),
@@ -568,6 +642,9 @@ function DesktopApp() {
     // On by default: tabs show the title a program sets after their name. See
     // util/terminalTitle.
     showTerminalTitles: readShowTerminalTitles(),
+    // Off by default: a program on the server may put what it copies on this
+    // device's clipboard (OSC 52). See util/osc52.
+    serverCopy: readServerCopy(),
     // On by default: logins may use keys from an ssh-agent on this computer.
     // See util/sshAgent.
     useSshAgent: readUseSshAgent(),
@@ -587,15 +664,18 @@ function DesktopApp() {
     // Off by default: the update notice tells about full releases only. See
     // util/updateChannel.
     updateBeta: readUpdateBeta(),
+    // On by default: the recent servers for the row on the Servers page
+    // (the pinned ones show either way). See util/recentServers.
+    showRecentServers: readShowRecent(),
+    // On by default: the Servers page's "This PC" row (Windows). See
+    // util/localShells.
+    showThisPc: readShowThisPc(),
   });
 
   useEffect(() => {
-    const rgb = hexToRgb(appSettings.primaryColor);
-    document.documentElement.style.setProperty('--primary', rgb);
-    document.documentElement.style.setProperty('--primary-hex', appSettings.primaryColor);
-    document.documentElement.style.setProperty('--background', appSettings.backgroundColor);
-    localStorage.setItem('submarine-primary-color', appSettings.primaryColor);
-    localStorage.setItem('submarine-bg-color', appSettings.backgroundColor);
+    applyTheme(appSettings.primaryColor, appSettings.backgroundColor);
+    localStorage.setItem(PRIMARY_COLOR_KEY, appSettings.primaryColor);
+    localStorage.setItem(BG_COLOR_KEY, appSettings.backgroundColor);
     localStorage.setItem(FONT_SIZE_KEY, appSettings.terminalFontSize.toString());
     localStorage.setItem(FONT_FAMILY_KEY, appSettings.terminalFontFamily);
     localStorage.setItem(UI_FONT_FAMILY_KEY, appSettings.uiFontFamily);
@@ -607,6 +687,7 @@ function DesktopApp() {
     localStorage.setItem(MIN_CONTRAST_KEY, appSettings.terminalMinContrast ? 'on' : 'off');
     localStorage.setItem(USE_LOCAL_SHELL_KEY, appSettings.useLocalShell ? 'on' : 'off');
     localStorage.setItem(SHOW_TERMINAL_TITLES_KEY, appSettings.showTerminalTitles === false ? 'off' : 'on');
+    localStorage.setItem(SERVER_COPY_KEY, appSettings.serverCopy ? 'on' : 'off');
     localStorage.setItem(USE_SSH_AGENT_KEY, appSettings.useSshAgent ? 'on' : 'off');
     // Monitoring reads it at each connect, in the background. A phone or
     // tablet has no ssh-agent (see readUseSshAgentForMonitor).
@@ -618,6 +699,8 @@ function DesktopApp() {
     localStorage.setItem('submarine-auto-sync', appSettings.autoSync ? 'on' : 'off');
     localStorage.setItem('submarine-sync-interval-min', String(appSettings.syncIntervalMin));
     localStorage.setItem(UPDATE_BETA_KEY, appSettings.updateBeta ? 'on' : 'off');
+    localStorage.setItem(SHOW_RECENT_KEY, appSettings.showRecentServers === false ? 'off' : 'on');
+    localStorage.setItem(SHOW_THIS_PC_KEY, appSettings.showThisPc === false ? 'off' : 'on');
     // Tell already-mounted terminals to re-fit with the new font size / face.
     // Without this dispatch the listener in TerminalView is dead code and
     // users have to close+reopen every terminal to see a size change.
@@ -666,6 +749,7 @@ function DesktopApp() {
         setSessionStatuses(prev => { const { [sessId]: _, ...rest } = prev; return rest; });
         clearTabName(sessId);
         clearOscTitle(sessId);
+        forgetScriptRun(sessId);
         setActiveView(prev => (prev === sessId ? "nodes" : prev));
         // Purge the closing session from broadcast state so a stale id doesn't
         // linger in the target set (would let a user re-enable broadcast and
@@ -734,6 +818,22 @@ function DesktopApp() {
     window.addEventListener("submarine-held-changed", onHeldChanged);
     return () => window.removeEventListener("submarine-held-changed", onHeldChanged);
   }, [refreshServers]);
+  // An open tab's saved mirrors follow its server row: the Mirror panel saves
+  // into it, and the server form or a sync can change or remove them while
+  // the tab is open. A Play on the list from when the tab opened would run
+  // an old mirror and write it back.
+  useEffect(() => {
+    setSessions(prev => {
+      let changed = false;
+      const next = prev.map(s => {
+        const row = s.serverId ? servers.find(r => r.id === s.serverId) : undefined;
+        if (!row || row.mirrors === s.mirrors) return s;
+        changed = true;
+        return { ...s, mirrors: row.mirrors };
+      });
+      return changed ? next : prev;
+    });
+  }, [servers]);
   // Allow what this device holds back for a server (see the review dialog in
   // the server list), then show the list as it now is.
   const allowHeld = useCallback(async (serverId: number, items: string[]) => {
@@ -765,6 +865,12 @@ function DesktopApp() {
     try { setNotes((await invoke("get_notes")) as any[]); }
     catch (e) { addLog(`SYNC_NOTES: ${e}`, "error"); }
   };
+  const refreshScripts = async () => {
+    try {
+      setLibraryScripts(await invoke<ScriptItem[]>("get_scripts"));
+      setScriptsReload((n) => n + 1);
+    } catch (e) { addLog(`SYNC_SCRIPTS: ${e}`, "error"); }
+  };
   const refreshAll = async () => {
     await Promise.all([
       refreshServers(),
@@ -773,6 +879,7 @@ function DesktopApp() {
       refreshFolders(),
       refreshCommands(),
       refreshNotes(),
+      refreshScripts(),
     ]);
   };
 
@@ -781,7 +888,7 @@ function DesktopApp() {
   // Reload both lists when the Library view is opened so it never shows
   // a stale copy of what the panel just added.
   useEffect(() => {
-    if (activeView === "library") { refreshCommands(); refreshNotes(); }
+    if (activeView === "library") { refreshCommands(); refreshNotes(); refreshScripts(); }
     // refreshCommands/refreshNotes are plain functions (new each render);
     // listing them would re-fire on every render. They read no state.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -996,14 +1103,78 @@ function DesktopApp() {
     };
   }, [isUnlocked, appSettings.autoSync, appSettings.syncIntervalMin, quietSync]);
 
+  // The servers this device connected to last (the Recent row on the Servers
+  // page): a server goes first each time a tab of it reaches "connected".
+  // Nothing is kept while Settings has "Keep recent servers" off.
+  // Read and written through storage, so a late caller (a quick connect's
+  // save) still works on the newest list.
+  const [recentServers, setRecentServers] = useState<RecentServer[]>([]);
+  // The ones pinned in front of them: kept with the switch off too.
+  const [pinnedServers, setPinnedServers] = useState<string[]>([]);
+  useEffect(() => {
+    setRecentServers(activeProfile ? readRecent(activeProfile) : []);
+    setPinnedServers(activeProfile ? readPinned(activeProfile) : []);
+  }, [activeProfile]);
+  const showRecent = appSettings.showRecentServers !== false;
+  const noteRecent = useCallback((uuid: string) => {
+    if (!activeProfile || !showRecent) return;
+    const known = new Set<string>(servers.map((s) => s.uuid).filter(Boolean));
+    const next = withRecent(readRecent(activeProfile), uuid, Date.now(), known, new Set(readPinned(activeProfile)));
+    writeRecent(activeProfile, next);
+    setRecentServers(next);
+  }, [activeProfile, servers, showRecent]);
+  const pinServer = useCallback((uuid: string, pin: boolean) => {
+    if (!activeProfile) return;
+    const known = new Set<string>(servers.map((s) => s.uuid).filter(Boolean));
+    const next = withPin(readPinned(activeProfile), uuid, pin, known);
+    writePinned(activeProfile, next);
+    setPinnedServers(next);
+  }, [activeProfile, servers]);
+  // Turned off: the recent servers go, with every profile's list on this
+  // device. The pinned ones stay.
+  useEffect(() => {
+    if (showRecent) return;
+    forgetAllRecent();
+    setRecentServers([]);
+  }, [showRecent]);
+  // One server out of Recent, or all of them (null).
+  const forgetRecent = useCallback((uuid: string | null) => {
+    if (!activeProfile) return;
+    const next = uuid ? readRecent(activeProfile).filter((e) => e.uuid !== uuid) : [];
+    writeRecent(activeProfile, next);
+    setRecentServers(next);
+  }, [activeProfile]);
+  // A quick connect's tab has no saved server until save_quick_connect_node
+  // answers: its uuid, by session id, once it has one.
+  const quickUuids = useRef<Record<string, string>>({});
+  // The statuses as the last run below saw them: a tab counts once per
+  // connect, not on every render while it stays connected.
+  const statusesSeen = useRef<Record<string, string>>({});
+  // Tabs handed back connected from a window of their own (util/detach): the
+  // same connection, not a new one.
+  const handedBack = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    const before = statusesSeen.current;
+    statusesSeen.current = sessionStatuses;
+    for (const [id, status] of Object.entries(sessionStatuses)) {
+      if (status !== "connected" || before[id] === "connected") continue;
+      if (handedBack.current.delete(id)) continue;
+      const uuid = sessions.find((s) => s.id === id)?.serverUuid ?? quickUuids.current[id];
+      if (uuid) noteRecent(uuid);
+    }
+  }, [sessionStatuses, sessions, noteRecent]);
+
   // What this device keeps for a server and the sync doesn't: it goes with the server.
   const forgetServer = (s: { id: number; uuid?: string | null }) => {
     if (activeProfile) forgetServerBookmarks(activeProfile, s.id);
     if (s.uuid) {
+      forgetRecent(s.uuid);
+      pinServer(s.uuid, false);
       forgetRdpOptions(s.uuid);
       forgetSessionKeep(s.uuid);
       forgetServerLogChoice(s.uuid);
       forgetVncOptions(s.uuid);
+      forgetStartFolderHere(s.uuid);
     }
   };
 
@@ -1207,7 +1378,8 @@ function DesktopApp() {
   useEffect(() => {
     let unlisten: (() => void) | null = null;
     appWindow.onCloseRequested(async (event) => {
-      const n = sessionsRef.current.length;
+      // The tabs in windows of their own close with this one too.
+      const n = sessionsRef.current.length + Object.keys(detachedRef.current).length;
       if (n === 0) return; // nothing to lose — let the close proceed
       event.preventDefault();
       const ok = await confirm({
@@ -1251,10 +1423,12 @@ function DesktopApp() {
   // there are open SSH sessions because they will be torn down — accidental
   // double-clicks on the lock icon shouldn't kill the user's terminal work.
   const handleLogout = async () => {
-    if (sessions.length > 0) {
+    // The tabs in windows of their own are open sessions too.
+    const open = sessions.length + Object.keys(detachedRef.current).length;
+    if (open > 0) {
       const ok = await confirm({
         title: t("Switch profile?"),
-        message: tn(sessions.length, "You have {count} open session. Switching will disconnect it and take you back to the profile picker.", "You have {count} open sessions. Switching will disconnect them all and take you back to the profile picker."),
+        message: tn(open, "You have {count} open session. Switching will disconnect it and take you back to the profile picker.", "You have {count} open sessions. Switching will disconnect them all and take you back to the profile picker."),
         okLabel: t("Switch"),
         cancelLabel: t("Stay"),
         destructive: true,
@@ -1292,10 +1466,10 @@ function DesktopApp() {
     try { await ai.persist(); }
     catch (e) {
       const lockAnyway = await confirm({
-        title: "Lock without saving?",
-        message: `The AI assistant's chats and settings couldn't be saved: ${errText(e)}\n\nIf you lock now, what changed in them since the last good save is lost.`,
-        okLabel: "Lock anyway",
-        cancelLabel: "Stay",
+        title: t("Lock without saving?"),
+        message: t("The AI assistant's chats and settings couldn't be saved: {error}\n\nIf you lock now, what changed in them since the last good save is lost.", { error: errText(e) }),
+        okLabel: t("Lock anyway"),
+        cancelLabel: t("Stay"),
         destructive: true,
         safeDefault: true,
       });
@@ -1307,7 +1481,13 @@ function DesktopApp() {
     // limit: one tab stuck on a server that stopped answering must not
     // keep the profile open, with its key in memory, while the screen
     // still waits for the lock.
-    const disconnects = sessions.map((s) =>
+    // The windows tabs moved into close first, without going back here: a
+    // tab moving meanwhile stays here, or closes with its window
+    // (lockCount).
+    lockCount.current += 1;
+    await invoke("detach_close").catch(() => {});
+    const away = Object.values(detachedRef.current).map((d) => d.session);
+    const disconnects = [...sessions, ...away].map((s) =>
       invoke("disconnect_session", { sessionId: s.id })
         .catch((e) => console.error("disconnect on logout failed:", e)));
     await Promise.race([
@@ -1330,10 +1510,14 @@ function DesktopApp() {
     setIsUnlocked(false);
     setActiveProfile(null);
     setSessions([]);
+    updateDetached(() => ({}));
+    lostWindows.current.clear();
+    setDropHint(null);
     setTabNames({});
     setOscTitles({});
+    forgetScriptRuns();
     setActiveView("nodes");
-    setServers([]); setCredentials([]); setSshKeys([]); setFolders([]); setCommands([]); setNotes([]);
+    setServers([]); setCredentials([]); setSshKeys([]); setFolders([]); setCommands([]); setNotes([]); setLibraryScripts([]);
     // The next profile numbers its servers from 1 too, so anything kept by
     // session id would land on its sessions: an armed broadcast most of all.
     broadcast.disable();
@@ -1350,11 +1534,24 @@ function DesktopApp() {
     setNewNode(defaultNode);
     setEditCredData(EMPTY_CRED);
     setEditKeyData(EMPTY_KEY);
+    // Nor this profile's lines in the Activity log: they name its servers.
+    setLogs([]);
     addLog(t("Profile locked."), "info");
   };
 
-  const openServer = async (server: any) => {
+  /** `stay`: the tab opens (and connects) behind the view that asked, as a
+   *  chat with several servers asks for its servers. */
+  const openServer = async (server: any, stay = false) => {
     const sessionId = `session-${server.id}`;
+    // Its tab is in a window of its own: that window comes to the front (a
+    // second tab here would have the same session).
+    const away = detachedTabOf(sessionId);
+    if (away) {
+      if (await invoke<boolean>("detach_focus", { label: away.label }).catch(() => false)) return false;
+      // The window is gone without a word: the tab opens here anew.
+      updateDetached((prev) => { const { [away.label]: _, ...rest } = prev; return rest; });
+      await invoke("disconnect_session", { sessionId }).catch(() => {});
+    }
     const existing = sessions.find(s => s.id === sessionId);
     if (!existing) {
       // Someone moved this server and this device hasn't allowed it: it still
@@ -1378,7 +1575,7 @@ function DesktopApp() {
       window.dispatchEvent(new CustomEvent(`session-reconnect-${sessionId}`));
     }
 
-    setActiveView(sessionId);
+    if (!stay) setActiveView(sessionId);
     return true;
   };
 
@@ -1396,15 +1593,23 @@ function DesktopApp() {
       if (!server) return;
       void openServerRef.current(server).then((opened) => {
         // Only an SSH session has an AI tab to show.
-        const ssh = !["rdp", "telnet", "vnc"].includes(server.protocol);
+        const ssh = !["rdp", "telnet", "vnc", "serial"].includes(server.protocol);
         if (opened && ssh) requestAiFocus(`session-${server.id}`, chatId ?? null);
       });
     };
+    // A chat with several servers connects one, behind the chat, or shows its tab.
+    const connectForAi = (e: Event) => {
+      const { serverUuid, show } = (e as CustomEvent<AiConnectDetail>).detail ?? {};
+      const server = serversRef.current.find((s) => s.uuid === serverUuid);
+      if (server) void openServerRef.current(server, !show);
+    };
     window.addEventListener(AI_OPEN_EVENT, showAi);
     window.addEventListener(AI_OPEN_SERVER_EVENT, openForAi);
+    window.addEventListener(AI_CONNECT_EVENT, connectForAi);
     return () => {
       window.removeEventListener(AI_OPEN_EVENT, showAi);
       window.removeEventListener(AI_OPEN_SERVER_EVENT, openForAi);
+      window.removeEventListener(AI_CONNECT_EVENT, connectForAi);
     };
   }, []);
 
@@ -1418,6 +1623,22 @@ function DesktopApp() {
     return m;
   }, [sessions, sessionStatuses]);
   const aiServerNames = useMemo(() => Object.fromEntries(servers.filter((s) => s.uuid).map((s) => [s.uuid, s.name])), [servers]);
+  // The servers a chat with several can have (SSH and FTP), and each one's tab.
+  useEffect(() => {
+    setAiServers(
+      servers
+        .filter((s) => s.uuid && (serverProtocol(s.protocol) === "ssh" || isFtp(s.protocol)))
+        .map((s) => {
+          const tab = serverTabs[s.id];
+          const sid = aiSessions[s.uuid] ?? null;
+          const state: AiServerState = sid ? "connected" : tab === "waiting" ? "waiting" : tab === "connecting" ? "connecting" : "closed";
+          const host = s.host ? `${s.username ? `${s.username}@` : ""}${s.host}` : "";
+          return { uuid: s.uuid, name: s.name || host || "Server", detail: host, ftp: isFtp(s.protocol), state, sessionId: sid };
+        }),
+    );
+  }, [servers, serverTabs, aiSessions]);
+  // Gone with the profile: the next one's sessions have the same ids.
+  useEffect(() => () => setAiServers([]), []);
 
   // The agent gateway, for the rail: how much waits on the Agents page, and
   // whether it is on at all (the page reports both).
@@ -1429,6 +1650,29 @@ function DesktopApp() {
     const server = serversRef.current.find((s) => s.uuid === uuid);
     if (server) void openServerRef.current(server);
   }, []);
+
+  // This computer's shells (#442, util/localShells), for the Servers page's
+  // "This PC" row: asked again each time the page shows (a WSL distribution
+  // may have been added since).
+  const [localShells, setLocalShells] = useState<LocalShell[]>([]);
+  useEffect(() => {
+    if (activeView !== "nodes" || appSettings.showThisPc === false) return;
+    let gone = false;
+    listLocalShells(true).then((list) => { if (!gone) setLocalShells(list); });
+    return () => { gone = true; };
+  }, [activeView, appSettings.showThisPc]);
+  // A shell on this computer: a tab of its own each time, nothing saved.
+  const localSeq = useRef(0);
+  const openLocal = useCallback((shell: LocalShell) => {
+    const sessionId = `session-local-${Date.now()}-${++localSeq.current}`;
+    setSessions((prev: Session[]) => [...prev, {
+      id: sessionId,
+      serverId: 0,
+      serverName: localShellLabel(shell, t),
+      local: { id: shell.id, name: shell.name, kind: shell.kind },
+    }]);
+    setActiveView(sessionId);
+  }, [t]);
 
   // Spawn a session from inline Quick Connect auth AND leave behind a reusable
   // node in the root directory so the target can be reconnected later without
@@ -1471,8 +1715,19 @@ function DesktopApp() {
     addLog(t("Quick connect → {name}", { name: displayName }), "info");
     // Persist a root-level profile for reuse. Best-effort: a failure here must
     // never block the live connection the user just asked for.
-    invoke("save_quick_connect_node", { auth })
-      .then(() => { refreshServers(); bumpSync(); addLog(t("Saved node → {name}", { name: displayName }), "success"); })
+    invoke<number>("save_quick_connect_node", { auth })
+      .then((id) => {
+        refreshServers(); bumpSync(); addLog(t("Saved node → {name}", { name: displayName }), "success");
+        // The saved server goes into Recent like any other: now if the tab
+        // has connected already, else when it does. A failed list is logged
+        // by refreshServers above; Recent only misses this connect then.
+        invoke<any[]>("get_servers").then((list) => {
+          const uuid = list.find((s) => s.id === id)?.uuid;
+          if (!uuid) return;
+          quickUuids.current[sessionId] = uuid;
+          if (statusesSeen.current[sessionId] === "connected") noteRecent(uuid);
+        }, () => {});
+      })
       .catch((e) => addLog(`QUICK_NODE_SAVE_FAILED: ${e}`, "error"));
   };
 
@@ -1501,6 +1756,8 @@ function DesktopApp() {
       sessionKeep: readSessionKeep(server.uuid),
       logChoice: readServerLogChoice(server.uuid),
       vncOptions: readVncOptions(server.uuid),
+      serial: serialOf(server.serial),
+      networkCard: await readServerNetworkCard(server.id).catch(() => null),
       name: server.name || "",
       host: server.host || "",
       port: server.port || 22,
@@ -1517,6 +1774,8 @@ function DesktopApp() {
       autostart: !!server.autostart,
       autoOpen: !!server.auto_open,
       mirrors: parseObjectList(server.mirrors).map(normalizeMirror),
+      startDir: server.start_dir || "",
+      startDirHere: readStartFolderHere(server.uuid),
       color: server.color ?? null,
       notes: server.notes || "",
       runOnConnect: server.run_on_connect || "",
@@ -1703,14 +1962,18 @@ function DesktopApp() {
     question: (opened) => unsavedQuestion("key", !opened.id, opened.name),
   });
 
-  // Closing a tab, from its ×, a middle click, its menu or the phone's list:
+  // Closing a tab, from its ×, its keys or click (a middle click by default;
+  // Settings → Keyboard shortcuts), its menu or the phone's list:
   // the connection goes, with the tab's name and its broadcast, split and
   // Wall places. With `ask`, a live connection is asked about first.
   const closeTab = async (sid: string, ask: boolean) => {
     if (ask && sessionStatuses[sid] === "connected") {
       const ok = await confirm({
         title: t("Close this session?"),
-        message: t("The connection will be dropped."),
+        // A shell on this computer (#442) has no connection: its programs end.
+        message: sessions.find((x) => x.id === sid)?.local
+          ? t("The shells in this tab end, and what runs in them.")
+          : t("The connection will be dropped."),
         okLabel: t("Close"),
         destructive: true,
       });
@@ -1720,6 +1983,7 @@ function DesktopApp() {
     setSessions(prev => prev.filter(x => x.id !== sid));
     setSessionStatuses(prev => { const { [sid]: _, ...rest } = prev; return rest; });
     clearTabName(sid);
+    forgetScriptRun(sid);
     broadcast.removeSession(sid);
     setMergedSessionIds(prev => {
       const next = prev.filter(id => id !== sid);
@@ -1729,32 +1993,249 @@ function DesktopApp() {
     setActiveView(prev => (prev === sid ? "nodes" : prev));
   };
 
+  const closeTabRef = useRef(closeTab);
+  closeTabRef.current = closeTab;
+
+  // A tab whose window was lost (a crash, a reload) opens here again, in
+  // front, and connects anew: what its window showed is gone with it. Its
+  // view here goes first, so the tab starts over.
+  const reopenLost = async (sess: Session) => {
+    const locks = lockCount.current;
+    flushSync(() => setSessions((prev) => (prev.some((s) => s.id === sess.id) ? prev.filter((s) => s.id !== sess.id) : prev)));
+    await invoke("disconnect_session", { sessionId: sess.id }).catch(() => {});
+    // The profile was locked meanwhile: the tab went with it.
+    if (lockCount.current !== locks) return;
+    setSessions((prev) => (prev.some((s) => s.id === sess.id) ? prev : [...prev, sess]));
+    setMergedSessionIds([]);
+    setActiveView(sess.id);
+    showWindowNote(t("A tab's window closed unexpectedly. The tab is back here."));
+  };
+
+  // A server tab moves into a window of its own (util/detach), still
+  // connected: from its menu, its key (Settings → Keyboard shortcuts), or
+  // dragged off the strip (`atPointer`: the window opens under the pointer).
+  // It leaves the strip, keeping its name and place there for its return.
+  const detaching = useRef(new Set<string>());
+  const detachTab = async (sid: string, atPointer: boolean) => {
+    if (!CAN_DETACH || detaching.current.has(sid)) return;
+    const sess = sessions.find((s) => s.id === sid);
+    if (!sess) return;
+    const why = sessionBlocked(sid);
+    if (why) {
+      showWindowNote(why);
+      return;
+    }
+    detaching.current.add(sid);
+    const locks = lockCount.current;
+    const name = tabNames[sid];
+    try {
+      const label = await moveToNewWindow(
+        name ?? sess.serverName,
+        atPointer,
+        async (): Promise<SessionPackage> => ({
+          kind: "session",
+          session: sess,
+          name,
+          title: oscTitles[sid],
+          profile: activeProfile,
+          accent: accentOf(servers.find((x: any) => x.id === sess.serverId)?.color),
+          ...(await freezeSession(sid)),
+        }),
+        () => thawSession(sid),
+      );
+      // The profile was locked meanwhile: the tab goes with it.
+      if (lockCount.current !== locks) {
+        void invoke("detach_close", { labels: [label] }).catch(() => {});
+        void invoke("disconnect_session", { sessionId: sid }).catch(() => {});
+        return;
+      }
+      const lost = lostWindows.current.delete(label);
+      if (!lost) {
+        updateDetached((prev) => ({
+          ...prev,
+          [label]: { label, session: sess, status: sessionStatuses[sid] ?? "connecting", prompt: promptSessions.has(sid) },
+        }));
+      }
+      setSessions((prev) => prev.filter((s) => s.id !== sid));
+      setSessionStatuses((prev) => { const { [sid]: _, ...rest } = prev; return rest; });
+      broadcast.removeSession(sid);
+      setMergedSessionIds((prev) => {
+        const next = prev.filter((id) => id !== sid);
+        return next.length < 2 ? [] : next;
+      });
+      unpinSessionFromWall(sid);
+      handlePromptChange(sid, false);
+      setActiveView((prev) => (prev === sid ? "nodes" : prev));
+      // Its window was lost before the tab had left here.
+      if (lost) void reopenLost(sess);
+    } catch (e) {
+      showWindowNote(joinSentences(t("The tab couldn't move to a new window."), errText(e)));
+    } finally {
+      detaching.current.delete(sid);
+    }
+  };
+  const detachTabRef = useRef(detachTab);
+  detachTabRef.current = detachTab;
+
+  // What the tabs' own windows tell this one (util/detach).
+  useEffect(() => {
+    if (!CAN_DETACH) return;
+    const drop = (label: string) => {
+      updateDetached((prev) => {
+        if (!prev[label]) return prev;
+        const { [label]: _, ...rest } = prev;
+        return rest;
+      });
+      setDropHint((h) => (h === label ? null : h));
+    };
+    // A tab handed back: it opens here again where it was, as it was there.
+    const takeBack = async ({ key, from, to }: Returned) => {
+      const pkg = await invoke<unknown>("detach_take_back", { key }).catch(() => null);
+      const rec = detachedRef.current[from];
+      if (!rec || rec.session.id !== to.sessionId) {
+        // Nothing here waits for it (the profile was locked meanwhile).
+        if (pkg) void invoke("disconnect_session", { sessionId: to.sessionId }).catch(() => {});
+        return;
+      }
+      drop(from);
+      if (!isSessionPackage(pkg) || pkg.session.id !== rec.session.id) {
+        void reopenLost(rec.session);
+        return;
+      }
+      const sid = rec.session.id;
+      setArrivals(pkg, sid);
+      handleSessionTitle(sid, typeof pkg.title === "string" ? pkg.title : "");
+      if (rec.status === "connected") handedBack.current.add(sid);
+      setSessionStatuses((prev) => ({ ...prev, [sid]: rec.status }));
+      setSessions((prev) => (prev.some((s) => s.id === sid) ? prev : [...prev, rec.session]));
+      setMergedSessionIds([]);
+      setActiveView(sid);
+      void invoke("detach_focus", { label: MAIN_WINDOW }).catch(() => {});
+    };
+    // A server tab here comes to the front (one of its terminals is back,
+    // or asked for another).
+    const toFront = (sid: string) => {
+      if (!sessionsRef.current.some((s) => s.id === sid)) return;
+      setMergedSessionIds((m) => (m.length === 0 || m.includes(sid) ? m : []));
+      setActiveView(sid);
+    };
+    const offs = [
+      listen<TabState>(TAB_STATE, (e) => {
+        const { sessionId, status, prompt } = (e.payload ?? {}) as Partial<TabState>;
+        if (typeof sessionId !== "string" || typeof status !== "string") return;
+        const waiting = prompt === true;
+        updateDetached((prev) => {
+          const rec = Object.values(prev).find((d) => d.session.id === sessionId);
+          if (!rec || (rec.status === status && rec.prompt === waiting)) return prev;
+          return { ...prev, [rec.label]: { ...rec, status, prompt: waiting } };
+        });
+      }),
+      listen<{ msg?: unknown; type?: unknown }>(TAB_LOG, (e) => {
+        const { msg, type } = e.payload ?? {};
+        if (typeof msg === "string") addLog(msg, typeof type === "string" ? type : "info");
+      }),
+      // Its tab closed there, or its window did with it disconnected.
+      listen<{ sessionId?: unknown; label?: unknown }>(TAB_ENDED, (e) => {
+        const { sessionId, label } = e.payload ?? {};
+        if (typeof label !== "string") return;
+        const rec = detachedRef.current[label];
+        if (!rec || rec.session.id !== sessionId) return;
+        drop(label);
+        clearTabName(rec.session.id);
+        clearOscTitle(rec.session.id);
+      }),
+      // The text size and the AI page are this window's.
+      listen<unknown>(FONT_SIZE_ASKED, (e) => {
+        window.dispatchEvent(new CustomEvent(FONT_SIZE_REQUEST, { detail: e.payload }));
+      }),
+      listen<unknown>(AI_PAGE_ASKED, (e) => {
+        window.dispatchEvent(new CustomEvent(AI_OPEN_EVENT, { detail: e.payload ?? {} }));
+      }),
+      // A server tab's window, or a terminal's whose tab is here.
+      listen<TabDragging>(TAB_DRAGGING, (e) => {
+        const { label, over, to } = (e.payload ?? {}) as Partial<TabDragging>;
+        if (typeof label !== "string" || to !== MAIN_WINDOW) return;
+        setDropHint((h) => (over === true ? label : h === label ? null : h));
+      }),
+      listen<Returned>(TAB_RETURNED, (e) => {
+        const { key, from, to } = (e.payload ?? {}) as Partial<Returned>;
+        if (typeof key !== "string" || typeof from !== "string" || typeof to?.sessionId !== "string") return;
+        setDropHint((h) => (h === from ? null : h));
+        // A terminal going back to its tab: that tab's view takes it, and
+        // the tab comes to the front when it is here.
+        if (to.terminalId !== undefined) {
+          toFront(to.sessionId);
+          return;
+        }
+        void takeBack({ key, from, to });
+      }),
+      // A new terminal asked for in a terminal's window opens in its tab
+      // (its view does that): the tab comes to the front when it is here.
+      listen<{ sessionId?: unknown }>(TERM_NEW_ASKED, (e) => {
+        if (typeof e.payload?.sessionId === "string") toFront(e.payload.sessionId);
+      }),
+      listen<string>(WINDOW_LOST, (e) => {
+        const label = e.payload;
+        if (typeof label !== "string") return;
+        setDropHint((h) => (h === label ? null : h));
+        const rec = detachedRef.current[label];
+        if (!rec) {
+          lostWindows.current.add(label);
+          return;
+        }
+        drop(label);
+        void reopenLost(rec.session);
+      }),
+    ];
+    // What changes in one window that the others show too.
+    const unrelay = relayWindowEvents([AI_LEVEL_EVENT, AI_CHATS_DELETED_EVENT, "submarine-held-changed"]);
+    return () => {
+      unrelay();
+      for (const off of offs) void off.then((f) => f()).catch(() => {});
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   // The shortcuts that work anywhere in the window (util/shortcuts; Settings →
-  // Keyboard shortcuts): open a server (the + after the last tab), and the
-  // next or the previous tab (Ctrl+Tab and Ctrl+Shift+Tab by default; a
-  // terminal gets Ctrl+Tab as a plain Tab, so the shell loses nothing). In the
-  // capture phase, before a terminal turns the keys into input. Left alone:
+  // Keyboard shortcuts): open a server (the + after the last tab), close the
+  // open tab (asking first while it is connected; no keys by default), the
+  // open tab into a window of its own, and the next or the previous tab
+  // (Ctrl+Tab and Ctrl+Shift+Tab by default; a terminal gets Ctrl+Tab as a
+  // plain Tab, so the shell loses nothing). In the capture phase, before a
+  // terminal turns the keys into input. Left alone:
   // keys in a remote desktop, which are the remote's own (switching its
-  // windows, say), keys while a dialog is open, and the keys Settings is
-  // taking for a shortcut. In the open-a-server menu, its key closes it (see
-  // OpenServerMenu).
+  // windows, say), keys while a dialog or a form is open, and the keys
+  // Settings is taking for a shortcut. In the open-a-server menu, its key
+  // closes it (see OpenServerMenu).
   const orderedSessionsRef = useRef(orderedSessions);
   orderedSessionsRef.current = orderedSessions;
   const activeViewRef = useRef(activeView);
   activeViewRef.current = activeView;
+  const overlayOpenRef = useRef(overlayOpen);
+  overlayOpenRef.current = overlayOpen;
   const openServerButton = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const action = matchShortcut(e, APP_SHORTCUTS);
       if (!action) return;
       if ((e.target as HTMLElement | null)?.closest?.("[data-remote-keys], [data-shortcut-recorder], [data-open-server-menu]")) return;
-      if (document.querySelector('[aria-modal="true"]')) return;
+      if (overlayOpenRef.current || document.querySelector('[aria-modal="true"]')) return;
       if (action === "openServer") {
         const plus = openServerButton.current;
         if (!plus) return;
         e.preventDefault();
         e.stopPropagation();
         if (!e.repeat) setOpenServerAnchor(plus);
+        return;
+      }
+      if (action === "detachTab" || action === "closeTab") {
+        const id = activeViewRef.current;
+        if (!orderedSessionsRef.current.some((s) => s.id === id)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.repeat) return;
+        if (action === "detachTab") void detachTabRef.current(id, false);
+        else void closeTabRef.current(id, true);
         return;
       }
       const list = orderedSessionsRef.current;
@@ -1772,22 +2253,38 @@ function DesktopApp() {
   }, []);
 
   // Dragging a tab along the strip: it moves past a neighbour once the
-  // pointer crosses that neighbour's middle. A drag doesn't select the tab.
-  const tabDrag = useRef<{ id: string; x: number; moved: boolean } | null>(null);
+  // pointer crosses that neighbour's middle. Dragged well below the bar or
+  // out of the window, it moves into a window of its own when let go
+  // (detachTab). A drag doesn't select the tab.
+  const tabDrag = useRef<{ id: string; x: number; y: number; moved: boolean; out: boolean } | null>(null);
   const tabDragged = useRef(false);
-  const startTabDrag = (e: { button: number; clientX: number; target: EventTarget }, id: string) => {
+  const [tabOut, setTabOut] = useState(false);
+  const startTabDrag = (e: { button: number; clientX: number; clientY: number; target: EventTarget }, id: string) => {
     if (e.button !== 0 || (e.target as HTMLElement).closest("[data-tab-close]")) return;
-    tabDrag.current = { id, x: e.clientX, moved: false };
+    tabDrag.current = { id, x: e.clientX, y: e.clientY, moved: false, out: false };
   };
   useEffect(() => {
     const move = (e: PointerEvent) => {
       const d = tabDrag.current;
       if (!d) return;
+      // The button went up where this page didn't hear it: the drag is over.
+      if ((e.buttons & 1) === 0) {
+        finish(false);
+        return;
+      }
       if (!d.moved) {
-        if (Math.abs(e.clientX - d.x) < 6) return;
+        if (Math.abs(e.clientX - d.x) < 6 && (!CAN_DETACH || Math.abs(e.clientY - d.y) < 6)) return;
         d.moved = true;
         setDraggingTab(d.id);
+        // The rest of the drag comes here, out of the window too.
+        try { tabStripEl.current?.setPointerCapture(e.pointerId); } catch { /* the pointer is up already */ }
       }
+      const out = CAN_DETACH && (e.clientY > TAB_OUT_Y || e.clientY < 0 || e.clientX < 0 || e.clientX > window.innerWidth);
+      if (out !== d.out) {
+        d.out = out;
+        setTabOut(out);
+      }
+      if (out) return;
       const strip = tabStripEl.current;
       if (!strip) return;
       const tabs = [...strip.querySelectorAll<HTMLElement>("[data-tab-id]")];
@@ -1798,15 +2295,19 @@ function DesktopApp() {
       next.splice(at, 0, d.id);
       if (next.join("\n") !== now.join("\n")) setTabOrder(next);
     };
-    const end = () => {
+    // `dropped`: let go (not cancelled); off the bar, the tab moves out.
+    const finish = (dropped: boolean) => {
       const d = tabDrag.current;
       tabDrag.current = null;
       if (!d?.moved) return;
       setDraggingTab(null);
+      setTabOut(false);
       // The click that ends a drag doesn't select the tab.
       tabDragged.current = true;
       setTimeout(() => { tabDragged.current = false; }, 0);
+      if (dropped && d.out) void detachTabRef.current(d.id, true);
     };
+    const end = (e: PointerEvent) => finish(e.type === "pointerup");
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", end);
     window.addEventListener("pointercancel", end);
@@ -1841,10 +2342,9 @@ function DesktopApp() {
         if (IS_MOBILE || target.closest('.no-drag')) return;
         toggleMaximize();
       }}
-      className={`h-10 bg-[#08080a] flex items-center justify-between ${
-          IS_MAC ? "pl-[80px] pr-3" : "px-3"
-        } select-none shrink-0 z-50 drag absolute top-0 left-0 right-0`
-      }
+      className={`h-10 bg-shade-08080a flex items-center justify-between ${
+        IS_MAC ? "pl-[80px] pr-3" : "px-3"
+      } select-none shrink-0 z-50 drag absolute top-0 left-0 right-0`}
     >
       {/* The bar's bottom edge, drawn under the tabs: the open tab covers it
           and joins the session's toolbar below. */}
@@ -1917,7 +2417,7 @@ function DesktopApp() {
                 <div className="fixed inset-0 z-[60]" onClick={() => setMobileSessionPickerOpen(false)} />
                 <div
                   role="listbox"
-                  className="absolute z-[70] top-8 left-0 right-0 bg-[#15151a] border border-white/10 rounded-xl shadow-2xl p-1.5 max-h-[60vh] overflow-y-auto custom-scrollbar"
+                  className="absolute z-[70] top-8 left-0 right-0 bg-shade-15151a border border-white/10 rounded-xl shadow-2xl p-1.5 max-h-[60vh] overflow-y-auto custom-scrollbar"
                 >
                   {orderedSessions.map(s => {
                     const st = sessionStatuses[s.id] ?? 'connecting';
@@ -2115,14 +2615,18 @@ function DesktopApp() {
                 if (!mergedSessionIds.includes(s.id)) setMergedSessionIds([]);
                 setActiveView(s.id);
               }}
-              // A middle click closes the tab, as in a browser, asking first
-              // for a live connection. The wheel button's own scrolling
-              // doesn't start.
+              // A middle click (Settings → Keyboard shortcuts) closes the
+              // tab by default, as in a browser, asking first for a live
+              // connection; or it moves the tab into a window of its own.
+              // The wheel button's own scrolling never starts on a tab, set
+              // or not: it would take the next click to end it.
               onMouseDown={(e) => { if (e.button === 1) e.preventDefault(); }}
               onAuxClick={(e) => {
-                if (e.button !== 1) return;
+                const action = matchClick(e.nativeEvent, TAB_CLICKS);
+                if (!action) return;
                 e.preventDefault();
-                void closeTab(s.id, true);
+                if (action === "closeTab") void closeTab(s.id, true);
+                else void detachTab(s.id, false);
               }}
               onContextMenu={(e) => {
                 e.preventDefault();
@@ -2142,7 +2646,7 @@ function DesktopApp() {
               title={isMergedTab ? t("{name} · split beside current view (Ctrl-click to unpair)", { name: fullLabel }) : fullLabel}
               className={`group no-drag relative flex items-center gap-2 h-[33px] pl-3 pr-1.5 rounded-t-lg cursor-pointer shrink-0 transition-colors ${
                 active
-                  ? 'z-10 bg-[#141417] text-zinc-100 border-x border-t border-white/10'
+                  ? 'z-10 bg-shade-141417 text-zinc-100 border-x border-t border-white/10'
                   : isMergedTab
                     ? 'text-primary/90 bg-primary/[0.06] hover:bg-primary/10'
                     : 'text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.04]'
@@ -2230,7 +2734,7 @@ function DesktopApp() {
           onClick={() => scrollTabs(-1)}
           title={t("Show the tabs to the left")}
           aria-label={t("Show the tabs to the left")}
-          className="no-drag absolute left-0 bottom-0 z-20 h-[33px] w-8 flex items-center justify-start pl-1 text-zinc-300 hover:text-white bg-gradient-to-r from-[#08080a] via-[#08080a]/90 to-transparent"
+          className="no-drag absolute left-0 bottom-0 z-20 h-[33px] w-8 flex items-center justify-start pl-1 text-zinc-300 hover:text-white bg-gradient-to-r from-shade-08080a via-shade-08080a/90 to-transparent"
         >
           <ChevronLeft size={15} />
         </button>
@@ -2241,7 +2745,7 @@ function DesktopApp() {
           onClick={() => scrollTabs(1)}
           title={t("Show the tabs to the right")}
           aria-label={t("Show the tabs to the right")}
-          className="no-drag absolute right-0 bottom-0 z-20 h-[33px] w-8 flex items-center justify-end pr-1 text-zinc-300 hover:text-white bg-gradient-to-l from-[#08080a] via-[#08080a]/90 to-transparent"
+          className="no-drag absolute right-0 bottom-0 z-20 h-[33px] w-8 flex items-center justify-end pr-1 text-zinc-300 hover:text-white bg-gradient-to-l from-shade-08080a via-shade-08080a/90 to-transparent"
         >
           <ChevronRight size={15} />
         </button>
@@ -2328,7 +2832,8 @@ function DesktopApp() {
           hangs off the corner so the state is legible at a glance without
           words. Hidden until there are 2+ sessions since a single session
           has no one to broadcast to. */}
-      {sessions.length >= 2 && (
+      {/* Server tabs only: this computer's shells (#442) aren't broadcast to. */}
+      {sessions.filter((x) => !x.local).length >= 2 && (
         <div className="relative no-drag shrink-0 mx-1">
           <button
             type="button"
@@ -2359,7 +2864,7 @@ function DesktopApp() {
                 className="fixed inset-0 z-[60]"
                 onClick={() => setBroadcastMenuOpen(false)}
               />
-              <div className="absolute z-[70] top-full mt-1 right-0 w-[280px] bg-[#15151a] border border-white/10 rounded-lg shadow-2xl p-2 text-[11px]">
+              <div className="absolute z-[70] top-full mt-1 right-0 w-[280px] bg-shade-15151a border border-white/10 rounded-lg shadow-2xl p-2 text-[11px]">
                 <div className="flex items-center justify-between mb-2 px-1">
                   <label className="flex items-center gap-2 cursor-pointer select-none">
                     <input
@@ -2407,7 +2912,8 @@ function DesktopApp() {
                   </span>
                 </div>
                 <div className="max-h-[240px] overflow-y-auto custom-scrollbar mt-2 space-y-0.5">
-                  {orderedSessions.map(s => {
+                  {/* Not this computer's shells: what is typed for the servers never goes to them. */}
+                  {orderedSessions.filter((s) => !s.local).map(s => {
                     const checked = broadcast.targetSessionIds.has(s.id);
                     const st = sessionStatuses[s.id] ?? "connecting";
                     return (
@@ -2482,11 +2988,13 @@ function DesktopApp() {
         // connect (server 0), or once the server has been deleted.
         const targetServerId = sessions.find(s => s.id === targetId)?.serverId ?? 0;
         const targetServer = targetServerId > 0 ? servers.find(sv => sv.id === targetServerId) : undefined;
+        // A shell on this computer (#442): nothing to connect or disconnect; Close ends it.
+        const targetIsLocal = !!sessions.find(s => s.id === targetId)?.local;
         return (
         <>
           <div className="fixed inset-0 z-[60]" onClick={() => { setTabMenu(null); setTabRename(null); }} onContextMenu={(e) => { e.preventDefault(); setTabMenu(null); setTabRename(null); }} />
           <div
-            className="fixed z-[70] bg-[#15151a] border border-white/10 rounded-md shadow-2xl py-1 min-w-[240px] text-[11px] no-drag"
+            className="fixed z-[70] bg-shade-15151a border border-white/10 rounded-md shadow-2xl py-1 min-w-[240px] text-[11px] no-drag"
             style={{ left: Math.min(tabMenu.x, window.innerWidth - 260), top: Math.min(tabMenu.y, window.innerHeight - 380) }}
           >
             {/* The tab's name. The editor opens inside this menu: Enter
@@ -2522,6 +3030,7 @@ function DesktopApp() {
             )}
             {/* A tab that hasn't connected yet (opened at startup, or an RDP
                 tab on a phone) connects; there's nothing to disconnect. */}
+            {!targetIsLocal && (
             <button
               className="w-full text-left px-3 py-1.5 hover:bg-primary/15 hover:text-primary text-zinc-200 flex items-center gap-2"
               onClick={() => {
@@ -2529,7 +3038,8 @@ function DesktopApp() {
                 setTabMenu(null);
               }}
             >{sessionStatuses[targetId] === "idle" ? t("Connect") : t("Reconnect")}</button>
-            {sessionStatuses[targetId] !== "idle" && (
+            )}
+            {!targetIsLocal && sessionStatuses[targetId] !== "idle" && (
               <button
                 className="w-full text-left px-3 py-1.5 hover:bg-white/10 text-zinc-200"
                 onClick={() => {
@@ -2537,6 +3047,16 @@ function DesktopApp() {
                   setTabMenu(null);
                 }}
               >{t("Disconnect")}</button>
+            )}
+            {/* The tab in a window of its own, still connected. */}
+            {CAN_DETACH && (
+              <button
+                className="w-full text-left px-3 py-1.5 hover:bg-primary/15 hover:text-primary text-zinc-200 flex items-center gap-2"
+                onClick={() => {
+                  setTabMenu(null);
+                  void detachTab(targetId, false);
+                }}
+              >{t("Open in new window")}</button>
             )}
 
             {/* Pin/Unpin the session's currently-active terminal to
@@ -2693,6 +3213,12 @@ function DesktopApp() {
                 folders={folders}
                 credentials={credentials}
                 serverTabs={serverTabs}
+                recentServers={recentServers}
+                onForgetRecent={forgetRecent}
+                localShells={appSettings.showThisPc === false ? [] : localShells}
+                onOpenLocal={openLocal}
+                pinnedServers={pinnedServers}
+                onPinServer={pinServer}
                 activeFolderId={activeFolderId}
                 onActiveFolderChange={setActiveFolderId}
                 onOpenServer={openServer}
@@ -2819,7 +3345,7 @@ function DesktopApp() {
                         <div className="col-span-full py-10 text-center text-zinc-600 text-[14px] italic border border-dashed border-white/5 rounded-2xl">{t("Nothing here yet.")}</div>
                       ) : (
                         credentials.map(c => (
-                          <div key={c.id} className="bg-[#16161a] border border-white/5 rounded-xl p-3 group relative hover:border-primary/30 transition-all">
+                          <div key={c.id} className="bg-shade-16161a border border-white/5 rounded-xl p-3 group relative hover:border-primary/30 transition-all">
                             <div className="flex justify-between items-start mb-1">
                               <h4 className="text-[14px] font-bold text-zinc-100 truncate pr-8">{c.name}</h4>
                               <div className="flex items-center gap-2 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:group-has-[:focus-visible]:opacity-100 transition-opacity absolute right-3 top-3">
@@ -2864,7 +3390,7 @@ function DesktopApp() {
                         <div className="col-span-full py-10 text-center text-zinc-600 text-[14px] italic border border-dashed border-white/5 rounded-2xl">{t("No keys saved yet.")}</div>
                       ) : (
                         sshKeys.map((k: any) => (
-                          <div key={k.id} className="bg-[#16161a] border border-white/5 rounded-xl p-3 group relative hover:border-primary/30 transition-all">
+                          <div key={k.id} className="bg-shade-16161a border border-white/5 rounded-xl p-3 group relative hover:border-primary/30 transition-all">
                             <div className="flex justify-between items-start mb-1">
                               <h4 className="text-[14px] font-bold text-zinc-100 truncate pr-8">{k.name}</h4>
                               <div className="flex items-center gap-2 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:group-has-[:focus-visible]:opacity-100 transition-opacity absolute right-3 top-3">
@@ -3001,7 +3527,7 @@ function DesktopApp() {
                               merged tile drops from ~48 px (full chrome)
                               to ~28 px (slim header). */}
                           {isVisible && isTiled && !isFocused && (
-                            <div className="h-7 shrink-0 flex items-center gap-2 px-2 border-b border-white/5 bg-[#111114] text-[10.5px]">
+                            <div className="h-7 shrink-0 flex items-center gap-2 px-2 border-b border-white/5 bg-shade-111114 text-[10.5px]">
                               <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${
                                 (sessionStatuses[sess.id] ?? 'connecting') === 'connected' ? 'bg-emerald-400' :
                                 (sessionStatuses[sess.id] ?? 'connecting') === 'connecting' ? 'bg-amber-400' :
@@ -3029,14 +3555,21 @@ function DesktopApp() {
                           )}
                           <ErrorBoundary
                             label={tabLabel(sess)}
-                            onReset={() => {
-                              setSessions(prev => prev.filter(s => s.id !== sess.id));
-                              clearTabName(sess.id);
-                              clearOscTitle(sess.id);
-                              if (activeView === sess.id) setActiveView("nodes");
-                            }}
+                            // Closed as by its own close: the split, the Wall,
+                            // broadcast and its status forget it too.
+                            onReset={getCloseHandler(sess.id)}
                           >
-                            {sess.protocol === "rdp" ? (
+                            {sess.local ? (
+                              <LocalSessionView
+                                session={sess}
+                                displayName={tabLabel(sess)}
+                                onClose={getCloseHandler(sess.id)}
+                                onStatusChange={handleSessionStatus}
+                                isActiveView={isFocused}
+                                shown={isVisible && viewIsSession}
+                                onSessionTitle={handleSessionTitle}
+                              />
+                            ) : sess.protocol === "rdp" ? (
                               <RdpSessionView
                                 session={sess}
                                 displayName={tabLabel(sess)}
@@ -3067,7 +3600,7 @@ function DesktopApp() {
                                 shown={isVisible && viewIsSession}
                                 onPromptChange={handlePromptChange}
                               />
-                            ) : sess.protocol === "telnet" ? (
+                            ) : sess.protocol === "telnet" || sess.protocol === "serial" ? (
                               <TelnetSessionView
                                 session={sess}
                                 displayName={tabLabel(sess)}
@@ -3111,12 +3644,12 @@ function DesktopApp() {
                 PTY ownership stay with the primary xterm in the
                 session tab. */}
             {activeView === "wall" && (
-              <div className="absolute inset-0 flex flex-col overflow-hidden bg-[#0a0a0d]">
+              <div className="absolute inset-0 flex flex-col overflow-hidden bg-shade-0a0a0d">
                 {/* Toolbar: cols and rows selectors + Add + Clear. Rows
                     default to as many as the tiles need; a number fits
                     that many on screen. On a narrow screen the selectors
                     scroll sideways. */}
-                <div className="h-10 shrink-0 border-b border-white/5 bg-[#111114] flex items-center gap-2 px-3">
+                <div className="h-10 shrink-0 border-b border-white/5 bg-shade-111114 flex items-center gap-2 px-3">
                   <LayoutGrid size={12} className="text-primary/70 shrink-0" />
                   <span className="text-[11px] font-semibold text-zinc-400 shrink-0">
                     {wallItems.length > 0 ? t("Wall · {count}", { count: wallItems.length }) : t("Wall")}
@@ -3211,13 +3744,13 @@ function DesktopApp() {
                         return (
                           <div
                             key={item.id}
-                            className="flex flex-col overflow-hidden border border-white/10 rounded-md bg-[#09090b] shadow-[0_2px_10px_rgba(0,0,0,0.4)] hover:border-primary/30 transition-colors"
+                            className="flex flex-col overflow-hidden border border-white/10 rounded-md bg-shade-09090b shadow-[0_2px_10px_rgba(0,0,0,0.4)] hover:border-primary/30 transition-colors"
                           >
                             {/* Slim tile header — server + terminal
                                 title, quick-jump into the session,
                                 unpin. Terminal body below owns focus
                                 so keystrokes go to xterm directly. */}
-                            <div className="h-7 shrink-0 flex items-center gap-2 px-2 border-b border-white/5 bg-[#141418] text-[10.5px] select-none">
+                            <div className="h-7 shrink-0 flex items-center gap-2 px-2 border-b border-white/5 bg-shade-141418 text-[10.5px] select-none">
                               <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${dotTone}`} />
                               <span className="font-semibold text-zinc-200 truncate">
                                 {tabLabel(sess)}
@@ -3280,7 +3813,7 @@ function DesktopApp() {
                 {wallPickerOpen && (
                   <>
                     <div className="fixed inset-0 z-[65]" onClick={() => setWallPickerOpen(false)} />
-                    <div className="absolute top-12 right-3 z-[66] w-80 max-h-[70vh] bg-[#15151a] border border-white/10 rounded-xl shadow-2xl p-2 flex flex-col">
+                    <div className="absolute top-12 right-3 z-[66] w-80 max-h-[70vh] bg-shade-15151a border border-white/10 rounded-xl shadow-2xl p-2 flex flex-col">
                       <div className="px-2 pb-2 flex items-center justify-between shrink-0">
                         <span className="text-[11px] font-semibold text-zinc-500">
                           {t("Pin terminals")}
@@ -3383,11 +3916,22 @@ function DesktopApp() {
                     (n.title || "").toLowerCase().includes(q) ||
                     (n.body || "").toLowerCase().includes(q))
                 : notes;
+              const filteredScriptCount = q
+                ? libraryScripts.filter(s =>
+                    (s.title || "").toLowerCase().includes(q) ||
+                    (s.body || "").toLowerCase().includes(q)).length
+                : libraryScripts.length;
               const onCommandsTab = libraryTab === "commands";
-              const addLabel = onCommandsTab ? t("Add command") : t("Add note");
+              const onNotesTab = libraryTab === "notes";
+              const onScriptsTab = libraryTab === "scripts";
+              const addLabel = onCommandsTab ? t("Add command") : onNotesTab ? t("Add note") : t("Add script");
               const openAdd = () => {
-                if (onCommandsTab) {
-                  setEditCommandData({ id: null, title: "", content: "", scope: null, is_secret: false, tags: "" });
+                if (onScriptsTab) {
+                  void libraryScriptsRef.current?.beginAdd();
+                } else if (onCommandsTab) {
+                  // Into the folder that is open.
+                  const tags = (libraryFolder && commandFolders(commands).byKey.get(libraryFolder)?.path) || "";
+                  setEditCommandData({ id: null, title: "", content: "", scope: null, is_secret: false, tags });
                   setIsCommandPanelOpen(true);
                 } else {
                   setEditNoteData({ id: null, title: "", body: "" });
@@ -3452,63 +3996,56 @@ function DesktopApp() {
                       <button
                         onClick={() => setLibraryTab("notes")}
                         className={`h-8 px-3 rounded-lg text-[12px] font-semibold transition-all flex items-center gap-1.5 ${
-                          !onCommandsTab
+                          onNotesTab
                             ? "bg-primary/15 text-primary shadow-inner"
                             : "text-zinc-400 hover:text-zinc-100"
                         }`}
                       >
                         <StickyNote size={12} /> {t("Notes")}
-                        <span className={`text-[9px] font-bold ${!onCommandsTab ? "text-primary/70" : "text-zinc-600"}`}>
+                        <span className={`text-[9px] font-bold ${onNotesTab ? "text-primary/70" : "text-zinc-600"}`}>
                           {filteredNotes.length}
+                        </span>
+                      </button>
+                      <button
+                        onClick={() => setLibraryTab("scripts")}
+                        className={`h-8 px-3 rounded-lg text-[12px] font-semibold transition-all flex items-center gap-1.5 ${
+                          onScriptsTab
+                            ? "bg-primary/15 text-primary shadow-inner"
+                            : "text-zinc-400 hover:text-zinc-100"
+                        }`}
+                      >
+                        <FileCode2 size={12} /> {t("Scripts")}
+                        <span className={`text-[9px] font-bold ${onScriptsTab ? "text-primary/70" : "text-zinc-600"}`}>
+                          {filteredScriptCount}
                         </span>
                       </button>
                     </div>
                   </header>
 
                   {onCommandsTab ? (
-                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 pb-10">
-                      {filteredCommands.length === 0 ? (
-                        <div className="col-span-full py-12 text-center text-zinc-500 text-[14px] italic border border-dashed border-white/10 rounded-2xl">
-                          {q ? t('No commands match "{query}".', { query: libraryQuery }) : t("No commands yet.")}
-                        </div>
-                      ) : (
-                        filteredCommands.map(cmd => (
-                          <div key={cmd.id} className="bg-[#16161a] border border-white/5 rounded-2xl p-4 flex flex-col group relative overflow-hidden shadow-inner h-[150px]">
-                            <div className="flex justify-between items-start mb-2">
-                              <h3 className="text-[16px] font-bold text-primary tracking-tight truncate flex-1 flex items-center gap-1.5">
-                                {cmd.is_secret && <Lock size={13} className="text-amber-400 shrink-0" />}
-                                <span className="truncate">{cmd.title}</span>
-                              </h3>
-                              <div className="flex items-center gap-2 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:group-has-[:focus-visible]:opacity-100 transition-opacity">
-                                <button aria-label={t("Edit {name}", { name: cmd.title })} onClick={() => { setEditCommandData({ id: cmd.id, title: cmd.title, content: cmd.content, scope: parseCommandScope(cmd.scope), is_secret: !!cmd.is_secret, tags: cmd.tags || "" }); setIsCommandPanelOpen(true); }} className="text-zinc-500 hover:text-white transition-colors"><Edit2 size={14} /></button>
-                                <button aria-label={t("Delete {name}", { name: cmd.title })} onClick={async () => {
-                                  const ok = await confirm({ title: t("Delete command?"), message: t("“{name}” will be removed.", { name: cmd.title }), destructive: true });
-                                  if (!ok) return;
-                                  invoke("delete_command", { id: cmd.id }).then(() => { refreshCommands(); bumpSync(); }).catch((e) => addLog(`COMMAND_DELETE_ERROR: ${e}`, "error"));
-                                }} className="text-zinc-500 hover:text-red-500 transition-colors"><Trash2 size={14} /></button>
-                              </div>
-                            </div>
-                            <div className="bg-black/30 rounded-xl p-3 border border-white/5 flex-1 relative group-hover:border-primary/20 transition-colors overflow-hidden">
-                              <pre className="text-[12px] text-zinc-400 font-mono whitespace-pre-wrap leading-relaxed line-clamp-3">{cmd.is_secret ? "••••••" : cmd.content}</pre>
-                            </div>
-                            {cmd.tags && (
-                              <div className="mt-2 flex flex-wrap gap-1">
-                                {splitTags(cmd.tags).map((tag) => (
-                                  <span key={tag} className="inline-flex items-center gap-0.5 h-4 px-1.5 rounded-full bg-white/5 border border-white/10 text-[9px] font-semibold text-zinc-400">
-                                    <Tag size={8} /> {tag}
-                                  </span>
-                                ))}
-                              </div>
-                            )}
-                            {parseCommandScope(cmd.scope) && (
-                              <div className="mt-2 flex items-center gap-1.5 text-[11px] text-zinc-400 min-w-0" data-command-scope>
-                                <Server size={11} className="shrink-0 text-zinc-500" />
-                                <span className="truncate">{t("For {scope}", { scope: describeScope(parseCommandScope(cmd.scope), servers, folders) })}</span>
-                              </div>
-                            )}
-                          </div>
-                        ))
-                      )}
+                    <LibraryCommands
+                      commands={commands}
+                      search={libraryQuery}
+                      folder={libraryFolder}
+                      onFolder={setLibraryFolder}
+                      unfolded={libraryUnfolded}
+                      onUnfolded={setLibraryUnfolded}
+                      servers={servers}
+                      serverFolders={folders}
+                      onEdit={(cmd) => {
+                        setEditCommandData({ id: cmd.id, title: cmd.title, content: cmd.content, scope: parseCommandScope(cmd.scope), is_secret: !!cmd.is_secret, tags: cmd.tags || "" });
+                        setIsCommandPanelOpen(true);
+                      }}
+                      onDelete={async (cmd) => {
+                        const ok = await confirm({ title: t("Delete command?"), message: t("“{name}” will be removed.", { name: cmd.title }), destructive: true });
+                        if (!ok) return;
+                        invoke("delete_command", { id: cmd.id }).then(() => { refreshCommands(); bumpSync(); }).catch((e) => addLog(`COMMAND_DELETE_ERROR: ${e}`, "error"));
+                      }}
+                      onChanged={async () => { await refreshCommands(); bumpSync(); }}
+                    />
+                  ) : onScriptsTab ? (
+                    <div className="max-w-3xl w-full space-y-2 pb-10">
+                      <ScriptsTab ref={libraryScriptsRef} search={q} onList={setLibraryScripts} onChanged={bumpSync} reloadKey={scriptsReload} />
                     </div>
                   ) : (
                     <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 pb-10">
@@ -3518,7 +4055,7 @@ function DesktopApp() {
                         </div>
                       ) : (
                         filteredNotes.map(n => (
-                          <div key={n.id} className="bg-[#16161a] border border-white/5 rounded-2xl p-4 flex flex-col group relative overflow-hidden shadow-inner h-[170px]">
+                          <div key={n.id} className="bg-shade-16161a border border-white/5 rounded-2xl p-4 flex flex-col group relative overflow-hidden shadow-inner h-[170px]">
                             <div className="flex justify-between items-start mb-2 gap-2">
                               <h3 className="text-[15px] font-bold text-primary tracking-tight truncate flex-1">{n.title || t("Untitled")}</h3>
                               <div className="flex items-center gap-2 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:group-has-[:focus-visible]:opacity-100 transition-opacity shrink-0">
@@ -3669,6 +4206,11 @@ function DesktopApp() {
         newNode={newNode} setNewNode={setNewNode}
         isEditMode={!!newNode.id}
         onSave={async () => {
+          if (newNode.protocol === "serial" && (!newNode.name || !newNode.host?.trim())) {
+            setFormError(t("Name and Serial port are required."));
+            addLog(t("Name and Serial port are required."), "error");
+            return;
+          }
           if (!newNode.name || !newNode.host) {
             setFormError(t("Name and Host are required."));
             addLog(t("Name and Host are required."), "error");
@@ -3690,7 +4232,7 @@ function DesktopApp() {
             // send nulls so the DB row matches reality. The backend's
             // `normalize_server_identity` enforces this again on the server
             // side as a belt-and-suspenders guarantee.
-            const isInline = newNode.authType === "custom_pass" || newNode.authType === "custom_key";
+            const isInline = newNode.authType === "custom_pass" || newNode.authType === "custom_key" || newNode.authType === "agent";
             // An RDP (issue #3), telnet (#179) or VNC server has a host,
             // port, login (its own or a saved one) and maybe an SSH server to
             // go through; nothing that runs over SSH (forwards, mirrors,
@@ -3701,19 +4243,24 @@ function DesktopApp() {
             const isRdp = newNode.protocol === "rdp";
             const isTelnet = newNode.protocol === "telnet";
             const isVnc = newNode.protocol === "vnc";
+            // A serial port of this computer (#451): its name as the host,
+            // a login typed in the terminal (its password for the key
+            // button), no network port.
+            const isSerial = newNode.protocol === "serial";
             // An FTP server: the same, its saved password for its login.
             const ftpServer = isFtp(newNode.protocol);
-            const payload = isRdp || isTelnet || isVnc || ftpServer ? {
+            const payload = isRdp || isTelnet || isVnc || isSerial || ftpServer ? {
               name: newNode.name,
-              host: newNode.host,
-              port: newNode.port,
+              host: isSerial ? newNode.host.trim() : newNode.host,
+              port: isSerial ? SERIAL_ROW_PORT : newNode.port,
               username: isInline && !isVnc ? (newNode.username?.trim() || null) : null,
               password: newNode.authType === "custom_pass" ? (newNode.password || null) : null,
               credentialId: (newNode.authType === "vault" && newNode.credentialId) ? parseInt(newNode.credentialId) : null,
               folderId: newNode.folderId ? parseInt(newNode.folderId) : null,
-              proxyType: "none",
-              proxyHost: "",
-              proxyPort: 1080,
+              // An FTP server can go through a proxy, as an SSH one can.
+              proxyType: ftpServer ? (newNode.proxyType || "none") : "none",
+              proxyHost: ftpServer ? (newNode.proxyHost || "") : "",
+              proxyPort: ftpServer ? (newNode.proxyPort || 1080) : 1080,
               tunnels: [],
               authType: newNode.authType === "vault" ? "vault" : "custom_pass",
               keyId: null,
@@ -3774,6 +4321,12 @@ function DesktopApp() {
             } catch (e) {
               addLog(`SAVE_RUN_ON_CONNECT_FAILED: ${e}`, "error");
             }
+            // The network card on this device (kept apart from the synced row).
+            try {
+              await writeServerNetworkCard(savedId, newNode.networkCard ?? null, false);
+            } catch (e) {
+              addLog(`SAVE_NETWORK_CARD_FAILED: ${e}`, "error");
+            }
             // ProxyJump target — same separate-write pattern. Empty string
             // means "no jump host" → store NULL.
             try {
@@ -3784,16 +4337,30 @@ function DesktopApp() {
             // At startup: open the tab without connecting, for any kind of
             // server (util/startupChoice; autostart went with the rest above).
             try {
-              const sshServer = !isRdp && !isTelnet && !isVnc && !ftpServer;
+              const sshServer = !isRdp && !isTelnet && !isVnc && !isSerial && !ftpServer;
               await invoke("set_server_auto_open", { id: savedId, value: startupChoice(newNode, sshServer) === "open", persist: false });
             } catch (e) {
               addLog(`SAVE_AUTO_OPEN_FAILED: ${e}`, "error");
             }
             // SSH, RDP, telnet, VNC or FTP: the same separate-write pattern.
             try {
-              await invoke("set_server_protocol", { id: savedId, value: isRdp ? "rdp" : isTelnet ? "telnet" : isVnc ? "vnc" : ftpServer ? newNode.protocol : null, persist: false });
+              await invoke("set_server_protocol", { id: savedId, value: isRdp ? "rdp" : isTelnet ? "telnet" : isVnc ? "vnc" : isSerial ? "serial" : ftpServer ? newNode.protocol : null, persist: false });
             } catch (e) {
               addLog(`SAVE_PROTOCOL_FAILED: ${e}`, "error");
+            }
+            // A serial port's line settings (synced with it): the same
+            // separate write. Another kind keeps the defaults (NULL).
+            try {
+              await invoke("set_server_serial", { id: savedId, value: isSerial ? (newNode.serial || DEFAULT_SERIAL) : DEFAULT_SERIAL, persist: false });
+            } catch (e) {
+              addLog(`SAVE_SERIAL_FAILED: ${e}`, "error");
+            }
+            // Where its files open (#463): an SSH or FTP server's.
+            const hasFiles = !isRdp && !isTelnet && !isVnc && !isSerial;
+            try {
+              await invoke("set_server_start_dir", { id: savedId, value: hasFiles ? newNode.startDir || null : null, persist: false });
+            } catch (e) {
+              addLog(`SAVE_START_FOLDER_FAILED: ${e}`, "error");
             }
             await invoke("persist_vault");
             // An RDP server's options are this device's own, kept by its sync
@@ -3812,12 +4379,21 @@ function DesktopApp() {
               }
             }
             // An SSH server's keepalives and reconnecting: the same, this device's own.
-            if (!isRdp && !isVnc && !isTelnet) {
+            if (!isRdp && !isVnc && !isTelnet && !isSerial) {
               try {
                 const uuid = (await invoke<any[]>("get_servers")).find((s) => s.id === savedId)?.uuid;
                 if (uuid) writeSessionKeep(uuid, newNode.sessionKeep || DEFAULT_SESSION_KEEP);
               } catch (e) {
                 addLog(`SAVE_SESSION_KEEP_FAILED: ${e}`, "error");
+              }
+            }
+            // Where its files open on this computer: the same, this device's own.
+            if (hasFiles && !IS_MOBILE) {
+              try {
+                const uuid = (await invoke<any[]>("get_servers")).find((s) => s.id === savedId)?.uuid;
+                if (uuid) writeStartFolderHere(uuid, newNode.startDirHere || "");
+              } catch (e) {
+                addLog(`SAVE_START_FOLDER_FAILED: ${e}`, "error");
               }
             }
             // An SSH or telnet server's session log: the same, this device's own.
@@ -3843,19 +4419,28 @@ function DesktopApp() {
             refreshServers();
             bumpSync();
             // A tab open on this server shows its new name (Edit server is in
-            // the tab's own menu). A tab given a name of its own keeps it.
+            // the tab's own menu). A tab given a name of its own keeps it. Its
+            // files, when they haven't opened yet, open where the server says now.
             if (newNode.id) {
               const name = newNode.name;
-              setSessions(prev => prev.some(s => s.serverId === savedId && s.serverName !== name)
-                ? prev.map(s => (s.serverId === savedId ? { ...s, serverName: name } : s))
+              const startDir = hasFiles ? (newNode.startDir || "").trim() : "";
+              setSessions(prev => prev.some(s => s.serverId === savedId && (s.serverName !== name || (s.startDir || "") !== startDir))
+                ? prev.map(s => (s.serverId === savedId ? { ...s, serverName: name, startDir } : s))
                 : prev);
+              // And a tab in a window of its own, there.
+              for (const d of Object.values(detachedRef.current)) {
+                if (d.session.serverId !== savedId || d.session.serverName === name) continue;
+                updateDetached(prev => (prev[d.label] ? { ...prev, [d.label]: { ...prev[d.label], session: { ...prev[d.label].session, serverName: name } } } : prev));
+                void emitTo(d.label, TAB_RENAMED, { label: d.label, serverName: name }).catch(() => {});
+              }
             }
             // If we just edited a node whose session is live, re-apply its saved
             // forwarding rules now so a changed/added tunnel comes up without a
             // manual reconnect. The backend cleared the stale tunnel cache when
             // the rules changed, so this re-seeds from the freshly-saved DB rules
             // (idempotent + a no-op when nothing forwarding-related changed).
-            if (newNode.id && sessionStatuses[`session-${savedId}`] === "connected") {
+            // A tab in a window of its own counts too.
+            if (newNode.id && (sessionStatuses[`session-${savedId}`] ?? detachedTabOf(`session-${savedId}`)?.status) === "connected") {
               invoke("restart_session_tunnels", { sessionId: `session-${savedId}`, serverId: savedId }).catch(() => {});
             }
             addLog(newNode.id ? t("Node updated successfully.") : t("Node added successfully."), "success");
@@ -3888,7 +4473,7 @@ function DesktopApp() {
           then, so Tab can't reach their fields. */}
       <ErrorBoundary overlay label={t("Command form")} onReset={() => setIsCommandPanelOpen(false)}><Guarded render={() => (
       <div inert={isCommandPanelOpen ? undefined : ""} className={`fixed inset-0 z-50 transition-all duration-500 flex justify-end ${isCommandPanelOpen ? 'bg-black/80 backdrop-blur-sm' : 'opacity-0 pointer-events-none'}`} {...commandForm.backdropProps}>
-        <div ref={commandPanelRef} tabIndex={-1} className={`w-full max-w-[400px] bg-[#09090b] border-l border-white/5 shadow-2xl transition-all duration-500 h-full flex flex-col outline-none ${isCommandPanelOpen ? 'translate-x-0' : 'translate-x-full'}`} onClick={(e) => e.stopPropagation()}>
+        <div ref={commandPanelRef} tabIndex={-1} className={`w-full max-w-[400px] bg-shade-09090b border-l border-white/5 shadow-2xl transition-all duration-500 h-full flex flex-col outline-none ${isCommandPanelOpen ? 'translate-x-0' : 'translate-x-full'}`} onClick={(e) => e.stopPropagation()}>
           <div className="flex justify-between items-center p-6 border-b border-white/5 shrink-0">
             <h2 className="text-[15px] font-bold text-white tracking-tight flex items-center gap-2">
               <TerminalSquare size={18} className="text-primary" />
@@ -3947,6 +4532,7 @@ function DesktopApp() {
             <div className="space-y-1.5">
               <label className="text-[12px] font-bold text-zinc-400 ml-1">{t("Tags")}</label>
               <input type="text" className="w-full h-10 bg-black rounded-lg px-3 text-[13px] text-white border border-white/10 outline-none focus:border-primary/50 focus:bg-zinc-900/50 transition-all shadow-inner" placeholder={t("docker, sysadmin, ubuntu, maintenance")} value={editCommandData.tags} onChange={e => setEditCommandData({ ...editCommandData, tags: e.target.value })} />
+              <p className="text-[11px] text-zinc-500 ml-1 leading-snug">{t("Each tag is a folder in the Library. Use / for a folder inside another: WordPress/Plugins")}</p>
             </div>
             {/* Remounted per command opened, so it starts from that command's choice. */}
             <CommandScopePicker
@@ -3971,7 +4557,7 @@ function DesktopApp() {
 
       <ErrorBoundary overlay label={t("Note form")} onReset={() => setIsNotePanelOpen(false)}><Guarded render={() => (
       <div inert={isNotePanelOpen ? undefined : ""} className={`fixed inset-0 z-50 transition-all duration-500 flex justify-end ${isNotePanelOpen ? 'bg-black/80 backdrop-blur-sm' : 'opacity-0 pointer-events-none'}`} {...noteForm.backdropProps}>
-        <div ref={notePanelRef} tabIndex={-1} className={`w-full max-w-[480px] bg-[#09090b] border-l border-white/5 shadow-2xl transition-all duration-500 h-full flex flex-col outline-none ${isNotePanelOpen ? 'translate-x-0' : 'translate-x-full'}`} onClick={(e) => e.stopPropagation()}>
+        <div ref={notePanelRef} tabIndex={-1} className={`w-full max-w-[480px] bg-shade-09090b border-l border-white/5 shadow-2xl transition-all duration-500 h-full flex flex-col outline-none ${isNotePanelOpen ? 'translate-x-0' : 'translate-x-full'}`} onClick={(e) => e.stopPropagation()}>
           <div className="flex justify-between items-center p-6 border-b border-white/5 shrink-0">
             <h2 className="text-[15px] font-bold text-white tracking-tight flex items-center gap-2">
               <StickyNote size={18} className="text-primary" />
@@ -4006,7 +4592,7 @@ function DesktopApp() {
 
       <ErrorBoundary overlay label={t("Login form")} onReset={() => setIsCredPanelOpen(false)}><Guarded render={() => (
       <div inert={isCredPanelOpen ? undefined : ""} className={`fixed inset-0 z-50 transition-all duration-500 flex justify-end ${isCredPanelOpen ? 'bg-black/80 backdrop-blur-sm' : 'opacity-0 pointer-events-none'}`} {...credForm.backdropProps}>
-        <div ref={credPanelRef} tabIndex={-1} className={`w-full max-w-[400px] bg-[#09090b] border-l border-white/5 shadow-2xl transition-all duration-500 h-full flex flex-col outline-none ${isCredPanelOpen ? 'translate-x-0' : 'translate-x-full'}`} onClick={(e) => e.stopPropagation()}>
+        <div ref={credPanelRef} tabIndex={-1} className={`w-full max-w-[400px] bg-shade-09090b border-l border-white/5 shadow-2xl transition-all duration-500 h-full flex flex-col outline-none ${isCredPanelOpen ? 'translate-x-0' : 'translate-x-full'}`} onClick={(e) => e.stopPropagation()}>
           <div className="flex justify-between items-center p-6 border-b border-white/5 shrink-0">
             <h2 className="text-[15px] font-bold text-white tracking-tight flex items-center gap-2">
               <Shield size={18} className="text-primary" />
@@ -4034,8 +4620,8 @@ function DesktopApp() {
                   value={editCredData.auth_type || "password"}
                   onChange={e => setEditCredData({ ...editCredData, auth_type: e.target.value })}
                 >
-                  <option value="password" className="bg-[#121215] text-primary">{t("Password")}</option>
-                  <option value="key" className="bg-[#121215] text-primary">{t("SSH key")}</option>
+                  <option value="password" className="bg-shade-121215 text-primary">{t("Password")}</option>
+                  <option value="key" className="bg-shade-121215 text-primary">{t("SSH key")}</option>
                 </select>
               </div>
             </div>
@@ -4079,7 +4665,7 @@ function DesktopApp() {
 
       <ErrorBoundary overlay label={t("Key form")} onReset={() => setIsKeyPanelOpen(false)}><Guarded render={() => (
       <div inert={isKeyPanelOpen ? undefined : ""} className={`fixed inset-0 z-50 transition-all duration-500 flex justify-end ${isKeyPanelOpen ? 'bg-black/80 backdrop-blur-sm' : 'opacity-0 pointer-events-none'}`} {...keyForm.backdropProps}>
-        <div ref={keyPanelRef} tabIndex={-1} className={`w-full max-w-[450px] bg-[#09090b] border-l border-white/5 shadow-2xl transition-all duration-500 h-full flex flex-col outline-none ${isKeyPanelOpen ? 'translate-x-0' : 'translate-x-full'}`} onClick={(e) => e.stopPropagation()}>
+        <div ref={keyPanelRef} tabIndex={-1} className={`w-full max-w-[450px] bg-shade-09090b border-l border-white/5 shadow-2xl transition-all duration-500 h-full flex flex-col outline-none ${isKeyPanelOpen ? 'translate-x-0' : 'translate-x-full'}`} onClick={(e) => e.stopPropagation()}>
           <div className="flex justify-between items-center p-6 border-b border-white/5 shrink-0">
             <h2 className="text-[15px] font-bold text-white tracking-tight flex items-center gap-2">
               <Key size={18} className="text-primary" />
@@ -4164,6 +4750,16 @@ function DesktopApp() {
         </div>
       </div>
       )} /></ErrorBoundary>
+      {windowNote}
+      {/* A tab on its way into a window of its own, or back from one. */}
+      {dropHint && <div aria-hidden className="fixed inset-0 z-[89] pointer-events-none ring-2 ring-inset ring-primary/50" />}
+      {(dropHint || (tabOut && draggingTab)) && (
+        <div role="status" className="fixed top-12 left-1/2 -translate-x-1/2 z-[90] pointer-events-none">
+          <span className="block px-3 py-1.5 rounded-md text-[12px] border bg-shade-121a24 border-primary/30 text-zinc-100 shadow-xl">
+            {dropHint ? t("Release to put the tab back") : t("Release to open in a new window")}
+          </span>
+        </div>
+      )}
     </div>
   );
 }

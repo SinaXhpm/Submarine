@@ -16,12 +16,18 @@ use ssh_key::{private::{Ed25519Keypair, Ed25519PrivateKey}, PrivateKey};
 mod ssh_manager;
 mod tunnel;
 mod dial;
+mod netcard;
 mod telnet;
+mod local_term;
+#[cfg(windows)]
+mod local_pump;
+mod serial;
 mod ftp;
 mod ftp_sftp;
 mod vnc_client;
 mod screen_flow;
 mod screen_link;
+mod detach;
 mod monitor;
 mod cloud;
 mod cloud_config;
@@ -56,8 +62,10 @@ mod term_filter;
 mod session_log;
 mod vault_backup;
 mod folder_copy;
+mod folder_access;
 mod ai;
 mod gateway;
+mod termius;
 #[cfg(target_os = "android")]
 mod android_bridge;
 #[cfg(test)]
@@ -568,7 +576,7 @@ pub(crate) fn write_atomic(path: &Path, tmp_path: &Path, blob: &[u8]) -> Result<
 /// (tombstone) columns. `known_hosts`, `cmd_history`, `monitor_settings`, and
 /// `schema_meta` are intentionally device-local and NOT synced.
 const SYNCED_TABLES: &[&str] = &[
-    "folders", "ssh_keys", "credentials", "servers", "commands", "notes", "monitor_configs",
+    "folders", "ssh_keys", "credentials", "servers", "commands", "notes", "scripts", "monitor_configs",
 ];
 
 /// Opaque 128-bit hex id for a synced row. Not RFC-4122 formatted — we only
@@ -666,6 +674,7 @@ fn backfill_identity_cols(table: &str) -> &'static [&'static str] {
         "servers" => &["name", "host", "port", "username"],
         "commands" => &["title", "content"],
         "notes" => &["title"],
+        "scripts" => &["title", "body"],
         // monitor_configs hangs off a server; its identity is that server's.
         "monitor_configs" => &[],
         _ => &[],
@@ -905,6 +914,7 @@ mod sync_trigger_tests {
              CREATE TABLE servers(id INTEGER PRIMARY KEY, name TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
              CREATE TABLE commands(id INTEGER PRIMARY KEY, title TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
              CREATE TABLE notes(id INTEGER PRIMARY KEY, title TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
+             CREATE TABLE scripts(id INTEGER PRIMARY KEY, title TEXT, body TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
              CREATE TABLE monitor_configs(node_id INTEGER PRIMARY KEY, enabled_metrics TEXT, custom_metrics TEXT, paused INTEGER NOT NULL DEFAULT 1, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);",
         ).unwrap();
         let hlc = std::sync::Arc::new(hlc::Hlc::new("testnode".into(), 0));
@@ -1021,7 +1031,7 @@ const ENTITIES: &[EntitySpec] = &[
     EntitySpec { table: "credentials", cols: &["name", "auth_type", "username", "password", "edited_by"], fks: &[Fk { key: "key_uuid", col: "key_id", ref_table: "ssh_keys", required: false }] },
     EntitySpec {
         table: "servers",
-        cols: &["name", "host", "port", "username", "password", "proxy_type", "proxy_host", "proxy_port", "tunnels", "auth_type", "autostart", "auto_open", "mirrors", "color", "notes", "run_on_connect", "run_on_connect_every", "protocol", "position", "edited_by"],
+        cols: &["name", "host", "port", "username", "password", "proxy_type", "proxy_host", "proxy_port", "tunnels", "auth_type", "autostart", "auto_open", "mirrors", "color", "notes", "run_on_connect", "run_on_connect_every", "protocol", "serial", "start_dir", "position", "edited_by"],
         fks: &[
             Fk { key: "credential_uuid", col: "credential_id", ref_table: "credentials", required: false },
             Fk { key: "folder_uuid", col: "folder_id", ref_table: "folders", required: false },
@@ -1031,6 +1041,9 @@ const ENTITIES: &[EntitySpec] = &[
     },
     EntitySpec { table: "commands", cols: &["title", "content", "edited_by", "scope", "is_secret", "tags"], fks: &[] },
     EntitySpec { table: "notes", cols: &["title", "body", "edited_by"], fks: &[] },
+    // SFTP scripts (#45). What a synced one would do is held for review in a
+    // shared profile (approvals::hold_changes).
+    EntitySpec { table: "scripts", cols: &["title", "body", "keep_going", "edited_by"], fks: &[] },
     // Must come after `servers`: its node_id is resolved from the server's uuid,
     // so the server has to already be in place when this is applied.
     //
@@ -1076,11 +1089,12 @@ fn col_kind(table: &str, col: &str) -> ColKind {
         | ("credentials", "name" | "auth_type" | "username")
         | ("servers", "name" | "host")
         | ("commands", "title" | "content")
-        | ("notes", "title" | "body") => ColKind::RequiredText,
+        | ("notes", "title" | "body")
+        | ("scripts", "title" | "body") => ColKind::RequiredText,
         ("servers", "port") => ColKind::Int32,
         ("servers", "proxy_port") => ColKind::OptionalInt32,
         ("servers", "autostart" | "auto_open" | "position" | "run_on_connect_every") => ColKind::OptionalInt,
-        ("commands", "is_secret") => ColKind::OptionalInt,
+        ("commands", "is_secret") | ("scripts", "keep_going") => ColKind::OptionalInt,
         ("servers", "tunnels" | "mirrors") => ColKind::ObjectList,
         _ => ColKind::Text,
     }
@@ -1156,8 +1170,9 @@ fn json_to_sql(v: Option<&serde_json::Value>) -> Box<dyn rusqlite::types::ToSql>
 }
 
 /// Serialize every synced entity + tombstone changed since `since` (empty = all)
-/// into encrypted records. FK ints are translated to the referenced row's uuid
-/// via SQL subqueries so the payload is portable across devices.
+/// into encrypted records, one per uuid. FK ints are translated to the
+/// referenced row's uuid via SQL subqueries so the payload is portable across
+/// devices.
 fn collect_local_records(conn: &Connection, key: &[u8; 32], since: &str) -> Result<Vec<SyncRecord>, String> {
     let mut out = Vec::new();
     for spec in ENTITIES {
@@ -1191,8 +1206,16 @@ fn collect_local_records(conn: &Connection, key: &[u8; 32], since: &str) -> Resu
     let rows = stmt
         .query_map([since], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))
         .map_err(|e| format!("[SYNC] SER_TOMB_QUERY: {e}"))?;
+    // A row can come back under the uuid its deletion has: a server's monitoring
+    // turned on again, an edit made elsewhere after the deletion. The deletion
+    // is then over, and only the row goes out.
+    let live: std::collections::HashMap<String, String> =
+        out.iter().map(|r| (r.uuid.clone(), r.updated_at.clone())).collect();
     for row in rows {
         let (uuid, entity_type, updated_at) = row.map_err(|e| format!("[SYNC] SER_TOMB_ROW: {e}"))?;
+        if live.get(&uuid).is_some_and(|row_at| *row_at > updated_at) {
+            continue;
+        }
         out.push(SyncRecord { uuid, entity_type, updated_at, deleted: true, blob: None });
     }
     Ok(out)
@@ -1526,6 +1549,11 @@ fn apply_entity(conn: &Connection, key: &[u8; 32], spec: &EntitySpec, rec: &Sync
     // And for a server's `auto_open` (its tab opens, not connected, when the
     // profile is unlocked): a peer from before it would turn it off.
     let preserve_local_auto_open = spec.table == "servers" && !obj.contains_key("auto_open");
+    // And for a serial port's line settings (#451): a peer from before them
+    // would otherwise clear them whenever it edits the node.
+    let preserve_local_serial = spec.table == "servers" && !obj.contains_key("serial");
+    // And for the folder a server's files open in (#463).
+    let preserve_local_start_dir = spec.table == "servers" && !obj.contains_key("start_dir");
     // The same for a command's `scope` (#22): a peer from before it would
     // otherwise turn a command for some servers into one for all of them.
     let preserve_local_scope = spec.table == "commands" && !obj.contains_key("scope");
@@ -1623,6 +1651,10 @@ fn apply_entity(conn: &Connection, key: &[u8; 32], spec: &EntitySpec, rec: &Sync
                 format!("run_on_connect_every={}.run_on_connect_every", spec.table)
             } else if c.as_str() == "auto_open" && preserve_local_auto_open {
                 format!("auto_open={}.auto_open", spec.table)
+            } else if c.as_str() == "serial" && preserve_local_serial {
+                format!("serial={}.serial", spec.table)
+            } else if c.as_str() == "start_dir" && preserve_local_start_dir {
+                format!("start_dir={}.start_dir", spec.table)
             } else if c.as_str() == "scope" && preserve_local_scope {
                 format!("scope={}.scope", spec.table)
             } else if c.as_str() == "is_secret" && preserve_local_secret {
@@ -2433,6 +2465,63 @@ struct ProfileSyncStats {
     diff: Option<SyncDiff>,
 }
 
+/// What is left to sync, for the Profile panel: `local` is everything this
+/// device holds, `server` everything the cloud does. Only what a sync would
+/// move counts. What every sync passes by would be a number nothing clears,
+/// and the panel takes that for records this device can't read: it offers to
+/// replace the cloud copy.
+fn sync_diff(
+    local: &[SyncRecord],
+    server: &[SyncRecord],
+    held: &std::collections::HashMap<String, String>,
+    viewer: bool,
+    server_names: &std::collections::HashMap<String, String>,
+) -> SyncDiff {
+    use std::collections::{HashMap, HashSet};
+    // Without the key's escrow, and the types only a newer version knows.
+    fn by_uuid(records: &[SyncRecord]) -> HashMap<&str, &SyncRecord> {
+        records
+            .iter()
+            .filter(|r| SYNCED_TABLES.contains(&r.entity_type.as_str()))
+            .map(|r| (r.uuid.as_str(), r))
+            .collect()
+    }
+    let (local, server) = (by_uuid(local), by_uuid(server));
+    let mut diff = SyncDiff { in_sync: 0, needs_push: 0, needs_pull: 0, out_of_sync_nodes: Vec::new() };
+    let uuids: HashSet<&str> = local.keys().chain(server.keys()).copied().collect();
+    for uuid in uuids {
+        let (here, there) = (local.get(uuid), server.get(uuid));
+        let here_at = here.map_or("", |r| r.updated_at.as_str());
+        let there_at = there.map_or("", |r| r.updated_at.as_str());
+        if here_at == there_at {
+            diff.in_sync += 1;
+            continue;
+        }
+        if here_at > there_at {
+            // A viewer's changes stay on this device (`sync_round`).
+            if viewer {
+                continue;
+            }
+            diff.needs_push += 1;
+        } else {
+            // Deleted before this device had it: there is nothing to delete
+            // here, and the merge doesn't note it (`apply_tombstone`).
+            let never_here = here.is_none() && there.is_some_and(|r| r.deleted);
+            // Here already, waiting for the user's OK (approvals.rs).
+            let waits = held.get(uuid).is_some_and(|at| at.as_str() >= there_at);
+            if never_here || waits {
+                continue;
+            }
+            diff.needs_pull += 1;
+        }
+        let is_server = here.or(there).is_some_and(|r| r.entity_type == "servers");
+        if is_server && diff.out_of_sync_nodes.len() < 20 {
+            diff.out_of_sync_nodes.extend(server_names.get(uuid).cloned());
+        }
+    }
+    diff
+}
+
 /// Read-only sync + activity snapshot for the Profile panel. The recent-edits
 /// list is local and instant; the cloud diff is a best-effort dry run (an empty
 /// push that mutates nothing, then a local comparison) and is omitted on any
@@ -2453,7 +2542,7 @@ async fn profile_sync_stats(
 
     // Local snapshot under the lock: records, DEK, routing, recent edits, and a
     // uuid→name map for servers so the diff can name what's out of sync.
-    let (local, dek, share, cloud_profile, recent_edits, server_names, comparable) = {
+    let (local, dek, share, cloud_profile, recent_edits, server_names, comparable, held, viewer) = {
         let conn_g = db_state.conn.lock().map_err(|_| "[STATE] LOCK_CONN")?;
         let conn = conn_g.as_ref().ok_or("[STATE] DB_NOT_OPEN")?;
         let (dek, _created) = get_or_create_dek(conn)?;
@@ -2522,6 +2611,8 @@ async fn profile_sync_stats(
             recent_edits,
             server_names,
             comparable,
+            approvals::held_stamps(conn),
+            approvals::is_viewer(conn),
         )
     };
 
@@ -2546,49 +2637,7 @@ async fn profile_sync_stats(
             _ => Err(String::new()),
         };
         match pulled {
-            Ok(server) => {
-                use std::collections::HashMap;
-                let local_map: HashMap<&str, (&str, &str)> = local
-                    .iter()
-                    .map(|r| (r.uuid.as_str(), (r.updated_at.as_str(), r.entity_type.as_str())))
-                    .collect();
-                let server_map: HashMap<&str, (&str, &str)> = server
-                    .iter()
-                    // The reserved escrow record is bookkeeping, not user data.
-                    .filter(|r| r.entity_type != ESCROW_ETYPE)
-                    .map(|r| (r.uuid.as_str(), (r.updated_at.as_str(), r.entity_type.as_str())))
-                    .collect();
-
-                let mut in_sync = 0usize;
-                let mut needs_push = 0usize;
-                let mut needs_pull = 0usize;
-                let mut out: Vec<String> = Vec::new();
-
-                let mut uuids: std::collections::HashSet<&str> = std::collections::HashSet::new();
-                uuids.extend(local_map.keys());
-                uuids.extend(server_map.keys());
-                for u in uuids {
-                    let l = local_map.get(u).map(|(ua, _)| *ua).unwrap_or("");
-                    let s = server_map.get(u).map(|(ua, _)| *ua).unwrap_or("");
-                    let is_server = local_map.get(u).map(|(_, et)| *et == "servers").unwrap_or(false)
-                        || server_map.get(u).map(|(_, et)| *et == "servers").unwrap_or(false);
-                    if l == s {
-                        in_sync += 1;
-                    } else {
-                        if l > s {
-                            needs_push += 1;
-                        } else {
-                            needs_pull += 1;
-                        }
-                        if is_server && out.len() < 20 {
-                            if let Some(name) = server_names.get(u) {
-                                out.push(name.clone());
-                            }
-                        }
-                    }
-                }
-                Some(SyncDiff { in_sync, needs_push, needs_pull, out_of_sync_nodes: out })
-            }
+            Ok(server) => Some(sync_diff(&local, &server, &held, viewer, &server_names)),
             Err(_) => None,
         }
     };
@@ -4274,6 +4323,19 @@ mod sync_engine_tests {
         assert_eq!(decrypt_entity(&blob, &dek2).unwrap(), b"{\"host\":\"h\"}");
     }
 
+    // The poller dials a server itself, so one behind a jump host isn't
+    // monitored (it was dialed directly, around the jump host).
+    #[test]
+    fn a_server_behind_a_jump_host_is_not_monitored() {
+        let (a, _h) = device("A");
+        a.execute("INSERT INTO servers(name,host,port) VALUES('hop','j.example',22)", []).unwrap();
+        a.execute("INSERT INTO servers(name,host,port,jump_host_id) VALUES('web','w.example',22,(SELECT id FROM servers WHERE name='hop'))", []).unwrap();
+        let id = |n: &str| a.query_row("SELECT id FROM servers WHERE name=?1", [n], |r| r.get::<_, i32>(0)).unwrap();
+        let err = resolve_node_auth_for_monitor(&a, id("web")).err().unwrap();
+        assert!(err.contains("jump host"), "{err}");
+        assert_eq!(resolve_node_auth_for_monitor(&a, id("hop")).unwrap().host, "j.example");
+    }
+
     fn device(node: &str) -> (Connection, std::sync::Arc<hlc::Hlc>) {
         device_with(node, false)
     }
@@ -4288,9 +4350,10 @@ mod sync_engine_tests {
             "CREATE TABLE folders(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, parent_id INTEGER, color TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
              CREATE TABLE ssh_keys(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, public_key TEXT, private_key TEXT, passphrase TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
              CREATE TABLE credentials(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, auth_type TEXT, username TEXT, password TEXT, key_id INTEGER, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT{});
-             CREATE TABLE servers(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, host TEXT, port INTEGER, username TEXT, password TEXT, credential_id INTEGER, folder_id INTEGER, proxy_type TEXT, proxy_host TEXT, proxy_port INTEGER, tunnels TEXT, auth_type TEXT, key_id INTEGER, autostart INTEGER, auto_open INTEGER, mirrors TEXT, color TEXT, notes TEXT, run_on_connect TEXT, run_on_connect_every INTEGER, jump_host_id INTEGER, protocol TEXT, position INTEGER NOT NULL DEFAULT 0, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT{});
+             CREATE TABLE servers(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, host TEXT, port INTEGER, username TEXT, password TEXT, credential_id INTEGER, folder_id INTEGER, proxy_type TEXT, proxy_host TEXT, proxy_port INTEGER, tunnels TEXT, auth_type TEXT, key_id INTEGER, autostart INTEGER, auto_open INTEGER, mirrors TEXT, color TEXT, notes TEXT, run_on_connect TEXT, run_on_connect_every INTEGER, jump_host_id INTEGER, protocol TEXT, serial TEXT, start_dir TEXT, position INTEGER NOT NULL DEFAULT 0, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT{});
              CREATE TABLE commands(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, content TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT, scope TEXT, is_secret INTEGER, tags TEXT);
              CREATE TABLE notes(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, body TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
+             CREATE TABLE scripts(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, body TEXT, keep_going INTEGER, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
              CREATE TABLE monitor_configs(node_id INTEGER PRIMARY KEY, enabled_metrics TEXT, custom_metrics TEXT, paused INTEGER, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT{});",
             fk("FOREIGN KEY(key_id) REFERENCES ssh_keys(id)"),
             fk("FOREIGN KEY(folder_id) REFERENCES folders(id)"),
@@ -4966,6 +5029,87 @@ mod sync_engine_tests {
         }
         let _ = apply_remote_records(&b, &KEY, &recs, &hb);
         assert_eq!(got(&b, "web"), Some(0), "the bad record didn't land");
+    }
+
+    // The folder a server's files open in (#463) syncs, a peer from before it
+    // (no key) editing the server doesn't clear it, and one that has it can.
+    #[test]
+    fn the_start_folder_syncs_and_an_older_peers_edit_keeps_it() {
+        let (a, _ha) = device("A");
+        a.execute("INSERT INTO servers(name, host, port, start_dir) VALUES('web', 'h', 22, '/srv/www')", []).unwrap();
+        let (b, hb) = device("B");
+        apply_remote_records(&b, &KEY, &collect_local_records(&a, &KEY, "").unwrap(), &hb).unwrap();
+        let got = |c: &Connection| -> Option<String> { c.query_row("SELECT start_dir FROM servers", [], |r| r.get(0)).unwrap() };
+        assert_eq!(got(&b).as_deref(), Some("/srv/www"), "it syncs");
+
+        let edited = |rec: &SyncRecord, stamp: u64, edit: &dyn Fn(&mut serde_json::Map<String, serde_json::Value>)| {
+            let mut obj: serde_json::Value = serde_json::from_slice(&decrypt_entity(rec.blob.as_deref().unwrap(), &KEY).unwrap()).unwrap();
+            edit(obj.as_object_mut().unwrap());
+            SyncRecord { updated_at: ahead(stamp), blob: Some(encrypt_entity(&serde_json::to_vec(&obj).unwrap(), &KEY).unwrap()), ..rec.clone() }
+        };
+        let recs = collect_local_records(&a, &KEY, "").unwrap();
+        let older = edited(live(&recs, "servers"), 60_000, &|o| {
+            assert!(o.remove("start_dir").is_some(), "a current peer always sends the key");
+            o.insert("host".into(), "h2".into());
+        });
+        apply_remote_records(&b, &KEY, &[older], &hb).unwrap();
+        let host: String = b.query_row("SELECT host FROM servers", [], |r| r.get(0)).unwrap();
+        assert_eq!((host.as_str(), got(&b).as_deref()), ("h2", Some("/srv/www")), "the edit applies, the folder stays");
+
+        let cleared = edited(live(&recs, "servers"), 120_000, &|o| {
+            o.insert("start_dir".into(), serde_json::Value::Null);
+        });
+        apply_remote_records(&b, &KEY, &[cleared], &hb).unwrap();
+        assert_eq!(got(&b), None, "none from a current peer is none");
+    }
+
+    #[test]
+    fn a_start_folder_is_kept_trimmed_and_refused_with_control_characters() {
+        let ok = |d: &str| normalize_start_dir(Some(d)).unwrap();
+        assert_eq!(ok("  /var/www  ").as_deref(), Some("/var/www"));
+        assert_eq!(ok("~/my site").as_deref(), Some("~/my site"));
+        assert_eq!((ok(""), ok("   "), normalize_start_dir(None).unwrap()), (None, None, None));
+        assert!(normalize_start_dir(Some("/a\r\nDELE b")).is_err());
+        assert!(normalize_start_dir(Some(&"a".repeat(5000))).is_err());
+    }
+
+    // A serial port's line settings (#451) sync, and a peer from before them
+    // (no key) editing the node doesn't clear them; one that has them can.
+    #[test]
+    fn serial_settings_sync_and_an_older_peers_edit_keeps_them() {
+        let line = r#"{"baud":115200,"dataBits":8,"parity":"none","stopBits":1,"flow":"hardware"}"#;
+        let (a, _ha) = device("A");
+        a.execute("INSERT INTO servers(name, host, port, protocol, serial) VALUES('console', 'COM3', 1, 'serial', ?1)", [line]).unwrap();
+        let (b, hb) = device("B");
+        apply_remote_records(&b, &KEY, &collect_local_records(&a, &KEY, "").unwrap(), &hb).unwrap();
+        let got = |c: &Connection| -> Option<String> { c.query_row("SELECT serial FROM servers WHERE name='console'", [], |r| r.get(0)).unwrap() };
+        assert_eq!(got(&b).as_deref(), Some(line), "it syncs");
+        assert_eq!(serial::Settings::parse(got(&b).as_deref()).summary(), "115200 8N1 RTS/CTS");
+
+        // An older peer edits the node: its record has no serial.
+        a.execute("UPDATE servers SET host='COM4' WHERE name='console'", []).unwrap();
+        let ahead = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64 + 60_000;
+        let mut recs = collect_local_records(&a, &KEY, "").unwrap();
+        for r in recs.iter_mut().filter(|r| r.entity_type == "servers") {
+            let mut obj: serde_json::Value = serde_json::from_slice(&decrypt_entity(r.blob.as_deref().unwrap(), &KEY).unwrap()).unwrap();
+            assert!(obj.as_object_mut().unwrap().remove("serial").is_some(), "a current peer always sends the key");
+            r.blob = Some(encrypt_entity(&serde_json::to_vec(&obj).unwrap(), &KEY).unwrap());
+            r.updated_at = format!("{ahead:015}:00000:zzz");
+        }
+        apply_remote_records(&b, &KEY, &recs, &hb).unwrap();
+        let host: String = b.query_row("SELECT host FROM servers WHERE name='console'", [], |r| r.get(0)).unwrap();
+        assert_eq!(host, "COM4", "the edit applies");
+        assert_eq!(got(&b).as_deref(), Some(line), "and the node keeps its settings");
+
+        // A current peer sets them back to the defaults (NULL).
+        a.execute("UPDATE servers SET serial=NULL WHERE name='console'", []).unwrap();
+        let later = ahead + 60_000;
+        let mut recs = collect_local_records(&a, &KEY, "").unwrap();
+        for r in recs.iter_mut().filter(|r| r.entity_type == "servers") {
+            r.updated_at = format!("{later:015}:00000:zzz");
+        }
+        apply_remote_records(&b, &KEY, &recs, &hb).unwrap();
+        assert_eq!(got(&b), None, "defaults from a current peer are defaults");
     }
 
     #[test]
@@ -6228,6 +6372,188 @@ mod sync_engine_tests {
         assert_eq!(at, newer.updated_at);
     }
 
+    /// One full sync of `c` with this cloud, as `sync_round` does it: what it
+    /// has goes up (a viewer's doesn't), then the whole answer is merged.
+    fn sync_fully(c: &Connection, h: &hlc::Hlc, cloud: &mut std::collections::HashMap<String, SyncRecord>) {
+        if !approvals::is_viewer(c) {
+            server_takes(cloud, collect_local_records(c, &KEY, "").unwrap());
+        }
+        let answer: Vec<SyncRecord> = cloud.values().cloned().collect();
+        apply_remote_records(c, &KEY, &answer, h).unwrap();
+    }
+
+    /// What the Profile panel says on `c` about this cloud: (to send, to receive).
+    fn left_to_sync(c: &Connection, cloud: &std::collections::HashMap<String, SyncRecord>) -> (usize, usize) {
+        let local = collect_local_records(c, &KEY, "").unwrap();
+        let cloud: Vec<SyncRecord> = cloud.values().cloned().collect();
+        let d = sync_diff(&local, &cloud, &approvals::held_stamps(c), approvals::is_viewer(c), &Default::default());
+        (d.needs_push, d.needs_pull)
+    }
+
+    /// A moment later than anything stamped so far, whatever this machine's speed.
+    fn a_moment_later() {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    // #462. A server's monitoring has an id made from the server's, so turned
+    // off and on again it comes back under the id its deletion has. The old
+    // deletion was then what the panel compared with the cloud: "1 to
+    // receive", which no sync cleared, nor replacing the cloud copy.
+    #[test]
+    fn monitoring_turned_on_again_leaves_nothing_to_sync() {
+        let (a, ha) = device("A");
+        let mut cloud = std::collections::HashMap::new();
+        let turn_on = "INSERT INTO monitor_configs(node_id,enabled_metrics,custom_metrics,paused) SELECT id,'[]','[]',1 FROM servers";
+        a.execute("INSERT INTO servers(name,host,port) VALUES('web','h',22)", []).unwrap();
+        a.execute(turn_on, []).unwrap();
+        sync_fully(&a, &ha, &mut cloud);
+        a.execute("DELETE FROM monitor_configs", []).unwrap();
+        sync_fully(&a, &ha, &mut cloud);
+        assert_eq!(left_to_sync(&a, &cloud), (0, 0));
+
+        a.execute(turn_on, []).unwrap();
+        assert_eq!(left_to_sync(&a, &cloud), (1, 0), "to send, until it's synced");
+        sync_fully(&a, &ha, &mut cloud);
+        assert_eq!(left_to_sync(&a, &cloud), (0, 0));
+
+        cloud.clear(); // "Replace the cloud copy with this device"
+        sync_fully(&a, &ha, &mut cloud);
+        assert_eq!(left_to_sync(&a, &cloud), (0, 0));
+        assert_eq!(collect_local_records(&a, &KEY, "").unwrap().len(), cloud.len(), "one record for one id");
+
+        let (b, hb) = device("B");
+        sync_fully(&b, &hb, &mut cloud);
+        assert_eq!(count(&b, "monitor_configs"), 1, "another device gets the monitoring, not its deletion");
+        assert_eq!(left_to_sync(&b, &cloud), (0, 0));
+    }
+
+    // Rows that stay or come back although they were deleted: edited
+    // elsewhere after that, or kept when a copy of the profile is put back.
+    #[test]
+    fn rows_that_come_back_leave_nothing_to_sync() {
+        let (a, ha) = device("A");
+        let (b, hb) = device("B");
+        let mut cloud = std::collections::HashMap::new();
+        a.execute("INSERT INTO notes(title,body) VALUES('n','1')", []).unwrap();
+        sync_fully(&a, &ha, &mut cloud);
+        sync_fully(&b, &hb, &mut cloud);
+
+        a.execute("DELETE FROM notes", []).unwrap();
+        a_moment_later();
+        b.execute("UPDATE notes SET body='2'", []).unwrap();
+        sync_fully(&b, &hb, &mut cloud);
+        sync_fully(&a, &ha, &mut cloud);
+        assert_eq!((count(&a, "notes"), count(&b, "notes")), (1, 1), "the later edit wins");
+        assert_eq!((left_to_sync(&a, &cloud), left_to_sync(&b, &cloud)), ((0, 0), (0, 0)));
+
+        a_moment_later();
+        a.execute("DELETE FROM notes", []).unwrap();
+        sync_fully(&a, &ha, &mut cloud);
+        let answer: Vec<SyncRecord> = cloud.values().cloned().collect();
+        merge_answer(&b, &KEY, &answer, &hb, Err("no file"), true).unwrap();
+        assert_eq!(count(&b, "notes"), 1, "kept: the copy was just put back");
+        assert_eq!(left_to_sync(&b, &cloud), (1, 0));
+        sync_fully(&b, &hb, &mut cloud);
+        assert_eq!(left_to_sync(&b, &cloud), (0, 0));
+    }
+
+    // The cloud keeps a deletion for the devices that had the row. One set up
+    // later has nothing to delete, so it isn't waiting for anything: it said
+    // "to receive" there for every row ever deleted before it came.
+    #[test]
+    fn deletions_from_before_this_device_are_not_to_receive() {
+        let (a, ha) = device("A");
+        let mut cloud = std::collections::HashMap::new();
+        a.execute("INSERT INTO commands(title,content) VALUES('one','1'),('two','2'),('three','3')", []).unwrap();
+        sync_fully(&a, &ha, &mut cloud);
+        a.execute("DELETE FROM commands WHERE title <> 'three'", []).unwrap();
+        sync_fully(&a, &ha, &mut cloud);
+
+        let (b, hb) = device("B");
+        assert_eq!(left_to_sync(&b, &cloud), (0, 1), "only the command that's left");
+        sync_fully(&b, &hb, &mut cloud);
+        assert_eq!(left_to_sync(&b, &cloud), (0, 0));
+
+        a.execute("DELETE FROM commands", []).unwrap();
+        sync_fully(&a, &ha, &mut cloud);
+        assert_eq!(left_to_sync(&b, &cloud), (0, 1), "a deletion of something it has is to receive");
+        sync_fully(&b, &hb, &mut cloud);
+        assert_eq!((count(&b, "commands"), left_to_sync(&b, &cloud)), (0, (0, 0)));
+    }
+
+    // What this device can't read still counts: that is the number the panel
+    // explains, and offers to replace the cloud copy for. What isn't for this
+    // version (the key's escrow, a type only a newer one knows) doesn't.
+    #[test]
+    fn what_this_device_cannot_read_still_counts() {
+        let (a, ha) = device("A");
+        let mut cloud = std::collections::HashMap::new();
+        a.execute("INSERT INTO notes(title,body) VALUES('mine','1')", []).unwrap();
+        sync_fully(&a, &ha, &mut cloud);
+
+        let (stray, _hs) = device("S");
+        stray.execute("INSERT INTO notes(title,body) VALUES('theirs','1')", []).unwrap();
+        server_takes(&mut cloud, collect_local_records(&stray, &[9u8; 32], "").unwrap());
+        sync_fully(&a, &ha, &mut cloud);
+        assert_eq!((count(&a, "notes"), left_to_sync(&a, &cloud)), (1, (0, 1)));
+
+        let newer_type = SyncRecord {
+            uuid: "00000000000000000000000000000abc".into(),
+            entity_type: "gadgets".into(),
+            updated_at: ahead(0),
+            deleted: false,
+            blob: Some(encrypt_entity(b"{}", &KEY).unwrap()),
+        };
+        server_takes(&mut cloud, vec![newer_type, build_pw_escrow_record(&[1u8; 32], &[2u8; SALT_LEN], &KEY, ESCROW_UAT).unwrap()]);
+        // The newer version noted a deletion of its own in this vault, too.
+        a.execute("INSERT INTO sync_tombstones(uuid,entity_type,updated_at) VALUES('abd','gadgets',?1)", [ahead(0)]).unwrap();
+        sync_fully(&a, &ha, &mut cloud);
+        assert_eq!(left_to_sync(&a, &cloud), (0, 1));
+    }
+
+    // A viewer's changes stay on their device (a password of their own typed
+    // into a shared server), so no sync was ever going to clear "1 to send".
+    #[test]
+    fn a_viewers_own_changes_are_not_to_send() {
+        let (o, ho) = member("O", "owner");
+        let (v, hv) = member("V", "user");
+        let mut cloud = std::collections::HashMap::new();
+        o.execute("INSERT INTO servers(name,host,port) VALUES('web','h',22)", []).unwrap();
+        sync_fully(&o, &ho, &mut cloud);
+        sync_fully(&v, &hv, &mut cloud);
+        v.execute("UPDATE servers SET password='mine'", []).unwrap();
+        assert_eq!(left_to_sync(&v, &cloud), (0, 0));
+
+        v.execute("UPDATE sync_meta SET value='editor' WHERE key='share_role'", []).unwrap();
+        assert_eq!(left_to_sync(&v, &cloud), (1, 0), "an editor's do go up");
+    }
+
+    // A deletion, or an emptied secret, that waits for this device's user has
+    // come already: the panel said these were items it couldn't read.
+    #[test]
+    fn what_waits_for_an_ok_is_not_to_receive() {
+        let (o, ho) = member("O", "owner");
+        let (m, hm) = member("M", "editor");
+        let mut cloud = std::collections::HashMap::new();
+        o.execute("INSERT INTO ssh_keys(name,public_key,private_key) VALUES('k1','pub','priv'),('k2','pub','priv')", []).unwrap();
+        sync_fully(&o, &ho, &mut cloud);
+        sync_fully(&m, &hm, &mut cloud);
+
+        a_moment_later();
+        o.execute("DELETE FROM ssh_keys WHERE name='k1'", []).unwrap();
+        o.execute("UPDATE ssh_keys SET private_key=''", []).unwrap();
+        sync_fully(&o, &ho, &mut cloud);
+        assert_eq!(left_to_sync(&m, &cloud), (0, 2), "to receive, until a sync brings them");
+        sync_fully(&m, &hm, &mut cloud);
+        assert_eq!((count(&m, "ssh_keys"), approvals::held_deletions(&m).len()), (2, 2));
+        assert_eq!(left_to_sync(&m, &cloud), (0, 0));
+
+        resolve_held(&m, &KEY, &hm, false).unwrap();
+        assert_eq!(left_to_sync(&m, &cloud), (2, 0), "kept: they go back up");
+        sync_fully(&m, &hm, &mut cloud);
+        assert_eq!(left_to_sync(&m, &cloud), (0, 0));
+    }
+
     // Past the server's own per-record limit: only a broken or hostile server
     // sends that, and it's skipped before it's decrypted.
     #[test]
@@ -6589,7 +6915,7 @@ async fn close_after_reload(app: tauri::AppHandle, _closing: tokio::sync::OwnedM
     sessions.extend(app.state::<telnet::Pending>().lock().await.keys().cloned());
     let disconnect_all = async {
         for session_id in sessions {
-            let _ = disconnect_session(app.clone(), app.state(), app.state(), app.state(), app.state(), app.state(), app.state(), session_id).await;
+            let _ = disconnect_session(app.clone(), app.state(), app.state(), app.state(), app.state(), app.state(), app.state(), app.state(), session_id).await;
         }
     };
     // One session that won't let go doesn't keep the key in memory.
@@ -6648,6 +6974,9 @@ async fn teardown_profile(
     // that never answers would otherwise keep its connection, the node's
     // password or key and its events going), and the list is emptied.
     monitor::stop_all(monitor_map.clone()).await;
+    // Their settings were this profile's. The next profile loads its own on
+    // the first `monitor_get_settings`, which reads them only over defaults.
+    *app.state::<SharedSettings>().lock().await = monitor::MonitorSettings::default();
 
     // 1b. Lock sharing too. The account's sharing identity (its secret half
     // is wiped) outlived a lock until now: someone at the picker could take a
@@ -6883,6 +7212,7 @@ async fn folder_copy_choose(app_handle: tauri::AppHandle, name: String) -> Resul
         };
         let Some(dir) = chosen else { return Ok(None) };
         folder_copy::set(&vault, Some(&dir))?;
+        folder_access::remember(&app_handle, &dir);
         // A copy that fails shows in the status, with its reason.
         let _ = folder_copy::copy_now(&vault);
         Ok(Some(folder_copy::status(&vault)))
@@ -6988,11 +7318,11 @@ fn ios_documents_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, Strin
 #[cfg(target_os = "ios")]
 fn ios_save_export(app: &tauri::AppHandle, src: &std::path::Path, file_name: &str) -> Result<Option<String>, String> {
     let dir = ios_documents_dir(app).map_err(|e| format!("[FILE] EXPORT_COPY_FAILED: {}", e))?;
-    let stem = file_name.strip_suffix(".submarine").unwrap_or(file_name);
+    let (stem, ext) = file_name.rsplit_once('.').unwrap_or((file_name, "submarine"));
     let mut dst = dir.join(file_name);
     let mut n = 2;
     while dst.exists() {
-        dst = dir.join(format!("{} ({}).submarine", stem, n));
+        dst = dir.join(format!("{} ({}).{}", stem, n, ext));
         n += 1;
     }
     fs::copy(src, &dst).map_err(|e| format!("[FILE] EXPORT_COPY_FAILED to {:?}: {}", dst, e))?;
@@ -7557,6 +7887,13 @@ async fn setup_master_db_inner(
             "CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, body TEXT)",
             [],
         ).map_err(|e| format!("[DATABASE] NOTES_MIGRATION_FAILED: {}", e))?;
+        // The same for SFTP scripts (#45), made with the sync columns, as in
+        // the schema batch below. `keep_going` is nullable so a record from a
+        // peer that never sent it still lands.
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS scripts (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, body TEXT, keep_going INTEGER, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT)",
+            [],
+        ).map_err(|e| format!("[DATABASE] SCRIPTS_MIGRATION_FAILED: {}", e))?;
         // Schema migration for the autostart-on-launch flag added later. We
         // can't use `IF NOT EXISTS` on ALTER, so swallow the "duplicate
         // column" error specifically — anything else propagates.
@@ -7710,6 +8047,14 @@ async fn setup_master_db_inner(
             // `autostart` (open and connect) comes first. Synced; nullable so
             // a record from an older peer still lands.
             "ALTER TABLE servers ADD COLUMN auto_open INTEGER",
+            // A serial port's line settings (#451, serial.rs): JSON, NULL for
+            // anything else (and the defaults, 9600 8N1). Synced; nullable so
+            // a record from an older peer still lands.
+            "ALTER TABLE servers ADD COLUMN serial TEXT",
+            // The folder the remote file pane opens in (#463), NULL for the one
+            // it was last in. Synced; nullable so a record from an older peer
+            // still lands.
+            "ALTER TABLE servers ADD COLUMN start_dir TEXT",
         ] {
             if let Err(e) = conn.execute(stmt, []) {
                 let s = e.to_string();
@@ -7756,9 +8101,10 @@ async fn setup_master_db_inner(
             "CREATE TABLE folders (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, parent_id INTEGER, color TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
              CREATE TABLE ssh_keys (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, public_key TEXT, private_key TEXT, passphrase TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
              CREATE TABLE credentials (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, auth_type TEXT, username TEXT, password TEXT, key_id INTEGER, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT, FOREIGN KEY(key_id) REFERENCES ssh_keys(id));
-             CREATE TABLE servers (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, host TEXT, port INTEGER, username TEXT, password TEXT, credential_id INTEGER, folder_id INTEGER, proxy_type TEXT DEFAULT 'none', proxy_host TEXT, proxy_port INTEGER, tunnels TEXT, auth_type TEXT DEFAULT 'vault', key_id INTEGER, autostart INTEGER NOT NULL DEFAULT 0, mirrors TEXT NOT NULL DEFAULT '[]', color TEXT, notes TEXT NOT NULL DEFAULT '', run_on_connect TEXT NOT NULL DEFAULT '', run_on_connect_every INTEGER, jump_host_id INTEGER, protocol TEXT, position INTEGER NOT NULL DEFAULT 0, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT, auto_open INTEGER, FOREIGN KEY(folder_id) REFERENCES folders(id));
+             CREATE TABLE servers (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, host TEXT, port INTEGER, username TEXT, password TEXT, credential_id INTEGER, folder_id INTEGER, proxy_type TEXT DEFAULT 'none', proxy_host TEXT, proxy_port INTEGER, tunnels TEXT, auth_type TEXT DEFAULT 'vault', key_id INTEGER, autostart INTEGER NOT NULL DEFAULT 0, mirrors TEXT NOT NULL DEFAULT '[]', color TEXT, notes TEXT NOT NULL DEFAULT '', run_on_connect TEXT NOT NULL DEFAULT '', run_on_connect_every INTEGER, jump_host_id INTEGER, protocol TEXT, position INTEGER NOT NULL DEFAULT 0, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT, auto_open INTEGER, serial TEXT, start_dir TEXT, FOREIGN KEY(folder_id) REFERENCES folders(id));
              CREATE TABLE commands (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, content TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT, scope TEXT, is_secret INTEGER, tags TEXT);
              CREATE TABLE notes (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, body TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
+             CREATE TABLE scripts (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, body TEXT, keep_going INTEGER, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
              CREATE TABLE known_hosts (id INTEGER PRIMARY KEY AUTOINCREMENT, host TEXT, port INTEGER, fingerprint TEXT, key_type TEXT);
              CREATE TABLE monitor_configs (node_id INTEGER PRIMARY KEY, enabled_metrics TEXT NOT NULL DEFAULT '[\"cpu\",\"mem\",\"disk\",\"load\"]', custom_metrics TEXT NOT NULL DEFAULT '[]', paused INTEGER NOT NULL DEFAULT 1, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT, FOREIGN KEY(node_id) REFERENCES servers(id) ON DELETE CASCADE);
              CREATE TABLE monitor_settings (id INTEGER PRIMARY KEY, json TEXT NOT NULL);
@@ -7828,7 +8174,7 @@ async fn setup_master_db_inner(
                SELECT updated_at FROM servers UNION ALL SELECT updated_at FROM credentials
                UNION ALL SELECT updated_at FROM ssh_keys UNION ALL SELECT updated_at FROM folders
                UNION ALL SELECT updated_at FROM commands UNION ALL SELECT updated_at FROM notes
-               UNION ALL SELECT updated_at FROM monitor_configs)",
+               UNION ALL SELECT updated_at FROM scripts UNION ALL SELECT updated_at FROM monitor_configs)",
             [],
             |r| r.get::<_, String>(0),
         )
@@ -7864,6 +8210,10 @@ async fn setup_master_db_inner(
     }
     if foreign {
         approvals::hold_foreign(&conn)?;
+        // The network cards chosen on the device it came from are that
+        // device's (netcard.rs), not this one's: its servers go the usual
+        // way here until a card is chosen on this device.
+        let _ = conn.execute("DELETE FROM server_network_cards", []);
         needs_resave = true;
     }
 
@@ -8227,6 +8577,21 @@ fn small_text_file(path: &std::path::Path, max: u64) -> Option<String> {
     fs::read_to_string(path).ok()
 }
 
+/// The public half of a private key, from the key alone: an OpenSSH key
+/// carries it in cleartext even when encrypted, and an unencrypted PEM /
+/// PKCS#8 key yields it once decoded.
+fn public_key_of(private_key: &str, encrypted: bool) -> Option<String> {
+    let normalized = Zeroizing::new(private_key.replace("\r\n", "\n"));
+    let readable = ssh_key::PrivateKey::from_openssh(normalized.trim()).ok().or_else(|| {
+        if encrypted {
+            None
+        } else {
+            russh::keys::decode_secret_key(&normalized, None).ok()
+        }
+    });
+    readable.and_then(|p| p.public_key().to_openssh().ok())
+}
+
 /// Read and validate a private key file. Shared by the browse flow and the
 /// SSH-config import.
 fn load_key_from_disk(path: &std::path::Path) -> Result<LoadedSshKey, String> {
@@ -8252,16 +8617,6 @@ fn load_key_from_disk(path: &std::path::Path) -> Result<LoadedSshKey, String> {
     validate_ssh_private_key(&private_key)?;
 
     let encrypted = private_key_is_encrypted(&private_key);
-    // The public half: an OpenSSH key carries it in cleartext even when
-    // encrypted, and an unencrypted PEM / PKCS#8 key yields it once decoded.
-    let normalized = private_key.replace("\r\n", "\n");
-    let readable = ssh_key::PrivateKey::from_openssh(normalized.trim()).ok().or_else(|| {
-        if encrypted {
-            None
-        } else {
-            russh::keys::decode_secret_key(&normalized, None).ok()
-        }
-    });
     // `with_extension` would turn `key.pem` into `key.pub`; the convention is
     // to append, so `id_ed25519` → `id_ed25519.pub` and `key.pem` → `key.pem.pub`.
     let sibling_pub = {
@@ -8269,9 +8624,7 @@ fn load_key_from_disk(path: &std::path::Path) -> Result<LoadedSshKey, String> {
         s.push(".pub");
         PathBuf::from(s)
     };
-    let public_key = readable
-        .as_ref()
-        .and_then(|p| p.public_key().to_openssh().ok())
+    let public_key = public_key_of(&private_key, encrypted)
         .or_else(|| small_text_file(&sibling_pub, 16 * 1024))
         .unwrap_or_default()
         .trim()
@@ -8355,41 +8708,126 @@ struct ImportedSshKey {
 /// Re-importing the same file is idempotent: identity is the private key's
 /// own bytes, so a second run over an unchanged `~/.ssh/config` attaches the
 /// keys already in the vault instead of piling up copies of them.
+///
+/// `passphrase`: the key's, when the import has it (a Termius CSV from the
+/// export tools). `persist: false` leaves the save to the batch's
+/// `persist_vault`.
 #[tauri::command]
 async fn import_ssh_key_file(
     state: tauri::State<'_, DbState>,
     path: String,
     name: Option<String>,
+    passphrase: Option<String>,
+    persist: Option<bool>,
 ) -> Result<ImportedSshKey, String> {
     // A blocking read, so not on an async worker (see read_ssh_key_file).
     let loaded = tokio::task::spawn_blocking(move || load_key_from_disk(&expand_home(&path)))
         .await
         .map_err(|e| format!("[SSH] KEY_FILE_READ: {e}"))??;
-    let encrypted = loaded.encrypted;
     // The key content only ever lives in this function, so keep it wiped on
     // the way out rather than leaving it in a heap block for the allocator to
     // hand to something else.
     let private_key = Zeroizing::new(loaded.private_key);
+    let passphrase = passphrase.map(Zeroizing::new);
     let requested = name
         .map(|n| n.trim().to_string())
         .filter(|n| !n.is_empty())
         .unwrap_or(loaded.suggested_name);
+    let stored = {
+        let conn_guard = state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
+        let conn = conn_guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
+        store_ssh_key(conn, &requested, &loaded.public_key, &private_key, passphrase.as_deref().map(String::as_str))?
+    };
+    if stored.changed {
+        save_unless_batched(&state, persist)?;
+    }
+    Ok(ImportedSshKey { id: stored.id, name: stored.name, reused: stored.reused, encrypted: loaded.encrypted && !stored.has_passphrase })
+}
 
-    let conn_guard = state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
-    let conn = conn_guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
+/// A key that came as text with an imported host (Termius keeps its keys in
+/// its own data, not in files): validated like a key file, then into the
+/// vault, or found there already, as `import_ssh_key_file` does.
+#[tauri::command]
+async fn import_ssh_key_text(
+    state: tauri::State<'_, DbState>,
+    name: String,
+    private_key: String,
+    public_key: Option<String>,
+    passphrase: Option<String>,
+    persist: Option<bool>,
+) -> Result<ImportedSshKey, String> {
+    let private_key = Zeroizing::new(private_key);
+    let passphrase = passphrase.map(Zeroizing::new);
+    if private_key.len() as u64 > SSH_KEY_MAX_BYTES {
+        return Err("[SSH] KEY_TOO_LARGE: that isn't a private key.".into());
+    }
+    validate_ssh_private_key(&private_key)?;
+    let encrypted = private_key_is_encrypted(&private_key);
+    let public_key = public_key
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty() && !p.contains(['\r', '\n']))
+        .or_else(|| public_key_of(&private_key, encrypted))
+        .unwrap_or_default();
+    let name = name.trim();
+    let stored = {
+        let conn_guard = state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
+        let conn = conn_guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
+        store_ssh_key(
+            conn,
+            if name.is_empty() { "Imported key" } else { name },
+            &public_key,
+            &private_key,
+            passphrase.as_deref().map(String::as_str),
+        )?
+    };
+    if stored.changed {
+        save_unless_batched(&state, persist)?;
+    }
+    Ok(ImportedSshKey { id: stored.id, name: stored.name, reused: stored.reused, encrypted: encrypted && !stored.has_passphrase })
+}
 
-    if let Ok((id, existing_name)) = conn.query_row(
-        "SELECT id, name FROM ssh_keys WHERE private_key = ?1 LIMIT 1",
-        rusqlite::params![private_key.as_str()],
-        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+/// What `store_ssh_key` did.
+struct StoredSshKey {
+    id: i64,
+    name: String,
+    /// The key was in the vault already.
+    reused: bool,
+    /// The vault changed (a new key, or a passphrase added to one).
+    changed: bool,
+    /// The vault has the key's passphrase.
+    has_passphrase: bool,
+}
+
+/// Puts a private key in the vault, or finds it there already: identity is
+/// the key's own text, so importing it again attaches the same row. A key
+/// found without a passphrase gets the one given; one it has is kept.
+fn store_ssh_key(
+    conn: &Connection,
+    requested: &str,
+    public_key: &str,
+    private_key: &str,
+    passphrase: Option<&str>,
+) -> Result<StoredSshKey, String> {
+    let passphrase = passphrase.filter(|p| !p.is_empty());
+    // Whether the row has a passphrase, not the passphrase itself.
+    if let Ok((id, existing_name, had)) = conn.query_row(
+        "SELECT id, name, COALESCE(passphrase, '') != '' FROM ssh_keys WHERE private_key = ?1 LIMIT 1",
+        rusqlite::params![private_key],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, bool>(2)?)),
     ) {
-        return Ok(ImportedSshKey { id, name: existing_name, reused: true, encrypted });
+        let mut changed = false;
+        if let (false, Some(p)) = (had, passphrase) {
+            conn.execute("UPDATE ssh_keys SET passphrase = ?1 WHERE id = ?2", rusqlite::params![p, id])
+                .map_err(|e| format!("[DATABASE] KEY_UPDATE_FAILED: {}", e))?;
+            changed = true;
+        }
+        return Ok(StoredSshKey { id, name: existing_name, reused: true, changed, has_passphrase: had || changed });
     }
 
     // Names aren't unique in the schema, but two rows called `id_ed25519` are
     // indistinguishable in the key dropdown, so suffix a fresh import whose
     // name some other key already holds.
-    let mut final_name = requested.clone();
+    let mut final_name = requested.to_string();
     for suffix in 2..100 {
         let taken: bool = conn
             .query_row(
@@ -8405,15 +8843,17 @@ async fn import_ssh_key_file(
     }
 
     conn.execute(
-        "INSERT INTO ssh_keys (name, public_key, private_key) VALUES (?1, ?2, ?3)",
-        rusqlite::params![final_name, loaded.public_key, private_key.as_str()],
+        "INSERT INTO ssh_keys (name, public_key, private_key, passphrase) VALUES (?1, ?2, ?3, ?4)",
+        rusqlite::params![final_name, public_key, private_key, passphrase],
     )
     .map_err(|e| format!("[DATABASE] KEY_INSERT_FAILED: {}", e))?;
-    let id = conn.last_insert_rowid();
-
-    drop(conn_guard);
-    save_vault_internal(&state)?;
-    Ok(ImportedSshKey { id, name: final_name, reused: false, encrypted })
+    Ok(StoredSshKey {
+        id: conn.last_insert_rowid(),
+        name: final_name,
+        reused: false,
+        changed: true,
+        has_passphrase: passphrase.is_some(),
+    })
 }
 
 /// Canonicalize a node row's identity fields based on the chosen auth_type.
@@ -8442,6 +8882,9 @@ fn normalize_server_identity(
             // No password, no credential link — node owns username + key.
             (username, None, key_id, None)
         }
+        // The keys of an ssh-agent on this device (1Password and the like):
+        // only the username is saved.
+        "agent" => (username, None, None, None),
         // "custom_pass" and any unknown fallback: node owns username + password.
         _ => (username, password, None, None),
     }
@@ -8623,8 +9066,11 @@ async fn save_quick_connect_node(
 
 #[tauri::command]
 async fn edit_server(
+    app: tauri::AppHandle,
     state: tauri::State<'_, DbState>,
     ssh_state: tauri::State<'_, SshState>,
+    monitors: tauri::State<'_, MonitorMap>,
+    settings: tauri::State<'_, SharedSettings>,
     id: i32,
     name: String,
     host: String,
@@ -8730,6 +9176,13 @@ async fn edit_server(
             .lock()
             .await
             .remove(&format!("session-{}", id));
+    }
+    // A running monitor of this server logs in again with the new details.
+    // The edit is saved either way.
+    if monitor::list(monitors.inner().clone()).await.iter().any(|m| m.node_id == id && !m.paused) {
+        if let Err(e) = restart_monitor(app, &state, monitors.inner(), settings.inner(), id).await {
+            eprintln!("[monitor] couldn't restart the monitor of server {id} after an edit: {e}");
+        }
     }
     Ok(())
 }
@@ -8913,6 +9366,60 @@ async fn set_server_notes(state: tauri::State<'_, DbState>, id: i32, notes: Stri
 /// own command (like set_server_notes) so it doesn't have to be threaded
 /// through add_server / edit_server's positional parameter lists. `every`
 /// left out keeps what the server has.
+/// A serial port's line settings (#451): its own write, like auto_open. The
+/// settings are checked (serial::Settings) and kept as JSON; the defaults
+/// are kept as NULL, as every other node has them.
+#[tauri::command]
+async fn set_server_serial(state: tauri::State<'_, DbState>, id: i32, value: serde_json::Value, persist: Option<bool>) -> Result<(), String> {
+    let settings = serial::Settings::parse(Some(&value.to_string()));
+    let json = (settings != serial::Settings::default()).then(|| settings.to_json());
+    let conn_guard = state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
+    let conn = conn_guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
+    // Written only when it changes: every write stamps the server for sync.
+    let changed = conn.execute(
+        "UPDATE servers SET serial=?1 WHERE id=?2 AND serial IS NOT ?1",
+        rusqlite::params![json, id],
+    ).map_err(|e| format!("[DATABASE] SERVER_SERIAL_FAILED: {}", e))?;
+    drop(conn_guard);
+    if changed > 0 {
+        save_unless_batched(&state, persist)?;
+    }
+    Ok(())
+}
+
+/// The folder a server's files open in, as kept in `servers.start_dir`: `None`
+/// for none (the file pane opens where it was last). A full path, or one that
+/// starts at the login's home folder (`~/www`, `www`).
+fn normalize_start_dir(dir: Option<&str>) -> Result<Option<String>, String> {
+    let Some(dir) = dir.map(str::trim).filter(|d| !d.is_empty()) else {
+        return Ok(None);
+    };
+    if dir.len() > 4096 || dir.chars().any(char::is_control) {
+        return Err("[INPUT] BAD_START_FOLDER".into());
+    }
+    Ok(Some(dir.to_string()))
+}
+
+/// Where a server's files open (#463, `normalize_start_dir`): its own write,
+/// like the on-connect commands. The folder on this computer isn't synced: the
+/// page keeps it (src/util/startFolders.ts).
+#[tauri::command]
+async fn set_server_start_dir(state: tauri::State<'_, DbState>, id: i32, value: Option<String>, persist: Option<bool>) -> Result<(), String> {
+    let dir = normalize_start_dir(value.as_deref())?;
+    let conn_guard = state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
+    let conn = conn_guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
+    // Written only when it changes: every write stamps the server for sync.
+    let changed = conn.execute(
+        "UPDATE servers SET start_dir=?1 WHERE id=?2 AND start_dir IS NOT ?1",
+        rusqlite::params![dir, id],
+    ).map_err(|e| format!("[DATABASE] SERVER_START_FOLDER_FAILED: {}", e))?;
+    drop(conn_guard);
+    if changed > 0 {
+        save_unless_batched(&state, persist)?;
+    }
+    Ok(())
+}
+
 /// "At startup: Open the tab" (`auto_open`): the server's tab opens, not
 /// connected, when the profile is unlocked. Its own write, like the
 /// on-connect commands, so add_server and edit_server keep their arguments.
@@ -8960,6 +9467,156 @@ async fn set_server_jump_host(state: tauri::State<'_, DbState>, id: i32, value: 
     Ok(())
 }
 
+// A server's network card (netcard.rs): this device's choice, kept by the
+// server's sync id and never synced, since a card belongs to one device.
+
+fn create_server_cards(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    conn.execute_batch("CREATE TABLE IF NOT EXISTS server_network_cards (node TEXT PRIMARY KEY, card TEXT NOT NULL, name TEXT NOT NULL)")
+}
+
+/// What a server's own settings on this device are kept by: its sync id.
+fn server_node_key(conn: &rusqlite::Connection, server_id: i64) -> Option<String> {
+    conn.query_row("SELECT COALESCE(uuid, CAST(id AS TEXT)) FROM servers WHERE id = ?1", [server_id], |r| r.get(0)).ok()
+}
+
+/// The network card chosen for `server_id` on this device; none: the
+/// system's way (Automatic).
+fn server_card_choice(conn: &rusqlite::Connection, server_id: i32) -> Option<netcard::Choice> {
+    conn.query_row(
+        "SELECT n.card, n.name FROM server_network_cards n
+         JOIN servers s ON n.node = COALESCE(s.uuid, CAST(s.id AS TEXT))
+         WHERE s.id = ?1",
+        [server_id],
+        |r| Ok(netcard::Choice { id: r.get(0)?, name: r.get(1)? }),
+    )
+    .ok()
+}
+
+/// Chooses `server_id`'s network card on this device (None: Automatic).
+/// Whether anything changed.
+fn write_server_card(conn: &rusqlite::Connection, server_id: i64, card: Option<&netcard::Choice>) -> Result<bool, String> {
+    let node = server_node_key(conn, server_id).ok_or("Server not found")?;
+    create_server_cards(conn).map_err(|e| format!("[DATABASE] SERVER_CARD_FAILED: {e}"))?;
+    let changed = match card {
+        Some(c) => conn.execute(
+            "INSERT INTO server_network_cards (node, card, name) VALUES (?1, ?2, ?3)
+             ON CONFLICT(node) DO UPDATE SET card = excluded.card, name = excluded.name
+             WHERE card IS NOT excluded.card OR name IS NOT excluded.name",
+            rusqlite::params![node, c.id, c.name],
+        ),
+        None => conn.execute("DELETE FROM server_network_cards WHERE node = ?1", [node]),
+    }
+    .map_err(|e| format!("[DATABASE] SERVER_CARD_FAILED: {e}"))?;
+    Ok(changed > 0)
+}
+
+/// Forgets the network cards of servers that are gone.
+fn forget_gone_server_cards(conn: &rusqlite::Connection) {
+    let _ = conn.execute(
+        "DELETE FROM server_network_cards WHERE node NOT IN (SELECT COALESCE(uuid, CAST(id AS TEXT)) FROM servers)",
+        [],
+    );
+}
+
+/// The card `choice` (the one chosen for `whose`: "this server", "the
+/// jump host x") names, as this device has it now: none for Automatic, an
+/// error when it isn't there.
+async fn chosen_card(choice: Option<&netcard::Choice>, whose: &str) -> Result<Option<netcard::Found>, String> {
+    let Some(choice) = choice else { return Ok(None) };
+    match netcard::find(choice).await {
+        Ok(Some(found)) => Ok(Some(found)),
+        Ok(None) => Err(netcard::missing(&choice.name, whose)),
+        Err(e) => Err(format!("This device's network cards can't be read: {e}")),
+    }
+}
+
+/// The network card chosen for a server (`choice`), looked for now and
+/// named in its tab's log; the error is the tab's failure reason.
+async fn server_card_now(choice: Option<&netcard::Choice>, log: impl Fn(&str, &str)) -> Result<Option<netcard::Found>, String> {
+    let card = chosen_card(choice, "this server").await?;
+    if let Some(c) = &card {
+        log(&format!("Network card: leaving by {}.", c.describe()), "info");
+    }
+    Ok(card)
+}
+
+/// A connect failure's reason, with the network card it went by.
+fn by_card(reason: String, card: Option<&netcard::Found>) -> String {
+    match card {
+        Some(c) => format!("{reason} (by the network card {})", c.card.name),
+        None => reason,
+    }
+}
+
+/// What a ProxyCommand route says when a network card was chosen: the command
+/// connects on its own, so the card can't be used, and nothing goes out
+/// another way instead.
+const CARD_WITH_PROXY_COMMAND: &str = "~/.ssh/config reaches this server through a ProxyCommand, which connects on its own, so the network card chosen for it can't be used. Choose Automatic for it, or take the ProxyCommand out.";
+
+/// This device's network cards, for the server form (netcard.rs).
+#[tauri::command]
+async fn network_cards() -> Result<Vec<netcard::Card>, String> {
+    Ok(netcard::list().await?.into_iter().map(|f| f.card).collect())
+}
+
+/// The network card chosen for a server on this device, if any.
+#[tauri::command]
+async fn get_server_network_card(state: tauri::State<'_, DbState>, id: i32) -> Result<Option<netcard::Choice>, String> {
+    let conn_guard = state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
+    let conn = conn_guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
+    Ok(server_card_choice(conn, id))
+}
+
+/// Chooses a server's network card on this device; none is Automatic.
+/// Written through its own command, like set_server_jump_host.
+#[tauri::command]
+async fn set_server_network_card(
+    state: tauri::State<'_, DbState>,
+    id: i32,
+    card: Option<netcard::Choice>,
+    persist: Option<bool>,
+) -> Result<(), String> {
+    let card = card.map(netcard::Choice::checked).transpose()?;
+    let changed = {
+        let conn_guard = state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
+        let conn = conn_guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
+        write_server_card(conn, i64::from(id), card.as_ref())?
+    };
+    if changed {
+        save_unless_batched(&state, persist)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod server_card_tests {
+    use super::{forget_gone_server_cards, server_card_choice, write_server_card};
+    use crate::netcard::Choice;
+
+    #[test]
+    fn a_servers_card_is_kept_by_its_sync_id_on_this_device() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE servers(id INTEGER PRIMARY KEY, uuid TEXT); INSERT INTO servers VALUES (1, 'aa'), (2, NULL), (3, 'cc');").unwrap();
+        assert_eq!(server_card_choice(&conn, 1), None, "Automatic before anything is chosen (no table yet)");
+        let wifi = Choice { id: "{GUID-1}".into(), name: "Wi-Fi".into() };
+        assert!(write_server_card(&conn, 1, Some(&wifi)).unwrap());
+        assert!(!write_server_card(&conn, 1, Some(&wifi)).unwrap(), "the same choice again changes nothing");
+        assert!(write_server_card(&conn, 2, Some(&Choice { id: "eth0".into(), name: "eth0".into() })).unwrap());
+        assert_eq!(server_card_choice(&conn, 1), Some(wifi.clone()));
+        assert_eq!(server_card_choice(&conn, 2).map(|c| c.id), Some("eth0".into()), "a row without a sync id goes by its id");
+        assert_eq!(server_card_choice(&conn, 3), None);
+        let node: String = conn.query_row("SELECT node FROM server_network_cards WHERE card = '{GUID-1}'", [], |r| r.get(0)).unwrap();
+        assert_eq!(node, "aa");
+        assert!(write_server_card(&conn, 1, None).unwrap(), "back to Automatic");
+        assert_eq!(server_card_choice(&conn, 1), None);
+        assert!(write_server_card(&conn, 9, Some(&wifi)).is_err(), "no such server");
+        conn.execute("DELETE FROM servers WHERE id = 2", []).unwrap();
+        forget_gone_server_cards(&conn);
+        let left: i64 = conn.query_row("SELECT COUNT(*) FROM server_network_cards", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0, "the card of a deleted server goes with it");
+    }
+}
+
 /// What a node is that isn't an SSH server, for messages: "an RDP" (issue #3)
 /// or "a telnet" (#179); `None` for an SSH server.
 fn non_ssh_kind(protocol: Option<&str>) -> Option<&'static str> {
@@ -8967,13 +9624,15 @@ fn non_ssh_kind(protocol: Option<&str>) -> Option<&'static str> {
         Some("rdp") => Some("an RDP"),
         Some("telnet") => Some("a telnet"),
         Some("vnc") => Some("a VNC"),
+        Some("serial") => Some("a serial port"),
         Some("ftp" | "ftps" | "ftps-implicit") => Some("an FTP"),
         _ => None,
     }
 }
 
 /// What a node is: `None` (or "ssh") for an SSH server, "rdp" for an RDP
-/// server (issue #3), "telnet" for a telnet one (#179), "vnc" for a VNC one.
+/// server (issue #3), "telnet" for a telnet one (#179), "vnc" for a VNC one,
+/// "serial" for a serial port of this computer (#451).
 /// Written through its own command, like set_server_jump_host. Unchanged
 /// values aren't written, so they don't stamp the row for sync.
 #[tauri::command]
@@ -8983,6 +9642,7 @@ async fn set_server_protocol(state: tauri::State<'_, DbState>, id: i32, value: O
         Some("rdp") => Some("rdp"),
         Some("telnet") => Some("telnet"),
         Some("vnc") => Some("vnc"),
+        Some("serial") => Some("serial"),
         // FTP: "ftps" (TLS after connecting), "ftps-implicit" (TLS from the
         // start) or "ftp" (not encrypted); see ftp.rs.
         Some("ftp") => Some("ftp"),
@@ -9013,8 +9673,8 @@ async fn clone_server(state: tauri::State<'_, DbState>, id: i32) -> Result<i64, 
     let conn_guard = state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
     let conn = conn_guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
     let affected = conn.execute(
-        "INSERT INTO servers (name, host, port, username, password, credential_id, folder_id, proxy_type, proxy_host, proxy_port, tunnels, auth_type, key_id, autostart, mirrors, color, notes, run_on_connect, run_on_connect_every, jump_host_id, protocol)
-         SELECT name || ' (copy)', host, port, username, password, credential_id, folder_id, proxy_type, proxy_host, proxy_port, tunnels, auth_type, key_id, 0, mirrors, color, notes, run_on_connect, run_on_connect_every, jump_host_id, protocol
+        "INSERT INTO servers (name, host, port, username, password, credential_id, folder_id, proxy_type, proxy_host, proxy_port, tunnels, auth_type, key_id, autostart, mirrors, color, notes, run_on_connect, run_on_connect_every, jump_host_id, protocol, serial, start_dir)
+         SELECT name || ' (copy)', host, port, username, password, credential_id, folder_id, proxy_type, proxy_host, proxy_port, tunnels, auth_type, key_id, 0, mirrors, color, notes, run_on_connect, run_on_connect_every, jump_host_id, protocol, serial, start_dir
          FROM servers WHERE id = ?1",
         rusqlite::params![id],
     ).map_err(|e| format!("[DATABASE] SERVER_CLONE_FAILED: {}", e))?;
@@ -9034,6 +9694,10 @@ async fn clone_server(state: tauri::State<'_, DbState>, id: i32) -> Result<i64, 
     // there) is held on the copy too.
     if let (Some(from), Some(to)) = (approvals::server_uuid(conn, i64::from(id)), approvals::server_uuid(conn, new_id)) {
         let _ = approvals::copy_held(conn, &from, &to);
+    }
+    // It goes out by the same network card on this device.
+    if let Some(card) = server_card_choice(conn, id) {
+        let _ = write_server_card(conn, new_id, Some(&card));
     }
     drop(conn_guard);
     save_vault_internal(&state)?;
@@ -9061,6 +9725,7 @@ async fn delete_server(
 
     conn.execute("DELETE FROM servers WHERE id=?1", rusqlite::params![id])
         .map_err(|e| format!("[DATABASE] SERVER_DELETE_FAILED: {}", e))?;
+    forget_gone_server_cards(conn);
 
     drop(conn_guard);
     save_vault_internal(&state)?;
@@ -9079,7 +9744,7 @@ async fn get_servers(state: tauri::State<'_, DbState>) -> Result<Vec<serde_json:
     // ORDER BY (position, id): `position` is the manual drag-to-reorder rank
     // (default 0 for never-reordered rows), and id breaks ties so the order is
     // stable and, before any reorder, identical to the old rowid order.
-    let mut stmt = conn.prepare("SELECT id, name, host, port, username, password, credential_id, folder_id, proxy_type, proxy_host, proxy_port, tunnels, auth_type, key_id, autostart, mirrors, color, notes, run_on_connect, jump_host_id, updated_at, edited_by, position, uuid, protocol, run_on_connect_every, auto_open FROM servers ORDER BY position, id")
+    let mut stmt = conn.prepare("SELECT id, name, host, port, username, password, credential_id, folder_id, proxy_type, proxy_host, proxy_port, tunnels, auth_type, key_id, autostart, mirrors, color, notes, run_on_connect, jump_host_id, updated_at, edited_by, position, uuid, protocol, run_on_connect_every, auto_open, serial, start_dir FROM servers ORDER BY position, id")
         .map_err(|e| format!("[DATABASE] PREPARE_FAILED: {}", e))?;
 
     let rows = stmt.query_map([], |row| {
@@ -9109,6 +9774,12 @@ async fn get_servers(state: tauri::State<'_, DbState>) -> Result<Vec<serde_json:
             // Its tab opens, not connected, when the profile is unlocked
             // (autostart, which also connects, comes first).
             "auto_open": row.get::<_, Option<i64>>(26)?.unwrap_or(0) != 0,
+            // A serial port's line settings (#451), each part checked; the
+            // defaults (9600 8N1) for any other node.
+            "serial": serial::Settings::parse(row.get::<_, Option<String>>(27)?.as_deref()),
+            // Where its files open (#463), empty for the folder used last. A
+            // synced row can hold any text: what the form wouldn't take is none.
+            "start_dir": normalize_start_dir(row.get::<_, Option<String>>(28)?.as_deref()).ok().flatten().unwrap_or_default(),
             "jump_host_id": row.get::<_, Option<i32>>(19)?,
             // Attribution: HLC stamp (encodes last-edit time) + who last edited.
             "updated_at": row.get::<_, Option<String>>(20)?,
@@ -9125,6 +9796,7 @@ async fn get_servers(state: tauri::State<'_, DbState>) -> Result<Vec<serde_json:
                 Some("rdp") => "rdp",
                 Some("telnet") => "telnet",
                 Some("vnc") => "vnc",
+                Some("serial") => "serial",
                 Some("ftp") => "ftp",
                 Some("ftps") => "ftps",
                 Some("ftps-implicit") => "ftps-implicit",
@@ -9321,6 +9993,203 @@ async fn add_folder(state: tauri::State<'_, DbState>, name: String, parent_id: O
     Ok(())
 }
 
+/// The folder at a path of names, outermost first (an imported host's
+/// group, Termius's "Clients" then "Acme"): each one found by its name under
+/// the one before, or made. Its id. `persist: false` leaves the save to the
+/// import's `persist_vault`.
+#[tauri::command]
+async fn ensure_folder_path(state: tauri::State<'_, DbState>, path: Vec<String>, persist: Option<bool>) -> Result<i32, String> {
+    let names: Vec<&str> = path.iter().map(|n| n.trim()).filter(|n| !n.is_empty()).collect();
+    if names.is_empty() {
+        return Err("[VALIDATION] FOLDER_NAME_EMPTY".into());
+    }
+    if names.len() > 32 || names.iter().any(|n| n.chars().count() > 200 || n.chars().any(char::is_control)) {
+        return Err("[VALIDATION] FOLDER_PATH_INVALID".into());
+    }
+    let (id, made) = {
+        let conn_guard = state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
+        let conn = conn_guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
+        folder_at_path(conn, &names)?
+    };
+    if made {
+        save_unless_batched(&state, persist)?;
+    }
+    Ok(id)
+}
+
+/// Host keys an import brings for one server (Termius's known hosts, as
+/// "type base64" lines): trusted for host:port only when nothing is on file
+/// for it yet. A key on file is never replaced or joined by others: any key
+/// on file that isn't the offered one makes the "changed" warning
+/// (ssh_manager::judge_host_key), so mixing would weaken it. How many were
+/// added. `persist: false` leaves the save to the import's `persist_vault`.
+#[tauri::command]
+async fn import_host_keys(
+    state: tauri::State<'_, DbState>,
+    host: String,
+    port: u16,
+    keys: Vec<String>,
+    persist: Option<bool>,
+) -> Result<usize, String> {
+    let added = {
+        let conn_guard = state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
+        let conn = conn_guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
+        trust_imported_host_keys(conn, host.trim(), port, &keys)?
+    };
+    if added > 0 {
+        save_unless_batched(&state, persist)?;
+    }
+    Ok(added)
+}
+
+/// See `import_host_keys`. Lines that aren't a plain public key (a
+/// certificate, a typo) are left out.
+fn trust_imported_host_keys(conn: &Connection, host: &str, port: u16, keys: &[String]) -> Result<usize, String> {
+    if host.is_empty() || port == 0 || keys.len() > 64 {
+        return Err("[VALIDATION] HOST_KEYS_INVALID".into());
+    }
+    let mut found: Vec<(String, String)> = Vec::new();
+    for line in keys {
+        let Ok(key) = ssh_key::PublicKey::from_openssh(line.trim()) else { continue };
+        let entry = (ssh_manager::host_key_fingerprint(&key), key.algorithm().as_str().to_string());
+        if !found.contains(&entry) {
+            found.push(entry);
+        }
+    }
+    if found.is_empty() {
+        return Ok(0);
+    }
+    let on_file: bool = conn
+        .query_row("SELECT EXISTS(SELECT 1 FROM known_hosts WHERE host=?1 AND port=?2)", rusqlite::params![host, port], |r| r.get(0))
+        .map_err(|e| format!("[DATABASE] KNOWN_HOSTS_QUERY_FAILED: {}", e))?;
+    if on_file {
+        return Ok(0);
+    }
+    let result: rusqlite::Result<()> = (|| {
+        conn.execute("BEGIN", [])?;
+        for (fingerprint, key_type) in &found {
+            conn.execute(
+                "INSERT INTO known_hosts (host, port, fingerprint, key_type) VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![host, port, fingerprint, key_type],
+            )?;
+        }
+        conn.execute("COMMIT", [])?;
+        Ok(())
+    })();
+    if let Err(e) = result {
+        let _ = conn.execute("ROLLBACK", []);
+        return Err(format!("[DATABASE] KNOWN_HOSTS_INSERT_FAILED: {}", e));
+    }
+    Ok(found.len())
+}
+
+/// One saved command an import brings: a Termius snippet, or one from a file
+/// of the Library's (#456), which has tags and may be secret.
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+struct ImportedCommand {
+    title: String,
+    content: String,
+    tags: Option<String>,
+    is_secret: bool,
+}
+
+/// The most items a profile may hold after an import. The sync server takes
+/// 5,000 at once, deletions among them, and the first sync after each start
+/// sends them all: past that the profile wouldn't sync any more.
+const MAX_ITEMS_TO_SYNC: i64 = 4_500;
+
+/// What a full sync of this profile sends: every row, and every deletion kept.
+fn items_to_sync(conn: &Connection) -> i64 {
+    SYNCED_TABLES
+        .iter()
+        .chain(&["sync_tombstones"])
+        .map(|t| conn.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get::<_, i64>(0)).unwrap_or(0))
+        .sum()
+}
+
+/// Saved commands an import brings, for every server (Termius's snippets, a
+/// file's): one already in the Library with the same title and text isn't
+/// added again. All of them, or none. How many were added. `persist: false`
+/// leaves the save to the import's `persist_vault`.
+#[tauri::command]
+async fn import_commands(state: tauri::State<'_, DbState>, commands: Vec<ImportedCommand>, persist: Option<bool>) -> Result<usize, String> {
+    let added = {
+        let conn_guard = state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
+        let conn = conn_guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
+        add_imported_commands(conn, &commands)?
+    };
+    if added > 0 {
+        save_unless_batched(&state, persist)?;
+    }
+    Ok(added)
+}
+
+/// See `import_commands`.
+fn add_imported_commands(conn: &Connection, commands: &[ImportedCommand]) -> Result<usize, String> {
+    if commands.len() > 10_000 {
+        return Err("[VALIDATION] TOO_MANY_COMMANDS".into());
+    }
+    let tx = conn.unchecked_transaction().map_err(|e| format!("[DATABASE] TX_BEGIN: {}", e))?;
+    let room = MAX_ITEMS_TO_SYNC - items_to_sync(&tx);
+    let mut added = 0;
+    for c in commands {
+        let title: String = c.title.chars().filter(|ch| !ch.is_control()).take(200).collect();
+        let title = title.trim();
+        if c.content.trim().is_empty() || c.content.len() > 256 * 1024 {
+            continue;
+        }
+        let have: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM commands WHERE title = ?1 AND content = ?2 AND COALESCE(deleted, 0) = 0)",
+                rusqlite::params![title, c.content],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("[DATABASE] COMMAND_QUERY_FAILED: {}", e))?;
+        if have {
+            continue;
+        }
+        if added as i64 >= room {
+            return Err("[VALIDATION] TOO_MANY_TO_SYNC".into());
+        }
+        // The page has made the tags fit; any that still don't are left out,
+        // the command isn't.
+        tx.execute(
+            "INSERT INTO commands (title, content, scope, is_secret, tags) VALUES (?1, ?2, NULL, ?3, ?4)",
+            rusqlite::params![title, c.content, c.is_secret, normalize_command_tags(c.tags.as_deref()).unwrap_or(None)],
+        )
+        .map_err(|e| format!("[DATABASE] COMMAND_INSERT_FAILED: {}", e))?;
+        added += 1;
+    }
+    tx.commit().map_err(|e| format!("[DATABASE] TX_COMMIT: {}", e))?;
+    Ok(added)
+}
+
+/// See `ensure_folder_path`: the folder's id, and whether any was made.
+fn folder_at_path(conn: &rusqlite::Connection, names: &[&str]) -> Result<(i32, bool), String> {
+    let mut parent: Option<i32> = None;
+    let mut made = false;
+    for name in names {
+        let found = conn.query_row(
+            "SELECT id FROM folders WHERE name = ?1 AND parent_id IS ?2 AND COALESCE(deleted, 0) = 0 ORDER BY id LIMIT 1",
+            rusqlite::params![name, parent],
+            |r| r.get::<_, i32>(0),
+        );
+        let id = match found {
+            Ok(id) => id,
+            Err(rusqlite::Error::QueryReturnedNoRows) => {
+                conn.execute("INSERT INTO folders (name, parent_id) VALUES (?1, ?2)", rusqlite::params![name, parent])
+                    .map_err(|e| format!("[DATABASE] FOLDER_INSERT_FAILED: {}", e))?;
+                made = true;
+                i32::try_from(conn.last_insert_rowid()).map_err(|_| "[DATABASE] FOLDER_INSERT_FAILED: id out of range")?
+            }
+            Err(e) => return Err(format!("[DATABASE] FOLDER_QUERY_FAILED: {}", e)),
+        };
+        parent = Some(id);
+    }
+    parent.map(|id| (id, made)).ok_or_else(|| "[VALIDATION] FOLDER_NAME_EMPTY".into())
+}
+
 fn require_folder(conn: &rusqlite::Connection, id: i32) -> Result<(), String> {
     let found: bool = conn
         .query_row("SELECT EXISTS(SELECT 1 FROM folders WHERE id=?1)", [id], |r| r.get(0))
@@ -9490,7 +10359,9 @@ fn delete_folder_tree(conn: &rusqlite::Connection, id: i32) -> Result<(), String
         tx.execute("DELETE FROM folders WHERE id=?1", [folder])
             .map_err(|e| format!("[DATABASE] FOLDER_DELETE_FAILED: {}", e))?;
     }
-    tx.commit().map_err(|e| format!("[DATABASE] TX_COMMIT: {}", e))
+    tx.commit().map_err(|e| format!("[DATABASE] TX_COMMIT: {}", e))?;
+    forget_gone_server_cards(conn);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -9513,9 +10384,11 @@ mod mirror_folder_guard_tests {
         std::fs::write(&file, b"x").unwrap();
         assert!(guard_mirror_folder(&dir.join("nope").to_string_lossy()).is_err());
         assert!(guard_mirror_folder(&file.to_string_lossy()).is_err());
-        // A real folder passes, and what comes back is its resolved path.
+        // A real folder passes, and what comes back is its resolved path, in
+        // the plain form (it shows in the mirror's log).
         let ok = guard_mirror_folder(&dir.to_string_lossy()).unwrap();
         assert!(std::path::Path::new(&ok).is_dir());
+        assert!(!ok.starts_with(r"\\?\"), "{ok}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -9677,10 +10550,11 @@ fn normalize_command_scope(scope: Option<&str>) -> Result<Option<String>, String
 /// A command's tags, as kept in `commands.tags`: a comma-separated list,
 /// `None` for no tags. Checked and rewritten in one form: each tag is
 /// trimmed, empties are dropped, repeats (case-insensitive) collapse to
-/// the first spelling. At most 20 tags, each at most 32 chars.
+/// the first spelling. At most 20 tags, each at most 64 chars: the Library
+/// shows a tag as a folder, and `Web/Nginx/Logs` as folders in each other.
 fn normalize_command_tags(tags: Option<&str>) -> Result<Option<String>, String> {
     const MAX_TAGS: usize = 20;
-    const MAX_LEN: usize = 32;
+    const MAX_LEN: usize = 64;
     let Some(text) = tags.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
@@ -9691,7 +10565,7 @@ fn normalize_command_tags(tags: Option<&str>) -> Result<Option<String>, String> 
             continue;
         }
         if tag.chars().count() > MAX_LEN {
-            return Err("Tags must be 32 characters or fewer".into());
+            return Err("Tags must be 64 characters or fewer".into());
         }
         if out.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
             continue;
@@ -9779,7 +10653,8 @@ mod command_tags_tests {
 
     #[test]
     fn limits_are_refused() {
-        assert!(n(Some(&"a".repeat(33))).is_err());
+        assert!(n(Some(&"a".repeat(64))).is_ok());
+        assert!(n(Some(&"a".repeat(65))).is_err());
         let many: Vec<String> = (0..21).map(|i| format!("t{i}")).collect();
         assert!(n(Some(&many.join(","))).is_err());
     }
@@ -9861,6 +10736,99 @@ async fn set_command_secret_tags(state: tauri::State<'_, DbState>, id: i32, is_s
         save_vault_internal(&state)?;
     }
     Ok(())
+}
+
+/// One command's new tags (`set_commands_tags`).
+#[derive(serde::Deserialize)]
+struct CommandTags {
+    id: i32,
+    tags: Option<String>,
+}
+
+/// The tags of several commands at once: a command dropped on another folder of
+/// the Library, or a folder renamed or taken away (#456; the folders are the
+/// commands' tags). All of them, or none, with one save. A command whose tags
+/// stay as they are isn't touched, so it isn't synced again. How many changed.
+#[tauri::command]
+async fn set_commands_tags(state: tauri::State<'_, DbState>, changes: Vec<CommandTags>) -> Result<usize, String> {
+    let changed = {
+        let conn_guard = state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
+        let conn = conn_guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
+        retag_commands(conn, &changes)?
+    };
+    if changed > 0 {
+        save_vault_internal(&state)?;
+    }
+    Ok(changed)
+}
+
+/// See `set_commands_tags`.
+fn retag_commands(conn: &Connection, changes: &[CommandTags]) -> Result<usize, String> {
+    let tx = conn.unchecked_transaction().map_err(|e| format!("[DATABASE] TX_BEGIN: {}", e))?;
+    let mut changed = 0;
+    for c in changes {
+        let tags = normalize_command_tags(c.tags.as_deref())?;
+        changed += tx
+            .execute("UPDATE commands SET tags=?1 WHERE id=?2 AND tags IS NOT ?1", rusqlite::params![tags, c.id])
+            .map_err(|e| format!("[DATABASE] COMMAND_UPDATE_FAILED: {}", e))?;
+    }
+    tx.commit().map_err(|e| format!("[DATABASE] TX_COMMIT: {}", e))?;
+    Ok(changed)
+}
+
+/// Save the Library's commands as a file where the user says (#456). `text` is
+/// the file as the page wrote it (src/util/commandFiles.ts), `format` "json" or
+/// "csv". Returns where it went, `None` when the dialog was closed. Only this
+/// user can read the file: it may hold commands marked secret.
+#[tauri::command]
+async fn save_commands_file(app_handle: tauri::AppHandle, format: String, text: String) -> Result<Option<String>, String> {
+    let (ext, kind) = match format.as_str() {
+        "json" => ("json", "JSON"),
+        "csv" => ("csv", "CSV"),
+        _ => return Err("[INPUT] BAD_FORMAT".into()),
+    };
+    let name = format!("submarine-commands.{ext}");
+    let write = |path: &Path| -> Result<(), String> {
+        use std::io::Write as _;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        opts.open(path)
+            .and_then(|mut f| f.write_all(text.as_bytes()).and_then(|_| f.flush()))
+            .map_err(|e| format!("[FILE] EXPORT_WRITE_FAILED: {}", e))
+    };
+    #[cfg(mobile)]
+    {
+        // A phone's "Save to" takes a file: one in the app's own cache, gone
+        // again once it has been copied.
+        let _ = kind;
+        let dir = app_handle.path().app_cache_dir().map_err(|e| format!("No cache folder for the export: {}", e))?.join("commands-export");
+        fs::create_dir_all(&dir).map_err(|e| format!("[FILE] EXPORT_STAGE_FAILED: {}", e))?;
+        let staged = dir.join(&name);
+        let saved = match write(&staged) {
+            Err(e) => Err(e),
+            #[cfg(target_os = "android")]
+            Ok(()) => android_bridge::save_export(&app_handle, &staged, &name).await,
+            #[cfg(target_os = "ios")]
+            Ok(()) => ios_save_export(&app_handle, &staged, &name),
+        };
+        let _ = fs::remove_dir_all(&dir);
+        return saved;
+    }
+    #[cfg(desktop)]
+    {
+        let _ = app_handle;
+        // The async dialog: a blocking one would hold one of the runtime's
+        // workers for as long as it stays open.
+        let chosen = rfd::AsyncFileDialog::new().set_file_name(&name).add_filter(kind, &[ext]).save_file().await;
+        let Some(file) = chosen else { return Ok(None) };
+        write(file.path())?;
+        Ok(Some(file.path().to_string_lossy().into_owned()))
+    }
 }
 
 #[tauri::command]
@@ -9983,66 +10951,92 @@ async fn cmd_history_list(
     state: tauri::State<'_, DbState>,
     query: Option<String>,
     limit: Option<u32>,
+    server_id: Option<i32>,
 ) -> Result<Vec<serde_json::Value>, String> {
     let conn_guard = state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
     let conn = conn_guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
 
     let lim = limit.unwrap_or(200).min(1000) as i64;
     let q = query.unwrap_or_default();
-    let q_trimmed = q.trim();
+    cmd_history_rows(conn, q.trim(), lim, server_id)
+}
 
-    let rows: Vec<serde_json::Value> = if q_trimmed.is_empty() {
-        let mut stmt = conn.prepare(
-            "SELECT id, server_id, server_name, command, ts, exit_code
-             FROM cmd_history
-             ORDER BY ts DESC LIMIT ?1"
-        ).map_err(|e| format!("[DATABASE] CMD_HISTORY_PREP_FAILED: {}", e))?;
-        let mapped = stmt.query_map(rusqlite::params![lim], |row| {
-            Ok(json!({
-                "id": row.get::<_, i64>(0)?,
-                "server_id": row.get::<_, Option<i32>>(1)?,
-                "server_name": row.get::<_, Option<String>>(2)?,
-                "command": row.get::<_, String>(3)?,
-                "ts": row.get::<_, i64>(4)?,
-                "exit_code": row.get::<_, Option<i32>>(5)?,
-            }))
-        }).map_err(|e| format!("[DATABASE] CMD_HISTORY_QUERY_FAILED: {}", e))?;
-        let mut out = Vec::new();
-        for r in mapped {
-            out.push(r.map_err(|e| format!("[DATABASE] CMD_HISTORY_ROW_FAILED: {}", e))?);
+/// The newest `lim` history rows that hold `query` (all when it is empty),
+/// only of server `server_id` when given. The server is picked before the
+/// limit, so a server's commands are found however many ran elsewhere since.
+fn cmd_history_rows(
+    conn: &Connection,
+    query: &str,
+    lim: i64,
+    server_id: Option<i32>,
+) -> Result<Vec<serde_json::Value>, String> {
+    // Escape LIKE metacharacters (%, _, backslash) so the user's raw
+    // input matches literally. Uses `\` as the escape character.
+    let escaped = query
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    let like = format!("%{}%", escaped);
+    let mut stmt = conn.prepare(
+        "SELECT id, server_id, server_name, command, ts, exit_code
+         FROM cmd_history
+         WHERE command LIKE ?1 ESCAPE '\\'
+           AND (?2 IS NULL OR server_id = ?2)
+         ORDER BY ts DESC LIMIT ?3"
+    ).map_err(|e| format!("[DATABASE] CMD_HISTORY_PREP_FAILED: {}", e))?;
+    let mapped = stmt.query_map(rusqlite::params![like, server_id, lim], |row| {
+        Ok(json!({
+            "id": row.get::<_, i64>(0)?,
+            "server_id": row.get::<_, Option<i32>>(1)?,
+            "server_name": row.get::<_, Option<String>>(2)?,
+            "command": row.get::<_, String>(3)?,
+            "ts": row.get::<_, i64>(4)?,
+            "exit_code": row.get::<_, Option<i32>>(5)?,
+        }))
+    }).map_err(|e| format!("[DATABASE] CMD_HISTORY_QUERY_FAILED: {}", e))?;
+    let mut out = Vec::new();
+    for r in mapped {
+        out.push(r.map_err(|e| format!("[DATABASE] CMD_HISTORY_ROW_FAILED: {}", e))?);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod cmd_history_tests {
+    use super::*;
+
+    fn ids(rows: &[serde_json::Value]) -> Vec<i64> {
+        rows.iter().map(|r| r["id"].as_i64().unwrap()).collect()
+    }
+
+    #[test]
+    fn one_server_is_picked_before_the_limit() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute(
+            "CREATE TABLE cmd_history (id INTEGER PRIMARY KEY AUTOINCREMENT, server_id INTEGER,
+             server_name TEXT, command TEXT NOT NULL, ts INTEGER NOT NULL, exit_code INTEGER)",
+            [],
+        ).unwrap();
+        // Server 1 ran two commands long ago, server 2 many since.
+        let add = |sid: i32, cmd: &str, ts: i64| {
+            conn.execute(
+                "INSERT INTO cmd_history (server_id, command, ts) VALUES (?1, ?2, ?3)",
+                rusqlite::params![sid, cmd, ts],
+            ).unwrap();
+        };
+        add(1, "ls 50%_off", 1);
+        add(1, "uptime", 2);
+        for i in 0..10 {
+            add(2, "df -h", 10 + i);
         }
-        out
-    } else {
-        // Escape LIKE metacharacters (%, _, backslash) so the user's raw
-        // input matches literally. Uses `\` as the escape character.
-        let escaped = q_trimmed
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_");
-        let like = format!("%{}%", escaped);
-        let mut stmt = conn.prepare(
-            "SELECT id, server_id, server_name, command, ts, exit_code
-             FROM cmd_history
-             WHERE command LIKE ?1 ESCAPE '\\'
-             ORDER BY ts DESC LIMIT ?2"
-        ).map_err(|e| format!("[DATABASE] CMD_HISTORY_PREP_FAILED: {}", e))?;
-        let mapped = stmt.query_map(rusqlite::params![like, lim], |row| {
-            Ok(json!({
-                "id": row.get::<_, i64>(0)?,
-                "server_id": row.get::<_, Option<i32>>(1)?,
-                "server_name": row.get::<_, Option<String>>(2)?,
-                "command": row.get::<_, String>(3)?,
-                "ts": row.get::<_, i64>(4)?,
-                "exit_code": row.get::<_, Option<i32>>(5)?,
-            }))
-        }).map_err(|e| format!("[DATABASE] CMD_HISTORY_QUERY_FAILED: {}", e))?;
-        let mut out = Vec::new();
-        for r in mapped {
-            out.push(r.map_err(|e| format!("[DATABASE] CMD_HISTORY_ROW_FAILED: {}", e))?);
-        }
-        out
-    };
-    Ok(rows)
+        let rows = cmd_history_rows(&conn, "", 5, Some(1)).unwrap();
+        assert_eq!(ids(&rows), vec![2, 1]);
+        assert_eq!(cmd_history_rows(&conn, "", 5, None).unwrap().len(), 5);
+        // The search text still matches literally, inside the one server.
+        assert_eq!(ids(&cmd_history_rows(&conn, "50%_", 5, Some(1)).unwrap()), vec![1]);
+        assert!(cmd_history_rows(&conn, "50%_", 5, Some(2)).unwrap().is_empty());
+        assert!(cmd_history_rows(&conn, "5_%", 5, None).unwrap().is_empty());
+    }
 }
 
 #[tauri::command]
@@ -10127,6 +11121,117 @@ async fn get_notes(state: tauri::State<'_, DbState>) -> Result<Vec<serde_json::V
         list.push(r.map_err(|e| format!("[DATABASE] ROW_FETCH_FAILED: {}", e))?);
     }
     Ok(list)
+}
+
+// ───────────────────────── Scripts ─────────────────────────
+// SFTP scripts (#45): psftp-style lists of file commands, run by hand in an
+// open SFTP or FTP tab (src/util/sftpScript.ts reads and runs them). Synced
+// like notes. In a shared profile, one that came from someone else waits
+// until this device's user has read it (approvals.rs, `allow_script`).
+
+#[tauri::command]
+async fn add_script(state: tauri::State<'_, DbState>, title: String, body: String, keep_going: bool) -> Result<(), String> {
+    let conn_guard = state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
+    let conn = conn_guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
+
+    conn.execute(
+        "INSERT INTO scripts (title, body, keep_going) VALUES (?1, ?2, ?3)",
+        rusqlite::params![title, body, keep_going as i64],
+    ).map_err(|e| format!("[DATABASE] SCRIPT_INSERT_FAILED: {}", e))?;
+
+    drop(conn_guard);
+    save_vault_internal(&state)?;
+    Ok(())
+}
+
+/// Only a change is written, so saving a script as it was doesn't send it to
+/// every device again.
+#[tauri::command]
+async fn edit_script(state: tauri::State<'_, DbState>, id: i32, title: String, body: String, keep_going: bool) -> Result<(), String> {
+    let conn_guard = state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
+    let conn = conn_guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
+
+    let changed = conn.execute(
+        "UPDATE scripts SET title=?1, body=?2, keep_going=?3
+          WHERE id=?4 AND (title IS NOT ?1 OR body IS NOT ?2 OR keep_going IS NOT ?3)",
+        rusqlite::params![title, body, keep_going as i64, id],
+    ).map_err(|e| format!("[DATABASE] SCRIPT_UPDATE_FAILED: {}", e))?;
+
+    drop(conn_guard);
+    if changed > 0 {
+        save_vault_internal(&state)?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn delete_script(state: tauri::State<'_, DbState>, id: i32) -> Result<(), String> {
+    let conn_guard = state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
+    let conn = conn_guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
+
+    conn.execute("DELETE FROM scripts WHERE id=?1", rusqlite::params![id])
+        .map_err(|e| format!("[DATABASE] SCRIPT_DELETE_FAILED: {}", e))?;
+
+    drop(conn_guard);
+    save_vault_internal(&state)?;
+    Ok(())
+}
+
+/// In the order they were made. `held`: it came from someone else and waits
+/// for this device's user to read it before it runs.
+#[tauri::command]
+async fn get_scripts(state: tauri::State<'_, DbState>) -> Result<Vec<serde_json::Value>, String> {
+    let conn_guard = state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
+    let conn = conn_guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
+    let held = approvals::held_scripts(conn);
+    // Read leniently: one odd row mustn't hide every script.
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, CAST(COALESCE(title, '') AS TEXT), CAST(COALESCE(body, '') AS TEXT), COALESCE(keep_going, 0) <> 0,
+                    CAST(uuid AS TEXT), CAST(edited_by AS TEXT)
+               FROM scripts ORDER BY id",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |row| {
+            let uuid: Option<String> = row.get(4)?;
+            Ok(json!({
+                "id": row.get::<_, i64>(0)?,
+                "title": row.get::<_, String>(1)?,
+                "body": row.get::<_, String>(2)?,
+                "keep_going": row.get::<_, bool>(3)?,
+                "held": uuid.is_some_and(|u| held.contains(&u)),
+                "edited_by": row.get::<_, Option<String>>(5)?,
+            }))
+        })
+        .map_err(|e| e.to_string())?;
+    let mut list = Vec::new();
+    for r in rows {
+        list.push(r.map_err(|e| format!("[DATABASE] ROW_FETCH_FAILED: {}", e))?);
+    }
+    Ok(list)
+}
+
+/// The user read a held script (`body`, `keep_going` as shown) and lets it
+/// run. Fails when it changed meanwhile, so what runs is what they read.
+/// Returns whether it was held.
+#[tauri::command]
+async fn allow_script(state: tauri::State<'_, DbState>, id: i32, body: String, keep_going: bool) -> Result<bool, String> {
+    use rusqlite::OptionalExtension;
+    let conn_guard = state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
+    let conn = conn_guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
+    let uuid: Option<String> = conn
+        .query_row("SELECT CAST(uuid AS TEXT) FROM scripts WHERE id=?1", [id], |r| r.get(0))
+        .optional()
+        .map_err(|e| format!("[DATABASE] SCRIPT_READ_FAILED: {}", e))?
+        .ok_or("[SCRIPT] NOT_FOUND: this script is gone.")?;
+    let Some(uuid) = uuid else { return Ok(false) };
+    let was_held = approvals::allow_script(conn, &uuid, &body, keep_going)?;
+    drop(conn_guard);
+    if was_held {
+        save_vault_internal(&state)?;
+    }
+    Ok(was_held)
 }
 
 /// One-shot inline auth bundle for "quick connect" — connecting to a host
@@ -10624,6 +11729,34 @@ fn secret_candidates(
     .collect()
 }
 
+/// A password the password method turned down on a server that also takes
+/// keyboard-interactive, for that to answer the server's password question with
+/// (see `authenticate_password_prompting`).
+struct KbiHandoff {
+    password: zeroize::Zeroizing<String>,
+    source: SecretSource,
+    /// Typed with "Save password" ticked.
+    save: bool,
+}
+
+impl KbiHandoff {
+    fn answer(&self) -> KbiPassword<'_> {
+        KbiPassword { value: self.password.as_str(), typed: self.source != SecretSource::Given, save: self.save }
+    }
+}
+
+/// The password a keyboard-interactive login has for the server's password
+/// question (see `is_password_prompt`): the saved one, or one the password
+/// method turned down (`KbiHandoff`).
+#[derive(Clone, Copy)]
+struct KbiPassword<'a> {
+    value: &'a str,
+    /// Typed by the user (else saved): only for the log's wording.
+    typed: bool,
+    /// Typed with "Save password" ticked: saved once the login with it worked.
+    save: bool,
+}
+
 /// Everything a connect-time secret prompt needs besides the SSH session: where
 /// to show it (the keyboard-interactive modal of `session_id`, answered under
 /// `nonce`) and where accepted secrets live (`cache`, under the tab's `base`
@@ -10933,6 +12066,10 @@ fn set_use_ssh_config(enabled: bool) {
 fn set_use_ssh_agent(enabled: bool) {
     monitor::set_use_agent(enabled);
 }
+
+/// Logged when a server set to log in with an ssh-agent's keys finds no agent
+/// that holds one.
+const NO_AGENT_FOR_SERVER: &str = "No ssh-agent with a key was found. For 1Password: turn on Settings → Developer → \"Use the SSH agent\" (on Windows, with the OpenSSH Authentication Agent service stopped) and keep 1Password unlocked. Another agent (Bitwarden, Pageant, ssh-agent) has to be running with the key loaded; IdentityAgent in ~/.ssh/config can name where it is.";
 
 /// Whether an ssh-agent holding at least one key is running on this device.
 /// Looks only once per login.
@@ -11442,6 +12579,20 @@ async fn resolve_login_user(
 /// password box. `Ok(false)` — password not offered, prompt cancelled or timed
 /// out, or prompts used up — leaves the caller's keyboard-interactive fallback
 /// to run exactly as before.
+///
+/// `handoff` is for a caller that goes on with keyboard-interactive. A server
+/// that asks for a one-time code after the password through PAM (Google
+/// Authenticator and the like) turns the password method down even for the
+/// right password: sshd gives the password to the code question too. It takes
+/// keyboard-interactive as well, which asks for the password and then the code
+/// (OpenSSH tries that method first, so it logs in there). So a password
+/// turned down while the server offers keyboard-interactive isn't asked for
+/// again here. The other passwords in hand are tried first (a stale cached one
+/// mustn't hide the right saved one); then the first turned down goes into
+/// `handoff`, and this ends with `Ok(false)`, for the caller's
+/// keyboard-interactive to answer the server's password question with it. A
+/// wrong one is asked for again there.
+#[allow(clippy::too_many_arguments)]
 async fn authenticate_password_prompting<H: russh::client::Handler>(
     session: &mut russh::client::Handle<H>,
     user: &str,
@@ -11450,6 +12601,7 @@ async fn authenticate_password_prompting<H: russh::client::Handler>(
     saved_password: Option<zeroize::Zeroizing<String>>,
     slot: SecretSlot,
     ctx: &SecretPromptCtx<'_>,
+    mut handoff: Option<&mut Option<KbiHandoff>>,
 ) -> Result<bool, russh::Error> {
     let cached = cache_get_secret(ctx.cache, ctx.base, slot).await;
     let candidates = secret_candidates(override_password, cached, saved_password);
@@ -11460,6 +12612,9 @@ async fn authenticate_password_prompting<H: russh::client::Handler>(
     let mut prompts_used: u32 = 0;
     // The last typed password was ticked "Save password".
     let mut save_typed = false;
+    // The first password in hand turned down while the server takes
+    // keyboard-interactive, kept while the others are tried.
+    let mut first_turned_down: Option<KbiHandoff> = None;
 
     if nothing_in_hand {
         // An ssh-agent on this device may log in without asking for anything.
@@ -11571,6 +12726,33 @@ async fn authenticate_password_prompting<H: russh::client::Handler>(
                     cache_clear_secret(ctx.cache, ctx.base, slot).await;
                 }
                 password_offered = remaining_methods.contains(&russh::MethodKind::Password);
+                if let Some(handoff) = handoff.as_deref_mut() {
+                    if remaining_methods.contains(&russh::MethodKind::KeyboardInteractive) {
+                        // Another password in hand goes to the password method
+                        // first. On a server that asks for a code after the
+                        // password they're all turned down, so the first, the
+                        // likeliest, is the one that goes on.
+                        if source != SecretSource::Prompt && password_offered && !candidates.as_slice().is_empty() {
+                            first_turned_down.get_or_insert(KbiHandoff { password, source, save: false });
+                            rejected = true;
+                            continue;
+                        }
+                        ctx.log(
+                            if password_offered {
+                                "Password rejected. The server also takes keyboard-interactive, which can ask for a code after the password: trying that."
+                            } else {
+                                "The server takes the password through keyboard-interactive: trying that."
+                            },
+                            "info",
+                        );
+                        *handoff = Some(first_turned_down.take().unwrap_or(KbiHandoff {
+                            password,
+                            source,
+                            save: source == SecretSource::Prompt && save_typed,
+                        }));
+                        return Ok(false);
+                    }
+                }
                 rejected = true;
             }
         }
@@ -12576,9 +13758,11 @@ async fn run_keyboard_interactive<H: russh::client::Handler>(
     // current (see ssh_manager::ConnectAttempt).
     attempt: &ssh_manager::ConnectAttempt,
     // The saved password, for a server that asks for it here rather than
-    // through the password method (#145): it answers the server's password
-    // question once, and only that (see is_password_prompt).
-    saved_password: Option<&str>,
+    // through the password method (#145), or the password that method turned
+    // down on a server that asks for a code after it (see KbiHandoff): it
+    // answers the server's password question once, and only that (see
+    // is_password_prompt).
+    saved_password: Option<KbiPassword<'_>>,
     // The saved server this login is for: the server's password question
     // offers "Save password", and a ticked answer is saved there once the
     // login worked (see save_prompted_password).
@@ -12621,12 +13805,21 @@ async fn run_keyboard_interactive<H: russh::client::Handler>(
     // result once the server has actually asked us something.
     let mut asked_anything = false;
     // Not used yet; taken by its one answer.
-    let mut saved_password = saved_password.filter(|p| !p.is_empty());
+    let mut saved_password = saved_password.filter(|p| !p.value.is_empty());
+    let typed_in_hand = saved_password.is_some_and(|p| p.typed);
     let mut answered_with_saved = false;
     // Rounds the server asked nothing in: a server can go on with them for ever.
     let mut empty_rounds = 0u32;
     // The user's answer to the server's password question, ticked "Save password".
     let mut to_save: Option<zeroize::Zeroizing<String>> = None;
+    // The user's answers to the server's password question. One turned down
+    // is asked for again, up to MAX_SECRET_PROMPTS answers, as the password
+    // method's prompt is.
+    let mut password_answers = 0u32;
+    // The round the server just answered was the user's password.
+    let mut answered_password = false;
+    // The next password question says the last password was rejected.
+    let mut say_rejected = false;
 
     loop {
         match resp {
@@ -12642,13 +13835,18 @@ async fn run_keyboard_interactive<H: russh::client::Handler>(
             KeyboardInteractiveAuthResponse::Failure { .. } => {
                 if answered_with_saved {
                     if !may_ask {
-                        log("The saved password was rejected.", "error");
+                        log(if typed_in_hand { "The password was rejected." } else { "The saved password was rejected." }, "error");
                         return Some(Ok(false));
                     }
-                    // The saved password was turned down. Start over and ask
-                    // the user, as without one.
+                    // The password in hand was turned down (so it isn't
+                    // saved). Start over and ask the user, as without one.
                     answered_with_saved = false;
-                    log("The saved password was rejected. Asking for it...", "error");
+                    to_save = None;
+                    say_rejected = true;
+                    log(
+                        if typed_in_hand { "The password was rejected. Asking for it again..." } else { "The saved password was rejected. Asking for it..." },
+                        "error",
+                    );
                     resp = match session
                         .authenticate_keyboard_interactive_start(user.to_string(), None)
                         .await
@@ -12661,6 +13859,26 @@ async fn run_keyboard_interactive<H: russh::client::Handler>(
                 if !asked_anything {
                     // Server declined the method outright — not really offered.
                     return None;
+                }
+                if answered_password {
+                    if password_answers < MAX_SECRET_PROMPTS {
+                        // A mistyped password: start over and ask again.
+                        answered_password = false;
+                        to_save = None;
+                        *typed_password = None;
+                        say_rejected = true;
+                        log("The password was rejected. Asking for it again...", "error");
+                        resp = match session
+                            .authenticate_keyboard_interactive_start(user.to_string(), None)
+                            .await
+                        {
+                            Ok(r) => r,
+                            Err(e) => return Some(Err(e)),
+                        };
+                        continue;
+                    }
+                    log("Password rejected by server.", "error");
+                    return Some(Ok(false));
                 }
                 log("Verification code rejected by server.", "error");
                 return Some(Ok(false));
@@ -12688,16 +13906,28 @@ async fn run_keyboard_interactive<H: russh::client::Handler>(
                     continue;
                 }
                 // The server's own password question (PAM's "Password:"),
-                // asked here because it doesn't take the password method:
-                // the saved password answers it, as the password method
-                // would have sent it. Only once, so a wrong one ends up with
-                // the user, and never a code or anything else.
-                if prompts.len() == 1 && is_password_prompt(&prompts[0].prompt, prompts[0].echo) {
+                // asked here because it doesn't take the password method, or
+                // as the step before a code: the password in hand answers it,
+                // as the password method would have sent it. Only once, so a
+                // wrong one ends up with the user, and never a code or
+                // anything else.
+                let lone_password = prompts.len() == 1 && is_password_prompt(&prompts[0].prompt, prompts[0].echo);
+                if lone_password {
                     if let Some(password) = saved_password.take() {
-                        log("Answering the server's password prompt with the saved password...", "info");
+                        log(
+                            if password.typed {
+                                "Answering the server's password prompt with the password typed before..."
+                            } else {
+                                "Answering the server's password prompt with the saved password..."
+                            },
+                            "info",
+                        );
                         answered_with_saved = true;
+                        if password.save {
+                            to_save = Some(zeroize::Zeroizing::new(password.value.to_string()));
+                        }
                         resp = match session
-                            .authenticate_keyboard_interactive_respond(vec![password.to_string()])
+                            .authenticate_keyboard_interactive_respond(vec![password.value.to_string()])
                             .await
                         {
                             Ok(r) => r,
@@ -12730,7 +13960,16 @@ async fn run_keyboard_interactive<H: russh::client::Handler>(
                     .map(|p| serde_json::json!({ "prompt": p.prompt, "echo": p.echo }))
                     .collect();
                 // Only the server's own password question offers the tick: never a code.
-                let password_question = save_to.is_some() && prompts.len() == 1 && is_password_prompt(&prompts[0].prompt, prompts[0].echo);
+                let password_question = save_to.is_some() && lone_password;
+                // After a rejected password, the question says so, as the
+                // password method's prompt does.
+                let instructions = if say_rejected && lone_password {
+                    say_rejected = false;
+                    let note = "The password was rejected. Please try again.";
+                    if instructions.trim().is_empty() { note.to_string() } else { format!("{note}\n{instructions}") }
+                } else {
+                    instructions
+                };
                 let mut payload = serde_json::json!({
                     "nonce": nonce,
                     "name": name,
@@ -12778,7 +14017,9 @@ async fn run_keyboard_interactive<H: russh::client::Handler>(
                         None
                     };
                 }
-                if prompts.len() == 1 && is_password_prompt(&prompts[0].prompt, prompts[0].echo) && !answers[0].is_empty() {
+                answered_password = lone_password && !answers[0].is_empty();
+                if answered_password {
+                    password_answers += 1;
                     *typed_password = Some(Zeroizing::new(answers[0].clone()));
                 }
 
@@ -13663,8 +14904,8 @@ fn resolve_jump_auth(
     conn: &rusqlite::Connection,
     server_id: i32,
 ) -> Result<
-    // host, port, user, password, (private_key, passphrase, key_name)
-    Option<(String, i32, String, Option<String>, Option<(String, Option<String>, Option<String>)>)>,
+    // host, port, user, password, (private_key, passphrase, key_name), set to log in with an ssh-agent's keys
+    Option<(String, i32, String, Option<String>, Option<(String, Option<String>, Option<String>)>, bool)>,
     String,
 > {
     let mut stmt = conn
@@ -13735,7 +14976,7 @@ fn resolve_jump_auth(
         None
     };
 
-    Ok(Some((host, port, username, password, key_data)))
+    Ok(Some((host, port, username, password, key_data, server_auth_type == "agent")))
 }
 
 /// What every hop of one connection shares: the target session's prompt
@@ -13806,6 +15047,13 @@ struct Hop {
     /// The saved server a password typed for it is saved to ("Save password"):
     /// None for a hop from ~/.ssh/config, or one that logs in with a key.
     save_to: Option<SaveTarget>,
+    /// A saved server set to log in with an ssh-agent's keys: the agent is
+    /// used whatever the device's setting says.
+    via_agent: bool,
+    /// The network card it's reached by, when this device reaches it itself
+    /// (netcard.rs): the one chosen for the server the route opens, else the
+    /// jump host's own.
+    card: Option<netcard::Found>,
 }
 
 /// More hops than this in one route is a loop in `~/.ssh/config`.
@@ -13944,20 +15192,36 @@ mod hop_channel_tests {
 /// through the SAME frontend prompt as the target (events emitted under the
 /// target's `session_id`, keyed by a distinct nonce), and it supports the full
 /// key → password → keyboard-interactive auth ladder.
+///
+/// `card` is the network card chosen for the server the route opens: the
+/// connection to the jump host leaves by it. Without one, by the jump host's
+/// own (netcard.rs).
 async fn connect_jump_host(
     ctx: &HopCtx<'_>,
     jump_server_id: i32,
+    card: Option<&netcard::Found>,
 ) -> Result<Vec<russh::client::Handle<ssh_manager::ClientHandler>>, String> {
     // Resolve the bastion synchronously and drop the DB guard before any await
     // (rusqlite Connection is not Send).
-    let ((host, port, user, password, key_data), jump_name) = {
+    let ((host, port, user, password, key_data, agent_server), jump_name, own_card) = {
         let guard = ctx.db.lock().map_err(|_| "[STATE] LOCK_FAILED".to_string())?;
         let conn = guard
             .as_ref()
             .ok_or_else(|| "[STATE] DATABASE_NOT_INITIALIZED".to_string())?;
         match resolve_jump_auth(conn, jump_server_id)? {
-            Some(v) => (v, server_display_name(conn, jump_server_id)),
+            Some(v) => (v, server_display_name(conn, jump_server_id), server_card_choice(conn, jump_server_id)),
             None => return Err("jump host not found".into()),
+        }
+    };
+    let card = match card {
+        Some(c) => Some(c.clone()),
+        None => {
+            let whose = format!("the jump host {}", jump_name.as_deref().unwrap_or(&host));
+            let own = chosen_card(own_card.as_ref(), &whose).await.map_err(|e| ctx.network_error(e))?;
+            if let Some(c) = &own {
+                ctx.log(&format!("Network card: leaving for the jump host by {}.", c.describe()), "info");
+            }
+            own
         }
     };
     let mut target = ConfigTarget::resolve(&host, port as u16, &user, jump_name).await;
@@ -13965,8 +15229,10 @@ async fn connect_jump_host(
     for line in &target.log {
         ctx.log(line, "info");
     }
-    let save_to = if key_data.is_none() { SaveTarget::for_server(ctx.app, jump_server_id) } else { None };
-    let hop = Hop { target, password, key_data, cache_id: format!("jump{jump_server_id}"), save_to };
+    // A typed password isn't saved for a server set to log in with an
+    // ssh-agent's keys, on a phone (no agent) either.
+    let save_to = if key_data.is_none() && !agent_server { SaveTarget::for_server(ctx.app, jump_server_id) } else { None };
+    let hop = Hop { target, password, key_data, cache_id: format!("jump{jump_server_id}"), save_to, via_agent: cfg!(desktop) && agent_server, card };
     reach_hop(ctx, hop, route, 0).await
 }
 
@@ -13978,11 +15244,13 @@ type HopChain<'a> =
 /// hop's own config applies (its alias, user, agent); the first one is reached
 /// the way its config says (directly, its ProxyCommand, or its own ProxyJump),
 /// each later one through the one before. A hop logs in with an ssh-agent key,
-/// else a password asked for (cached for the tab like a saved bastion's).
+/// else a password asked for (cached for the tab like a saved bastion's). The
+/// first one is reached by `card` (netcard.rs), when given.
 fn config_jump_chain<'a>(
     ctx: &'a HopCtx<'a>,
     spec: &'a str,
     depth: usize,
+    card: Option<&'a netcard::Found>,
 ) -> HopChain<'a> {
     Box::pin(async move {
         let hops = parse_proxy_jump(spec)?;
@@ -14020,6 +15288,9 @@ fn config_jump_chain<'a>(
                 password: None,
                 key_data: None,
                 save_to: None,
+                via_agent: false,
+                // Only the first is reached from this device.
+                card: if i == 0 { card.cloned() } else { None },
             };
             if i == 0 {
                 chain = reach_hop(ctx, hop, route, depth + 1).await?;
@@ -14047,12 +15318,15 @@ fn reach_hop<'a>(
         match route {
             Some(ssh_config::Proxy::Jump(spec)) => {
                 ctx.log(&format!("~/.ssh/config: reaching the jump host {host} through ProxyJump {spec}..."), "info");
-                let mut chain = config_jump_chain(ctx, &spec, depth).await?;
+                let mut chain = config_jump_chain(ctx, &spec, depth, hop.card.as_ref()).await?;
                 let via = chain.last().ok_or("ProxyJump: no hops")?;
                 let stream = hop_channel(via, &host, port).await.map_err(|e| ctx.network_error(e))?;
                 let handle = login_hop(ctx, hop, HopStream::Channel(stream), None).await?;
                 chain.push(handle);
                 Ok(chain)
+            }
+            Some(ssh_config::Proxy::Command(_)) if hop.card.is_some() => {
+                Err(format!("the jump host {host}: {CARD_WITH_PROXY_COMMAND}"))
             }
             Some(ssh_config::Proxy::Command(command)) => {
                 ctx.log(
@@ -14065,14 +15339,15 @@ fn reach_hop<'a>(
             }
             _ => {
                 ctx.log(&format!("Connecting to jump host {host}:{port}..."), "info");
-                let tcp = match tokio::time::timeout(Duration::from_secs(10), dial::connect((host.as_str(), port))).await {
+                let tcp = match tokio::time::timeout(Duration::from_secs(10), dial::connect_via(&host, port, hop.card.as_ref())).await {
                     Ok(Ok(s)) => {
                         let _ = s.set_nodelay(true);
                         if ctx.tcp_keepalive { apply_tcp_keepalive(&s); }
                         s
                     }
                     Ok(Err(e)) => {
-                        return Err(ctx.network_error(humanize_network_err(&e.to_string(), &host, i32::from(port), "Jump host connection")))
+                        let reason = humanize_network_err(&e.to_string(), &host, i32::from(port), "Jump host connection");
+                        return Err(ctx.network_error(by_card(reason, hop.card.as_ref())))
                     }
                     Err(_) => return Err(ctx.network_error(format!("jump host {host}:{port} did not respond within 10 seconds"))),
                 };
@@ -14090,7 +15365,8 @@ async fn login_hop(
     proxy_watch: Option<proxy_command::Watch>,
 ) -> Result<russh::client::Handle<ssh_manager::ClientHandler>, String> {
     use tokio::time::Duration;
-    let Hop { mut target, password, key_data, cache_id, save_to } = hop;
+    // The card was for reaching it (reach_hop); the login doesn't need it.
+    let Hop { mut target, password, key_data, cache_id, save_to, via_agent, card: _ } = hop;
     let identity_agent = target.identity_agent();
     let (host, port, user) = (target.host.clone(), target.port, target.user.clone());
     let identities = target.identities(&user);
@@ -14216,7 +15492,7 @@ async fn login_hop(
         attempt: ctx.attempt,
         cancelled: std::sync::atomic::AtomicBool::new(false),
         save_to,
-        agent: AgentSlot::new(ctx.use_agent, identity_agent, identities),
+        agent: AgentSlot::new(ctx.use_agent || via_agent, identity_agent, identities),
         session_unusable: std::sync::atomic::AtomicBool::new(false),
         server_time: std::sync::atomic::AtomicU64::new(0),
     };
@@ -14233,6 +15509,9 @@ async fn login_hop(
     // For a jump host that asks for the password through keyboard-interactive
     // (#145).
     let kbi_password = password.clone().map(Zeroizing::new);
+    // The password the password method turned down on a jump host that takes
+    // keyboard-interactive too (see KbiHandoff).
+    let mut handoff: Option<KbiHandoff> = None;
     let mut auth_res = if login_cancelled {
         Ok(false)
     } else if let Some((private_key, passphrase, key_name)) = key_data {
@@ -14263,6 +15542,7 @@ async fn login_hop(
                 password.map(Zeroizing::new),
                 SecretSlot::JumpPassword,
                 &prompt_ctx,
+                Some(&mut handoff),
             ))
             .await
             .unwrap_or(Err(russh::Error::ConnectionTimeout))
@@ -14275,6 +15555,10 @@ async fn login_hop(
         && !prompt_ctx.session_unusable.load(std::sync::atomic::Ordering::Relaxed)
     {
         let save_offer = prompt_ctx.save_offer().await;
+        let mut typed_password = None;
+        let in_hand = handoff.as_ref().map(KbiHandoff::answer).or_else(|| {
+            kbi_password.as_ref().map(|p| KbiPassword { value: p.as_str(), typed: false, save: false })
+        });
         if let Some(kbi_res) = prompt_ctx
             .login_step(run_keyboard_interactive(
                 &mut session,
@@ -14284,15 +15568,23 @@ async fn login_hop(
                 &jump_nonce,
                 ctx.kbi_txs,
                 ctx.attempt,
-                kbi_password.as_ref().map(|p| p.as_str()),
+                in_hand,
                 save_offer,
                 ctx.allow_prompt,
-                &mut None,
+                &mut typed_password,
             ))
             .await
             .unwrap_or(Some(Err(russh::Error::ConnectionTimeout)))
         {
             auth_res = kbi_res;
+        }
+        // Kept for reconnects once it worked, as the password method keeps a
+        // typed one: a code is still asked each time.
+        if matches!(auth_res, Ok(true)) {
+            let keep = typed_password.or_else(|| handoff.take().filter(|h| h.source != SecretSource::Given).map(|h| h.password));
+            if let Some(keep) = keep {
+                cache_store_secret(ctx.cache, &base_id, SecretSlot::JumpPassword, keep).await;
+            }
         }
     }
     release_agent(&prompt_ctx).await;
@@ -14655,6 +15947,7 @@ async fn initiate_connection(
                 Some("rdp") => return Err("This is an RDP server: it opens in an RDP app, not a terminal".into()),
                 Some("telnet") => return Err("This is a telnet server: it opens over telnet, not SSH".into()),
                 Some("vnc") => return Err("This is a VNC server: it opens as a screen, not a terminal".into()),
+                Some("serial") => return Err("This is a serial port: it opens on this computer, not over SSH".into()),
                 Some("ftp" | "ftps" | "ftps-implicit") => return Err("This is an FTP server: it opens as files, not a terminal".into()),
                 _ => {}
             }
@@ -14712,6 +16005,18 @@ async fn initiate_connection(
             return Err("Server not found".into());
         }
     };
+    // This device's network card for the server (netcard.rs), looked for in
+    // the worker. A quick connect has none.
+    let card_choice = if quick_auth.is_some() {
+        None
+    } else {
+        db_state.conn.lock().ok().and_then(|g| g.as_ref().and_then(|c| server_card_choice(c, server_id)))
+    };
+    // A server set to log in with an ssh-agent's keys uses the agent whatever
+    // the device's "Use keys from an ssh-agent" setting says. A password typed
+    // for it isn't saved, on a phone (no agent) either.
+    let agent_server = server_auth_type == "agent";
+    let via_agent = cfg!(desktop) && agent_server;
 
     // What ~/.ssh/config says about this host: an alias's address and port, a
     // User for a node saved without one, the agent (and, for later steps, the
@@ -14887,6 +16192,22 @@ async fn initiate_connection(
             emit_log("[DEBUG] No SSH Key was loaded from database for this session.", "info");
         }
 
+        // The network card chosen for the server on this device: one that
+        // isn't there now fails the connect (worth retrying: it may come back),
+        // and nothing goes out another way.
+        let card = match chosen_card(card_choice.as_ref(), "this server").await {
+            Ok(card) => card,
+            Err(e) => {
+                emit_log(&e, "error");
+                cleanup().await;
+                emit_connection_failed(&app, &attempt, &session_id_clone, serde_json::json!({"reason": e, "retry": true})).await;
+                return;
+            }
+        };
+        if let Some(c) = &card {
+            emit_log(&format!("Network card: leaving by {}.", c.describe()), "info");
+        }
+
         // Set up generic stream based on proxy configuration
         trait AsyncStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static {}
         impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static> AsyncStream for T {}
@@ -14945,10 +16266,10 @@ async fn initiate_connection(
         let route: Option<Result<Vec<russh::client::Handle<ssh_manager::ClientHandler>>, String>> =
             if let Some(jid) = jump_host_id {
                 emit_log(&format!("ProxyJump: routing through jump host (server id {})...", jid), "info");
-                Some(connect_jump_host(&hop_ctx, jid).await)
+                Some(connect_jump_host(&hop_ctx, jid, card.as_ref()).await)
             } else if let Some(ssh_config::Proxy::Jump(spec)) = &config_proxy {
                 emit_log(&format!("~/.ssh/config: connecting through ProxyJump {spec}..."), "info");
-                Some(config_jump_chain(&hop_ctx, spec, 0).await)
+                Some(config_jump_chain(&hop_ctx, spec, 0, card.as_ref()).await)
             } else {
                 None
             };
@@ -14973,6 +16294,8 @@ async fn initiate_connection(
                     Err(format!("ProxyJump: {}", e))
                 }
             }
+        } else if let (Some(ssh_config::Proxy::Command(_)), Some(_)) = (&config_proxy, &card) {
+            Err(CARD_WITH_PROXY_COMMAND.to_string())
         } else if let Some(ssh_config::Proxy::Command(command)) = &config_proxy {
             emit_log(
                 &format!("~/.ssh/config: connecting through ProxyCommand ({})...", proxy_command::program_name(command)),
@@ -15005,10 +16328,9 @@ async fn initiate_connection(
                 let p_port = proxy_port.unwrap_or(1080) as u16;
                 emit_log(&format!("Connecting via SOCKS5 Proxy {}:{}...", p_host, p_port), "info");
                 
-                let proxy_addr = format!("{}:{}", p_host, p_port);
                 match tokio::time::timeout(
                     Duration::from_secs(10),
-                    dial::socks5(proxy_addr.as_str(), (host.as_str(), port as u16))
+                    dial::socks5(p_host, p_port, (host.as_str(), port as u16), card.as_ref())
                 ).await {
                     Ok(Ok(stream)) => {
                         emit_log("SOCKS5 Proxy tunnel established successfully.", "success");
@@ -15018,7 +16340,7 @@ async fn initiate_connection(
                         Ok(Box::new(stream))
                     }
                     Ok(Err(e)) => {
-                        Err(humanize_network_err(&e.to_string(), &host, port, "SOCKS5 proxy"))
+                        Err(by_card(humanize_network_err(&e.to_string(), &host, port, "SOCKS5 proxy"), card.as_ref()))
                     }
                     Err(_) => {
                         Err(format!("SOCKS5 proxy {}:{} did not respond in time", p_host, p_port))
@@ -15039,10 +16361,9 @@ async fn initiate_connection(
                 let p_port = proxy_port.unwrap_or(8080) as u16;
                 emit_log(&format!("Connecting via HTTP Proxy {}:{}...", p_host, p_port), "info");
 
-                let proxy_addr = format!("{}:{}", p_host, p_port);
                 match tokio::time::timeout(
                     Duration::from_secs(10),
-                    dial::connect(proxy_addr)
+                    dial::connect_via(p_host, p_port, card.as_ref())
                 ).await {
                     Ok(Ok(mut tcp_stream)) => {
                         // Disable Nagle: SSH is heavily interactive (keystrokes,
@@ -15076,7 +16397,7 @@ async fn initiate_connection(
                         }
                     }
                     Ok(Err(e)) => {
-                        Err(humanize_network_err(&e.to_string(), p_host, p_port as i32, "HTTP proxy"))
+                        Err(by_card(humanize_network_err(&e.to_string(), p_host, p_port as i32, "HTTP proxy"), card.as_ref()))
                     }
                     Err(_) => {
                         Err(format!("HTTP proxy {}:{} did not respond in time", p_host, p_port))
@@ -15087,7 +16408,7 @@ async fn initiate_connection(
                 emit_log(&format!("Connecting directly to {}:{}...", host, port), "info");
                 match tokio::time::timeout(
                     Duration::from_secs(10),
-                    dial::connect((host.as_str(), port as u16))
+                    dial::connect_via(&host, port as u16, card.as_ref())
                 ).await {
                     Ok(Ok(stream)) => {
                         // See HTTP-proxy branch — SSH wants every packet on the
@@ -15098,7 +16419,7 @@ async fn initiate_connection(
                         Ok(Box::new(stream))
                     }
                     Ok(Err(e)) => {
-                        Err(humanize_network_err(&e.to_string(), &host, port, "Connection"))
+                        Err(by_card(humanize_network_err(&e.to_string(), &host, port, "Connection"), card.as_ref()))
                     }
                     Err(_) => {
                         Err(format!("{}:{} did not respond within 10 seconds", host, port))
@@ -15176,9 +16497,11 @@ async fn initiate_connection(
                     allow_prompt: allow_kbi,
                     attempt: &attempt,
                     cancelled: std::sync::atomic::AtomicBool::new(false),
-                    // Not for a quick connect (no saved server) or a key login.
-                    save_to: if server_id > 0 && key_data.is_none() { SaveTarget::for_server(&app, server_id) } else { None },
-                    agent: AgentSlot::new(use_agent, identity_agent.clone(), identities.clone()),
+                    // Not for a quick connect (no saved server), a key login,
+                    // or one through an ssh-agent (a saved password would
+                    // replace the agent).
+                    save_to: if server_id > 0 && key_data.is_none() && !agent_server { SaveTarget::for_server(&app, server_id) } else { None },
+                    agent: AgentSlot::new(use_agent || via_agent, identity_agent.clone(), identities.clone()),
                     session_unusable: std::sync::atomic::AtomicBool::new(false),
                     server_time: std::sync::atomic::AtomicU64::new(0),
                 };
@@ -15201,6 +16524,9 @@ async fn initiate_connection(
                 if kbi_password_only && kbi_password.is_none() {
                     kbi_password = cache_get_secret(&prompted_secrets_clone, &base_id, SecretSlot::Password).await;
                 }
+                // The password the password method turned down on a server
+                // that takes keyboard-interactive too (see KbiHandoff).
+                let mut handoff: Option<KbiHandoff> = None;
 
                 let mut auth_res = if login_cancelled {
                     // "Login as" was cancelled — nothing to try. The prompt set
@@ -15225,7 +16551,14 @@ async fn initiate_connection(
                         .await
                         .unwrap_or(Err(russh::Error::ConnectionTimeout))
                 } else {
-                    emit_log("Attempting Password Authentication...", "info");
+                    if via_agent {
+                        emit_log("This server logs in with the keys of an ssh-agent on this device.", "info");
+                        if !device_keys_available(&prompt_ctx).await {
+                            emit_log(NO_AGENT_FOR_SERVER, "error");
+                        }
+                    } else {
+                        emit_log("Attempting Password Authentication...", "info");
+                    }
                     // The failed-screen override (if any) is tried first, then
                     // the cache, then the saved password; with none of them the
                     // user is asked — unless the server doesn't take passwords,
@@ -15239,6 +16572,8 @@ async fn initiate_connection(
                             password.map(Zeroizing::new),
                             SecretSlot::Password,
                             &prompt_ctx,
+                            // Only when keyboard-interactive runs below.
+                            (allow_kbi || kbi_password_only).then_some(&mut handoff),
                         ))
                         .await
                         .unwrap_or(Err(russh::Error::ConnectionTimeout))
@@ -15263,6 +16598,11 @@ async fn initiate_connection(
                 {
                     let mut typed_password = None;
                     let save_offer = prompt_ctx.save_offer().await;
+                    // The password the password method turned down, else the
+                    // saved one.
+                    let in_hand = handoff.as_ref().map(KbiHandoff::answer).or_else(|| {
+                        kbi_password.as_ref().map(|p| KbiPassword { value: p.as_str(), typed: false, save: false })
+                    });
                     if let Some(kbi_res) = prompt_ctx
                         .login_step(run_keyboard_interactive(
                             &mut session,
@@ -15272,7 +16612,7 @@ async fn initiate_connection(
                             &connect_nonce,
                             &kbi_txs_clone,
                             &attempt,
-                            kbi_password.as_ref().map(|p| p.as_str()),
+                            in_hand,
                             save_offer,
                             allow_kbi,
                             &mut typed_password,
@@ -15284,8 +16624,12 @@ async fn initiate_connection(
                     }
                     // Kept for the tab once it worked, like a password typed
                     // for the password method: a terminal's own login uses it.
-                    if let (Some(typed), Ok(true)) = (typed_password, &auth_res) {
-                        cache_store_secret(&prompted_secrets_clone, &base_id, SecretSlot::Password, typed).await;
+                    // So is one handed over that wasn't the saved one.
+                    if matches!(auth_res, Ok(true)) {
+                        let keep = typed_password.or_else(|| handoff.take().filter(|h| h.source != SecretSource::Given).map(|h| h.password));
+                        if let Some(keep) = keep {
+                            cache_store_secret(&prompted_secrets_clone, &base_id, SecretSlot::Password, keep).await;
+                        }
                     }
                 }
                 release_agent(&prompt_ctx).await;
@@ -16071,6 +17415,7 @@ fn store_prompted_password(conn: &rusqlite::Connection, server_id: i32, password
         .map_err(|_| "The server is no longer in this profile.".to_string())?;
     match (auth_type.as_deref().unwrap_or("vault"), credential_id) {
         ("custom_key", _) => Err("This server logs in with a key; its password isn't saved.".into()),
+        ("agent", _) => Err("This server logs in with the keys of an ssh-agent; its password isn't saved.".into()),
         ("vault", Some(_)) if login_type.as_deref() == Some("key") => {
             Err("This server's saved login uses a key; its password isn't saved.".into())
         }
@@ -16109,7 +17454,8 @@ mod prompted_password_tests {
              INSERT INTO servers VALUES (3, 'key', 'root', NULL, NULL, 4, 'custom_key');
              INSERT INTO servers VALUES (4, 'nothing saved', 'root', NULL, NULL, NULL, NULL);
              INSERT INTO servers VALUES (5, 'via key login', NULL, NULL, 8, NULL, 'vault');
-             INSERT INTO servers VALUES (6, 'login deleted', NULL, NULL, 9, NULL, 'vault');",
+             INSERT INTO servers VALUES (6, 'login deleted', NULL, NULL, 9, NULL, 'vault');
+             INSERT INTO servers VALUES (7, 'via agent', 'root', NULL, NULL, NULL, 'agent');",
         )
         .unwrap();
         conn
@@ -16153,6 +17499,9 @@ mod prompted_password_tests {
         let login: Option<String> = conn.query_row("SELECT password FROM credentials WHERE id = 8", [], |r| r.get(0)).unwrap();
         assert_eq!(login, None);
         assert_eq!(server_pw(&conn, 5), (None, Some("vault".into())));
+        // One that logs in through an ssh-agent stays that way.
+        assert!(store_prompted_password(&conn, 7, "pw").unwrap_err().contains("ssh-agent"));
+        assert_eq!(server_pw(&conn, 7), (None, Some("agent".into())));
         assert!(store_prompted_password(&conn, 99, "pw").is_err());
     }
 }
@@ -16773,10 +18122,13 @@ async fn start_mirror(
     mirrors: tauri::State<'_, MirrorMap>,
     session_id: String,
     mut spec: mirror::MirrorSpec,
+    // The first sync alone, with no watcher after it.
+    once: Option<bool>,
 ) -> Result<String, String> {
-    spec.local = guard_mirror_folder(&spec.local)?;
+    let asked_local = spec.local.clone();
+    spec.local = guard_mirror_folder(&asked_local)?;
     let files = mirror_files(&ssh, &session_id).await?;
-    mirror::start(app, session_id, files, Arc::clone(&mirrors), spec).await
+    mirror::start(app, session_id, files, Arc::clone(&mirrors), spec, asked_local, once.unwrap_or(false)).await
 }
 
 #[tauri::command]
@@ -16795,16 +18147,21 @@ async fn list_mirrors(
     Ok(mirror::list(&mirrors, session_id.as_deref()).await)
 }
 
-/// Native OS folder picker. Used by MirrorsPanel to fill in `local`.
+/// Native OS folder picker: a mirror's folder, the RDP shared folder and the
+/// session-log folder.
 #[tauri::command]
-async fn pick_local_directory() -> Result<Option<String>, String> {
+async fn pick_local_directory(app: tauri::AppHandle) -> Result<Option<String>, String> {
     #[cfg(mobile)]
     {
+        let _ = app;
         return Err("Folder picker not available on a phone or tablet.".into());
     }
     #[cfg(desktop)]
     {
         let path = rfd::AsyncFileDialog::new().pick_folder().await;
+        if let Some(p) = &path {
+            folder_access::remember(&app, p.path());
+        }
         Ok(path.map(|p| p.path().to_string_lossy().into_owned()))
     }
 }
@@ -17031,7 +18388,7 @@ async fn initiate_rdp(
     };
     let attempt = ssh_manager::ConnectAttempt::new(Arc::clone(&state.session_generation), session_id.clone(), generation);
 
-    let ((name, host, port, user, node_key, protocol, jump_id, jump_name), password, login_key, shared_profile) = {
+    let ((name, host, port, user, node_key, protocol, jump_id, jump_name), password, login_key, shared_profile, card_choice) = {
         let guard = db_state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
         let conn = guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
         let row = conn.query_row(
@@ -17057,7 +18414,7 @@ async fn initiate_rdp(
             },
         )
         .map_err(|_| "Server not found".to_string())?;
-        (row, rdp_saved_password(conn, server_id), rdp_login_key(conn, server_id), approvals::profile_is_shared(conn))
+        (row, rdp_saved_password(conn, server_id), rdp_login_key(conn, server_id), approvals::profile_is_shared(conn), server_card_choice(conn, server_id))
     };
     if protocol.as_deref() != Some("rdp") {
         return Err(format!("{name} isn't an RDP server"));
@@ -17068,6 +18425,11 @@ async fn initiate_rdp(
     rdp::check_user(&user)?;
     let port = u16::try_from(port).ok().filter(|p| *p > 0).unwrap_or(rdp::DEFAULT_PORT);
     let target = rdp::address(&host, port);
+    // A network card chosen for it, straight: the RDP app can't be told which
+    // card to use, so the tab opens it in its own client (RdpSessionView).
+    if jump_id.is_none() && card_choice.is_some() {
+        return Err(rdp::CARD_OPENS_IN_TAB.to_string());
+    }
     // What the forward is named by: where this node first went through an SSH
     // server keeps its address, anywhere else gets another one.
     let forward_key = match jump_id {
@@ -17097,6 +18459,14 @@ async fn initiate_rdp(
             }
         };
         log(&format!("Opening the RDP server {target}..."), "info");
+        let card = match server_card_now(card_choice.as_ref(), &log).await {
+            Ok(card) => card,
+            Err(e) => {
+                log(&e, "error");
+                emit_connection_failed(&app, &attempt, &session_id, serde_json::json!({"reason": e})).await;
+                return;
+            }
+        };
         if moved {
             log(&rdp::moved_note(&shared_for, &target), "warning");
             let _ = app.emit(&format!("rdp-moved-{session_id}"), serde_json::json!({"was": shared_for, "now": target}));
@@ -17124,7 +18494,7 @@ async fn initiate_rdp(
                     session_id: &session_id,
                     use_agent,
                 };
-                let chain = match connect_jump_host(&ctx, jid).await {
+                let chain = match connect_jump_host(&ctx, jid, card.as_ref()).await {
                     Ok(chain) => chain,
                     Err(e) => {
                         let reason = format!("The SSH server {via_name}: {e}");
@@ -17162,7 +18532,7 @@ async fn initiate_rdp(
         let address = session.address.clone();
         session.login = login_key;
         let saved = password.as_deref().map(String::as_str);
-        let launched = rdp::pick_app(rdp::find_on_path).and_then(|app| rdp::prepare(app, &session_id, &address, &user, &options, saved));
+        let launched = rdp::pick_app(rdp::find_program).and_then(|app| rdp::prepare(app, &session_id, &address, &user, &options, saved));
         let launcher = match launched {
             Ok(l) => {
                 session.file = l.file.clone();
@@ -17418,7 +18788,7 @@ async fn rdp_builtin_open(
     };
     let attempt = ssh_manager::ConnectAttempt::new(Arc::clone(&state.session_generation), session_id.clone(), generation);
 
-    let ((name, host, port, user, password, protocol, jump_id, jump_name), shared_profile) = {
+    let ((name, host, port, user, password, protocol, jump_id, jump_name), shared_profile, card_choice) = {
         let guard = db_state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
         let conn = guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
         let row = conn.query_row(
@@ -17445,7 +18815,7 @@ async fn rdp_builtin_open(
             },
         )
         .map_err(|_| "Server not found".to_string())?;
-        (row, approvals::profile_is_shared(conn))
+        (row, approvals::profile_is_shared(conn), server_card_choice(conn, server_id))
     };
     if protocol.as_deref() != Some("rdp") {
         return Err(format!("{name} isn't an RDP server"));
@@ -17486,6 +18856,15 @@ async fn rdp_builtin_open(
             }
         };
         log(&format!("Opening the RDP server {target} in this tab..."), "info");
+        let card = match server_card_now(card_choice.as_ref(), &log).await {
+            Ok(card) => card,
+            Err(e) => {
+                log(&e, "error");
+                forget_screen_client(&clients, &session_id, generation).await;
+                fail(e).await;
+                return;
+            }
+        };
         if let Some(chosen) = graphics.describe() {
             log(&chosen, "info");
         }
@@ -17541,10 +18920,10 @@ async fn rdp_builtin_open(
         type Route = (tokio::io::DuplexStream, std::net::SocketAddr, Vec<russh::client::Handle<ssh_manager::ClientHandler>>, tokio::task::JoinHandle<()>);
         let (stream, client_addr, route, mut carrier): Route = match jump_id {
             None => {
-                let tcp = match tokio::time::timeout(std::time::Duration::from_secs(15), dial::connect((host.as_str(), port))).await {
+                let tcp = match tokio::time::timeout(std::time::Duration::from_secs(15), dial::connect_via(&host, port, card.as_ref())).await {
                     Ok(Ok(s)) => s,
                     Ok(Err(e)) => {
-                        let reason = format!("Couldn't reach {target}: {e}");
+                        let reason = by_card(format!("Couldn't reach {target}: {e}"), card.as_ref());
                         log(&reason, "error");
                         forget_screen_client(&clients, &session_id, generation).await;
                         fail(reason).await;
@@ -17591,7 +18970,7 @@ async fn rdp_builtin_open(
                     session_id: &session_id,
                     use_agent,
                 };
-                let chain = match connect_jump_host(&ctx, jid).await {
+                let chain = match connect_jump_host(&ctx, jid, card.as_ref()).await {
                     Ok(chain) => chain,
                     Err(e) => {
                         let reason = format!("The SSH server {via_name}: {e}");
@@ -17781,8 +19160,9 @@ async fn rdp_builtin_open(
                 connected(w, h)
             }
         };
-        let flow = screens.start(&session_id, generation);
-        let frame = screen_frame_sender(frames, Arc::clone(&flow));
+        let page = Arc::new(screen_flow::FramePage::new(frames_to(frames)));
+        let flow = screens.start(&session_id, generation, Arc::clone(&page));
+        let frame = screen_frame_sender(page, Arc::clone(&flow));
         // A decoder that panics on a bad screen update ends this tab only.
         // What the client wants the tab's log to say along the way.
         let notice = {
@@ -17793,10 +19173,12 @@ async fn rdp_builtin_open(
                 }
             }
         };
-        // What the user copied on the server, for the tab to put on this computer's clipboard.
+        // What the user copied on the server, for the tab to put on this
+        // computer's clipboard: its text, or none (an image, files: the tab
+        // only takes note that the server copied last).
         let remote_copy = {
             let (app, attempt, sid) = (app.clone(), attempt.clone(), session_id.clone());
-            move |text: String| {
+            move |text: Option<String>| {
                 if attempt.is_current_now() {
                     let _ = app.emit(&format!("rdp-clipboard-{sid}"), serde_json::json!({"text": text}));
                 }
@@ -17914,6 +19296,17 @@ async fn rdp_builtin_paste(rdp_clients: tauri::State<'_, RdpClients>, session_id
     Ok(())
 }
 
+/// The paste key the tab held back, alone: the server pastes what its
+/// clipboard holds (the user copied there last, or this computer's clipboard
+/// has nothing that can go).
+#[tauri::command]
+async fn rdp_builtin_paste_key(rdp_clients: tauri::State<'_, RdpClients>, session_id: String, keys: rdp_client::PasteKeys) -> Result<(), String> {
+    if let Some((_, tx)) = rdp_clients.lock().await.get(&session_id) {
+        let _ = tx.send(rdp_client::Cmd::PasteKey(keys));
+    }
+    Ok(())
+}
+
 /// The files copied on this computer for the server's clipboard (the tab's
 /// paste, as with text), then the paste key the tab held back. False when no
 /// files are copied here: the tab sends the text instead.
@@ -17967,8 +19360,9 @@ async fn rdp_builtin_stop_files(rdp_clients: tauri::State<'_, RdpClients>, sessi
 }
 
 /// A mark that changes whenever anything goes on this computer's clipboard
-/// (none where that can't be told). The tab takes it when the user copies
-/// files on the server, to tell later whether anything else was copied since.
+/// (none where that can't be told). The RDP and VNC tabs take it when the
+/// user copies on the server, to tell later whether anything was copied here
+/// since (util/rdpClipboard.ts).
 #[tauri::command]
 async fn rdp_builtin_files_mark(app: tauri::AppHandle) -> Result<Option<u64>, String> {
     Ok(file_clipboard::change_mark(&app).await)
@@ -18004,23 +19398,85 @@ async fn rdp_builtin_shown(rdp_clients: tauri::State<'_, RdpClients>, session_id
     Ok(())
 }
 
-/// What a screen session (VNC, built-in RDP) sends its frames with: to the
-/// page, counted in `flow` until the page says it drew them (`screen_ack`).
-/// False when the page is gone.
+/// What a screen session (VNC, built-in RDP) sends its frames with: to its
+/// tab's page, counted in `flow` until the page says it drew them
+/// (`screen_ack`). False when the page is gone.
 fn screen_frame_sender(
-    frames: tauri::ipc::Channel<tauri::ipc::InvokeResponseBody>,
+    page: std::sync::Arc<screen_flow::FramePage>,
     flow: std::sync::Arc<screen_flow::Flow>,
 ) -> impl Fn(Vec<u8>) -> bool {
     move |bytes: Vec<u8>| {
         let cost = screen_flow::frame_cost(bytes.len());
         // Counted first: the page can answer before this call returns.
         flow.sent(cost);
-        let sent = frames.send(tauri::ipc::InvokeResponseBody::Raw(bytes)).is_ok();
-        if !sent {
+        let sent = page.send(bytes);
+        if sent != screen_flow::Sent::Yes {
             flow.drawn(cost as u64);
         }
-        sent
+        sent != screen_flow::Sent::Gone
     }
+}
+
+/// Frames to a tab's page, over the channel it gave.
+fn frames_to(frames: tauri::ipc::Channel<tauri::ipc::InvokeResponseBody>) -> screen_flow::PageSend {
+    Box::new(move |bytes| frames.send(tauri::ipc::InvokeResponseBody::Raw(bytes)).is_ok())
+}
+
+/// Whether a tab that moved to another window (detach.rs) still has its
+/// session: what told of its end may have come while no window listened. The
+/// session's id, or one of its `terminals` (a telnet tab's is only that).
+#[tauri::command]
+async fn detach_session_alive(
+    ssh: tauri::State<'_, SshState>,
+    rdp_sessions: tauri::State<'_, rdp::RdpSessions>,
+    rdp_clients: tauri::State<'_, RdpClients>,
+    vnc_clients: tauri::State<'_, vnc_client::VncClients>,
+    session_id: String,
+    terminals: Vec<String>,
+) -> Result<bool, String> {
+    if ssh.connections.lock().await.contains_key(&session_id)
+        || ssh.ftp_sessions.lock().await.contains_key(&session_id)
+        || rdp_sessions.lock().await.contains_key(&session_id)
+        || rdp_clients.lock().await.contains_key(&session_id)
+        || vnc_clients.lock().await.contains_key(&session_id)
+    {
+        return Ok(true);
+    }
+    let txs = ssh.terminal_txs.lock().await;
+    Ok(terminals.iter().any(|id| txs.contains_key(id)))
+}
+
+/// A VNC or built-in RDP tab is moving to another window (detach.rs): its
+/// frames wait for the page there (`screen_reattach`), and the page here may go.
+#[tauri::command]
+async fn screen_park(screen_flows: tauri::State<'_, screen_flow::ScreenFlows>, session_id: String) -> Result<(), String> {
+    if screen_flows.park(&session_id) {
+        Ok(())
+    } else {
+        Err("The session has ended".into())
+    }
+}
+
+/// A VNC or built-in RDP tab's page is now this one (the window it moved to,
+/// or its own again after a move that broke off): its frames go over
+/// `frames`, starting with the whole picture.
+#[tauri::command]
+async fn screen_reattach(
+    screen_flows: tauri::State<'_, screen_flow::ScreenFlows>,
+    rdp_clients: tauri::State<'_, RdpClients>,
+    vnc_clients: tauri::State<'_, vnc_client::VncClients>,
+    session_id: String,
+    frames: tauri::ipc::Channel<tauri::ipc::InvokeResponseBody>,
+) -> Result<(), String> {
+    if !screen_flows.reattach(&session_id, frames_to(frames)) {
+        return Err("The session has ended".into());
+    }
+    if let Some((_, tx)) = rdp_clients.lock().await.get(&session_id) {
+        let _ = tx.send(rdp_client::Cmd::Redraw);
+    } else if let Some((_, tx)) = vnc_clients.lock().await.get(&session_id) {
+        let _ = tx.send(vnc_client::Cmd::Redraw);
+    }
+    Ok(())
 }
 
 /// A VNC or RDP tab's page drew `bytes` of the frames it was sent: the session
@@ -18167,7 +19623,7 @@ async fn rdp_open_again(
         }
         let saved = password.as_deref().map(String::as_str);
         // Written again: another copy of the app may have cleared old files.
-        let launcher = rdp::prepare(rdp::pick_app(rdp::find_on_path)?, &session_id, &session.address, &session.username, &session.options, saved)?;
+        let launcher = rdp::prepare(rdp::pick_app(rdp::find_program)?, &session_id, &session.address, &session.username, &session.options, saved)?;
         // A different app may need a different file: the old one goes.
         if let Some(new) = &launcher.file {
             if session.file.as_ref() != Some(new) {
@@ -18213,10 +19669,10 @@ async fn telnet_connect(
     };
     let attempt = ssh_manager::ConnectAttempt::new(Arc::clone(&state.session_generation), session_id.clone(), generation);
 
-    let (name, host, port, protocol, jump_id, jump_name) = {
+    let ((name, host, port, protocol, jump_id, jump_name), card_choice) = {
         let guard = db_state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
         let conn = guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
-        conn.query_row(
+        let row = conn.query_row(
             "SELECT s.name, s.host, s.port, s.protocol, s.jump_host_id, j.name
              FROM servers s
              LEFT JOIN servers j ON j.id = s.jump_host_id
@@ -18233,7 +19689,8 @@ async fn telnet_connect(
                 ))
             },
         )
-        .map_err(|_| "Server not found".to_string())?
+        .map_err(|_| "Server not found".to_string())?;
+        (row, server_card_choice(conn, server_id))
     };
     if protocol.as_deref() != Some("telnet") {
         return Err(format!("{name} isn't a telnet server"));
@@ -18257,9 +19714,17 @@ async fn telnet_connect(
         };
         let target = telnet::address(&host, port);
         log(&format!("Opening the telnet server {target}..."), "info");
+        let card = match server_card_now(card_choice.as_ref(), &log).await {
+            Ok(card) => card,
+            Err(e) => {
+                log(&e, "error");
+                emit_connection_failed(&app, &attempt, &session_id, serde_json::json!({"reason": e})).await;
+                return;
+            }
+        };
 
         let (stream, route, via) = match jump_id {
-            None => match telnet::connect_direct(&host, port).await {
+            None => match telnet::connect_direct(&host, port, card.as_ref()).await {
                 Ok(stream) => (stream, Vec::new(), None),
                 Err(e) => {
                     log(&e, "error");
@@ -18287,7 +19752,7 @@ async fn telnet_connect(
                     session_id: &session_id,
                     use_agent,
                 };
-                let chain = match connect_jump_host(&ctx, jid).await {
+                let chain = match connect_jump_host(&ctx, jid, card.as_ref()).await {
                     Ok(chain) => chain,
                     Err(e) => {
                         let reason = format!("The SSH server {via_name}: {e}");
@@ -18312,7 +19777,7 @@ async fn telnet_connect(
         }
         pending.lock().await.insert(
             session_id.clone(),
-            telnet::Conn { stream, route, telnet_port: port == telnet::DEFAULT_PORT },
+            telnet::Conn { stream, route, kind: telnet::Kind::Telnet { ask_first: port == telnet::DEFAULT_PORT } },
         );
         match &via {
             Some(v) => log(&format!("Connected to {target} through {v}. From {v} on, it isn't encrypted."), "success"),
@@ -18468,10 +19933,10 @@ async fn ftp_connect(
     };
     let attempt = ssh_manager::ConnectAttempt::new(Arc::clone(&state.session_generation), session_id.clone(), generation);
 
-    let (name, host, port, user, password, protocol, jump_id, jump_name, proxy) = {
+    let ((name, host, port, user, password, protocol, jump_id, jump_name, proxy), card_choice) = {
         let guard = db_state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
         let conn = guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
-        conn.query_row(
+        let row = conn.query_row(
             "SELECT s.name, s.host, s.port,
                     CASE WHEN COALESCE(s.auth_type, 'vault') = 'vault' THEN c.username ELSE s.username END,
                     CASE WHEN COALESCE(s.auth_type, 'vault') = 'vault' THEN c.password ELSE s.password END,
@@ -18495,7 +19960,8 @@ async fn ftp_connect(
                 ))
             },
         )
-        .map_err(|_| "Server not found".to_string())?
+        .map_err(|_| "Server not found".to_string())?;
+        (row, server_card_choice(conn, server_id))
     };
     let security = ftp::Security::of_protocol(protocol.as_deref()).ok_or_else(|| format!("{name} isn't an FTP server"))?;
     // Through an SSH server, the proxy isn't used (as for an SSH server's own
@@ -18532,6 +19998,14 @@ async fn ftp_connect(
             ftp::Security::Implicit => "FTPS, TLS from the start",
         };
         log(&format!("Opening the FTP server {target} ({how})..."), "info");
+        let card = match server_card_now(card_choice.as_ref(), &log).await {
+            Ok(card) => card,
+            Err(e) => {
+                log(&e, "error");
+                fail(e, false).await;
+                return;
+            }
+        };
         if let Some(earlier) = earlier {
             let gauge = std::sync::Arc::clone(&earlier.gauge);
             drop(earlier);
@@ -18589,11 +20063,11 @@ async fn ftp_connect(
         // SSH server.
         let (dial, via): (ftp::Dial, Option<String>) = match jump_id {
             None => match proxy {
-                None => (ftp::dial_direct(&host), None),
+                None => (ftp::dial_direct(&host, card.clone()), None),
                 Some(p) => {
                     let through = p.describe();
                     log(&format!("Going through {through}..."), "info");
-                    (ftp::dial_proxy(p, &host), Some(through))
+                    (ftp::dial_proxy(p, &host, card.clone()), Some(through))
                 }
             },
             Some(jid) => {
@@ -18615,7 +20089,7 @@ async fn ftp_connect(
                     session_id: &session_id,
                     use_agent,
                 };
-                match connect_jump_host(&ctx, jid).await {
+                match connect_jump_host(&ctx, jid, card.as_ref()).await {
                     Ok(chain) => (ftp::dial_through(Arc::new(chain), &host), Some(via_name)),
                     Err(e) => {
                         let reason = format!("The SSH server {via_name}: {e}");
@@ -18768,7 +20242,7 @@ async fn ftp_connect(
 }
 
 /// A telnet tab's terminal: takes the connection `telnet_connect` left and
-/// runs it (`telnet::run_pump`). Keys, resizes and the saved-password button
+/// runs it (`telnet::run_pump`); a serial port tab's too (`serial_connect`). Keys, resizes and the saved-password button
 /// reach it through the usual terminal maps, so the terminal view works with
 /// it as with an SSH shell.
 #[tauri::command]
@@ -18795,6 +20269,189 @@ async fn telnet_open_terminal(
     state.resize_txs.lock().await.insert(terminal_id.clone(), resize_tx);
     tauri::async_runtime::spawn(telnet::run_pump(app, session_id, terminal_id, page, conn, log, rx, resize_rx));
     Ok(())
+}
+
+/// The shells on this computer (#442): PowerShell, Command Prompt and the WSL
+/// distributions, for the Servers page's "This PC" row. None off Windows.
+#[tauri::command]
+async fn local_shells() -> Result<Vec<local_term::LocalShell>, String> {
+    tokio::task::spawn_blocking(local_term::shells).await.map_err(|e| e.to_string())
+}
+
+/// Opens a terminal on this computer (#442): the shell `shell_id`, one of
+/// `local_shells`, in a pseudo console. The page names the shell only; what
+/// runs is made in local_term.rs. PowerShell and Command Prompt start in the
+/// user's home folder, a WSL distribution in its user's.
+#[tauri::command]
+async fn local_open_terminal(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, SshState>,
+    shell_id: String,
+    terminal_id: String,
+    cols: u32,
+    rows: u32,
+    session_log: Option<session_log::Request>,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use crate::ssh_manager::{PtySize, TerminalCommand};
+        let home = std::env::var_os("USERPROFILE").map(std::path::PathBuf::from);
+        let (c, r) = (cols.clamp(2, 1000) as u16, rows.clamp(1, 1000) as u16);
+        let pty = tokio::task::spawn_blocking(move || local_term::Pty::spawn(&shell_id, c, r, home.as_deref()))
+            .await
+            .map_err(|e| e.to_string())??;
+        let log = start_session_log(&app, &terminal_id, session_log);
+        let (tx, rx) = tokio::sync::mpsc::channel::<TerminalCommand>(32);
+        let (resize_tx, resize_rx) = tokio::sync::watch::channel(PtySize { cols, rows });
+        // As telnet_open_terminal: the page's flow first, then the senders.
+        let page = ssh_manager::page_start(&terminal_id);
+        state.terminal_txs.lock().await.insert(terminal_id.clone(), tx);
+        state.resize_txs.lock().await.insert(terminal_id.clone(), resize_tx);
+        tauri::async_runtime::spawn(local_pump::run_pump(app, terminal_id, page, pty, log, rx, resize_rx));
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, state, shell_id, terminal_id, cols, rows, session_log);
+        Err("Terminals on this computer are on Windows only.".into())
+    }
+}
+
+/// A WSL distribution's home folder as Windows reaches it (\\wsl.localhost\…),
+/// for its tab's file panel (#442). Reaching it starts the distribution.
+#[tauri::command]
+async fn local_wsl_home(name: String) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        tokio::task::spawn_blocking(move || local_term::distribution_home(&name))
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "That WSL distribution isn't on this computer.".to_string())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = name;
+        Err("WSL is on Windows only.".into())
+    }
+}
+
+/// This computer's serial ports (#451), for the server form: each one's name
+/// and, for a USB adapter, what it is. None on a phone.
+#[tauri::command]
+async fn serial_ports() -> Vec<serial::PortInfo> {
+    tauri::async_runtime::spawn_blocking(serial::list_ports).await.unwrap_or_default()
+}
+
+/// Open a serial port node (#451) in its tab: the port of this computer by
+/// the node's name, with its line settings (serial.rs). The open port then
+/// waits for the tab's terminal, as a telnet connection does
+/// (`telnet_open_terminal`). A Reconnect closes the port the tab has open
+/// first: a port is one program's at a time. The tab hears
+/// `connection-success-{id}` (`address`: the port and its settings) or
+/// `connection-failed-{id}`.
+#[tauri::command]
+async fn serial_connect(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, SshState>,
+    db_state: tauri::State<'_, DbState>,
+    telnet_pending: tauri::State<'_, telnet::Pending>,
+    serial_open: tauri::State<'_, serial::Open>,
+    session_id: String,
+    server_id: i32,
+) -> Result<(), String> {
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tauri::Emitter;
+
+    // A new attempt replaces the tab's last one.
+    telnet_pending.lock().await.remove(&session_id);
+    let generation = {
+        let mut g = state.session_generation.lock().await;
+        let next = g.get(&session_id).copied().unwrap_or(0).wrapping_add(1);
+        g.insert(session_id.clone(), next);
+        next
+    };
+    let attempt = ssh_manager::ConnectAttempt::new(Arc::clone(&state.session_generation), session_id.clone(), generation);
+
+    let (name, host, protocol, settings) = {
+        let guard = db_state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
+        let conn = guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
+        conn.query_row("SELECT name, host, protocol, serial FROM servers WHERE id = ?1", [server_id], |r| {
+            Ok((
+                r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })
+        .map_err(|_| "Server not found".to_string())?
+    };
+    if protocol.as_deref() != Some("serial") {
+        return Err(format!("{name} isn't a serial port"));
+    }
+    let port = serial::check_port_name(&host)?;
+    let settings = serial::Settings::parse(settings.as_deref());
+
+    let pending = telnet_pending.inner().clone();
+    let open = serial_open.inner().clone();
+    let terminal_txs = Arc::clone(&state.terminal_txs);
+    let resize_txs = Arc::clone(&state.resize_txs);
+    tauri::async_runtime::spawn(async move {
+        let log = |msg: &str, ty: &str| {
+            println!("[LOG-{session_id}] {msg}");
+            if attempt.is_current_now() {
+                let _ = app.emit(&format!("session-log-{session_id}"), serde_json::json!({"msg": msg, "type": ty}));
+            }
+        };
+        let target = format!("{port} ({})", settings.summary());
+        log(&format!("Opening the serial port {target}..."), "info");
+        // The port this tab has open goes first: its terminal ends, which
+        // closes it (no "closed" message: the tab is connecting again).
+        let old = open.lock().await.remove(&session_id);
+        if let Some(mut old) = old {
+            let term_prefix = format!("{session_id}-term-");
+            terminal_txs.lock().await.retain(|k, _| !k.starts_with(&term_prefix));
+            resize_txs.lock().await.retain(|k, _| !k.starts_with(&term_prefix));
+            if !old.wait_closed(Duration::from_secs(1), false).await && !old.wait_closed(Duration::from_secs(2), true).await {
+                let reason = format!("{port} is still closing. Try again in a moment.");
+                log(&reason, "error");
+                emit_connection_failed(&app, &attempt, &session_id, serde_json::json!({"reason": reason})).await;
+                return;
+            }
+        }
+        let rt = tokio::runtime::Handle::current();
+        let name_for_open = port.clone();
+        let opened = tauri::async_runtime::spawn_blocking(move || serial::open(&name_for_open, &settings, rt))
+            .await
+            .unwrap_or_else(|e| Err(format!("Couldn't open {port}: {e}")));
+        let (stream, control) = match opened {
+            Ok(opened) => opened,
+            Err(e) => {
+                log(&e, "error");
+                emit_connection_failed(&app, &attempt, &session_id, serde_json::json!({"reason": e})).await;
+                return;
+            }
+        };
+        // Closed or opened again meanwhile: dropping it closes the port.
+        if !attempt.is_current().await {
+            return;
+        }
+        open.lock().await.insert(session_id.clone(), control);
+        pending.lock().await.insert(session_id.clone(), telnet::Conn { stream, route: Vec::new(), kind: telnet::Kind::Serial });
+        log(&format!("Opened {target}."), "success");
+        let _ = app.emit(&format!("connection-success-{session_id}"), serde_json::json!({"address": target, "via": null}));
+    });
+    Ok(())
+}
+
+/// Send a break on a serial port tab's port (#451): the line held low for
+/// half a second, which a Cisco device takes as "stop booting" (password
+/// recovery) and other consoles as their attention key.
+#[tauri::command]
+async fn serial_send_break(serial_open: tauri::State<'_, serial::Open>, session_id: String) -> Result<(), String> {
+    // A copy: the break takes half a second, the map isn't held for it.
+    let control = serial_open.lock().await.get(&session_id).cloned().ok_or("Not connected")?;
+    control.send_break().await
 }
 
 /// Opens a VNC server in its tab (vnc_client.rs): straight to it, or through
@@ -18843,10 +20500,10 @@ async fn vnc_open(
     };
     let attempt = ssh_manager::ConnectAttempt::new(Arc::clone(&state.session_generation), session_id.clone(), generation);
 
-    let (name, host, port, password, protocol, jump_id, jump_name) = {
+    let ((name, host, port, password, protocol, jump_id, jump_name), card_choice) = {
         let guard = db_state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
         let conn = guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
-        conn.query_row(
+        let row = conn.query_row(
             "SELECT s.name, s.host, s.port,
                     CASE WHEN COALESCE(s.auth_type, 'vault') = 'vault' THEN c.password ELSE s.password END,
                     s.protocol, s.jump_host_id, j.name
@@ -18867,7 +20524,8 @@ async fn vnc_open(
                 ))
             },
         )
-        .map_err(|_| "Server not found".to_string())?
+        .map_err(|_| "Server not found".to_string())?;
+        (row, server_card_choice(conn, server_id))
     };
     if protocol.as_deref() != Some("vnc") {
         return Err(format!("{name} isn't a VNC server"));
@@ -18901,6 +20559,15 @@ async fn vnc_open(
         };
         let target = telnet::address(&host, port);
         log(&format!("Opening the VNC server {target} in this tab..."), "info");
+        let card = match server_card_now(card_choice.as_ref(), &log).await {
+            Ok(card) => card,
+            Err(e) => {
+                log(&e, "error");
+                forget_screen_client(&clients, &session_id, generation).await;
+                fail(e).await;
+                return;
+            }
+        };
         if let Some(chosen) = options.describe() {
             log(&chosen, "info");
         }
@@ -18911,10 +20578,10 @@ async fn vnc_open(
         let (stream, route, mut carrier, via): Route = match jump_id {
             None => {
                 log("VNC isn't encrypted: the screen and what is typed cross the network as they are. Through an SSH server, it's private up to that server.", "warning");
-                let tcp = match tokio::time::timeout(std::time::Duration::from_secs(15), dial::connect((host.as_str(), port))).await {
+                let tcp = match tokio::time::timeout(std::time::Duration::from_secs(15), dial::connect_via(&host, port, card.as_ref())).await {
                     Ok(Ok(s)) => s,
                     Ok(Err(e)) => {
-                        let reason = format!("Couldn't reach {target}: {e}");
+                        let reason = by_card(format!("Couldn't reach {target}: {e}"), card.as_ref());
                         log(&reason, "error");
                         forget_screen_client(&clients, &session_id, generation).await;
                         fail(reason).await;
@@ -18956,7 +20623,7 @@ async fn vnc_open(
                     session_id: &session_id,
                     use_agent,
                 };
-                let chain = match connect_jump_host(&ctx, jid).await {
+                let chain = match connect_jump_host(&ctx, jid, card.as_ref()).await {
                     Ok(chain) => chain,
                     Err(e) => {
                         let reason = format!("The SSH server {via_name}: {e}");
@@ -19079,8 +20746,9 @@ async fn vnc_open(
                 }
             }
         };
-        let flow = screens.start(&session_id, generation);
-        let frame = screen_frame_sender(frames, Arc::clone(&flow));
+        let page = Arc::new(screen_flow::FramePage::new(frames_to(frames)));
+        let flow = screens.start(&session_id, generation, Arc::clone(&page));
+        let frame = screen_frame_sender(page, Arc::clone(&flow));
         // What the user copied on the server, for the tab to put on this device's clipboard.
         let remote_copy = {
             let (app, attempt, sid) = (app.clone(), attempt.clone(), session_id.clone());
@@ -19185,6 +20853,7 @@ async fn disconnect_session(
     vnc_clients: tauri::State<'_, vnc_client::VncClients>,
     rdp_clients: tauri::State<'_, RdpClients>,
     rdp_sessions: tauri::State<'_, rdp::RdpSessions>,
+    serial_open: tauri::State<'_, serial::Open>,
     session_id: String,
 ) -> Result<(), String> {
     // The assistant's runs on this session stop first, while every connection
@@ -19270,6 +20939,9 @@ async fn disconnect_session(
         use tauri::Emitter;
         let _ = app.emit(&format!("session-disconnected-{session_id}"), serde_json::json!({"reason": "Disconnected."}));
     }
+    // A serial port tab (#451): its port closes with its terminal (below) or
+    // with the waiting connection (above); this is only its Send break.
+    serial_open.lock().await.remove(&session_id);
     // An FTP tab: its connections close with its file access.
     if state.ftp_sessions.lock().await.remove(&session_id).is_some() {
         use tauri::Emitter;
@@ -20087,6 +21759,14 @@ fn service_command(manager: ServiceManager, sudo: bool, action: &str, name: &str
     }
 }
 
+/// One chain's rules as the firewall tool lists them. `cut`: the list is
+/// longer than `run_exec_capture` reads (64 KiB) and ends early.
+#[derive(serde::Serialize)]
+struct FwChainText {
+    text: String,
+    cut: bool,
+}
+
 // Two-stage firewall probe (lazy detail fetch). The network section returns
 // a per-chain summary only; this command pulls the raw rules for one chain
 // on user expand. Wire cost stays proportional to what the user actually
@@ -20097,7 +21777,7 @@ async fn ssh_iptables_chain(
     session_id: String,
     table: String,
     chain: String,
-) -> Result<String, String> {
+) -> Result<FwChainText, String> {
     // Locked table allow-list; anything not here is rejected. Matches what
     // the probe script iterates over, plus `security` which some hardened
     // distros expose.
@@ -20118,7 +21798,8 @@ if [ -z \"$OUT\" ]; then OUT=$(sudo -n iptables -t {t} -n -v -L {c} --line-numbe
 printf '%s' \"$OUT\"",
         t = table, c = chain
     );
-    run_exec_capture(&state, &session_id, &cmd, 15).await
+    let (text, cut) = run_exec_capture_cut(&state, &session_id, &cmd, 15).await?;
+    Ok(FwChainText { text, cut })
 }
 
 #[tauri::command]
@@ -20128,7 +21809,7 @@ async fn ssh_nft_chain(
     family: String,
     table: String,
     chain: String,
-) -> Result<String, String> {
+) -> Result<FwChainText, String> {
     if !matches!(family.as_str(), "ip" | "ip6" | "inet" | "arp" | "bridge" | "netdev") {
         return Err("invalid family".to_string());
     }
@@ -20141,7 +21822,8 @@ if [ -z \"$OUT\" ]; then OUT=$(sudo -n nft list chain {f} {t} {c} 2>/dev/null); 
 printf '%s' \"$OUT\"",
         f = family, t = table, c = chain
     );
-    run_exec_capture(&state, &session_id, &cmd, 15).await
+    let (text, cut) = run_exec_capture_cut(&state, &session_id, &cmd, 15).await?;
+    Ok(FwChainText { text, cut })
 }
 
 #[cfg(all(test, unix))]
@@ -20369,6 +22051,16 @@ async fn run_exec_capture(
     cmd: &str,
     timeout_secs: u64,
 ) -> Result<String, String> {
+    Ok(run_exec_capture_cut(state, session_id, cmd, timeout_secs).await?.0)
+}
+
+/// `run_exec_capture`, and whether the output went past the 64 KiB it reads.
+async fn run_exec_capture_cut(
+    state: &SshState,
+    session_id: &str,
+    cmd: &str,
+    timeout_secs: u64,
+) -> Result<(String, bool), String> {
     use tokio::io::AsyncReadExt;
     use std::sync::Arc;
 
@@ -20382,13 +22074,17 @@ async fn run_exec_capture(
     remote_sh::run_script(&channel, &with_info_path(cmd), deadline).await?;
     let mut stream = channel.into_stream();
     let mut buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut cut = false;
     let read_fut = async {
         let mut tmp = [0u8; 4096];
         loop {
             match stream.read(&mut tmp).await {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if buf.len() + n > 64 * 1024 { break; }
+                    if buf.len() + n > 64 * 1024 {
+                        cut = true;
+                        break;
+                    }
                     buf.extend_from_slice(&tmp[..n]);
                 }
             }
@@ -20397,7 +22093,7 @@ async fn run_exec_capture(
     tokio::time::timeout_at(deadline, read_fut)
         .await
         .map_err(|_| format!("exec timed out after {}s", timeout_secs))?;
-    Ok(String::from_utf8_lossy(&buf).into_owned())
+    Ok((String::from_utf8_lossy(&buf).into_owned(), cut))
 }
 
 fn parse_exit_marker(raw: &str) -> (i32, String) {
@@ -21593,6 +23289,7 @@ async fn sftp_remove_dir(
     state: tauri::State<'_, SshState>,
     session_id: String,
     path: String,
+    only_empty: Option<bool>,
 ) -> Result<(), String> {
     use std::sync::atomic::AtomicBool;
     use std::time::{Duration, Instant};
@@ -21600,6 +23297,9 @@ async fn sftp_remove_dir(
 
     let root = sftp_remove::tree_root(&path)?;
     let sftp = get_sftp_session(&state, &session_id).await?;
+    // `only_empty`: only an empty folder, whatever the path (a script's
+    // `rmdir`, as in psftp).
+    let root = root.filter(|_| only_empty != Some(true));
     let Some(root) = root else {
         // Not a path that starts with "/": removed the way folders always
         // were, only when empty. A link to a folder lists as a folder, and
@@ -21805,6 +23505,7 @@ async fn sftp_stat(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn sftp_download_file(
     app: tauri::AppHandle,
     state: tauri::State<'_, SshState>,
@@ -21812,6 +23513,8 @@ async fn sftp_download_file(
     remote_path: String,
     local_path: String,
     overwrite: Option<bool>,
+    transfer_id: Option<String>,
+    save_as: Option<bool>,
 ) -> Result<(), String> {
     use tauri::Emitter;
     use tokio::io::AsyncReadExt;
@@ -21820,7 +23523,8 @@ async fn sftp_download_file(
     // The file name is the one part of the destination the server controls
     // (the frontend joins `<chosen folder><sep><remote name>`), so check it
     // before anything touches the path — see validate_download_target.
-    validate_download_target(&local_path, &remote_path)?;
+    // `save_as`: the caller gave its own name for the file instead.
+    validate_download_target(&local_path, &remote_path, save_as == Some(true))?;
 
     // Overwrite protection: when the caller has NOT explicitly opted in
     // (overwrite==Some(true)), refuse to clobber an existing local file.
@@ -21851,7 +23555,7 @@ async fn sftp_download_file(
         .and_then(|n| n.to_str())
         .unwrap_or("file")
         .to_string();
-    let id = session_transfer_id(&session_id);
+    let id = session_transfer_id_for(&session_id, transfer_id.as_deref())?;
     let event_name = format!("sftp-transfer-{}", session_id);
     let emit_progress = |bytes: u64, status: &str, error: Option<String>| {
         let _ = app.emit(
@@ -22723,6 +24427,7 @@ mod download_walk_tests {
 /// card per file. Cancellation uses the same `transfer_cancels` map as
 /// single-file downloads, so the user's Cancel button works identically.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn sftp_download_dir(
     app: tauri::AppHandle,
     state: tauri::State<'_, SshState>,
@@ -22730,6 +24435,8 @@ async fn sftp_download_dir(
     remote_path: String,
     local_path: String,
     overwrite: Option<bool>,
+    transfer_id: Option<String>,
+    save_as: Option<bool>,
 ) -> Result<(), String> {
     use tauri::Emitter;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -22738,14 +24445,18 @@ async fn sftp_download_dir(
     // basename underneath it so the user gets `local/{folder}/...`,
     // matching scp -r and rsync semantics. That parent is the user's own
     // folder (picker or pane); everything the server names below it is
-    // checked one component at a time.
-
-    // The folder name is the basename of a server-controlled remote path, and
-    // it's the first path component we join onto local_path. On a Windows
-    // client a basename like `C:` is drive-relative (join discards local_path);
-    // `..` would climb out. Reject anything that isn't a single safe component
-    // up front so the whole tree stays under the chosen destination.
-    {
+    // checked one component at a time. `save_as`: local_path is the folder
+    // itself, under the caller's own name (a script's `get -r dir copy`, as
+    // in psftp), made or added to.
+    let (parent, folder_name) = if save_as == Some(true) {
+        own_folder_target(&local_path)?
+    } else {
+        // The folder name is the basename of a server-controlled remote path, and
+        // it's the first path component we join onto local_path. On a Windows
+        // client a basename like `C:` is drive-relative (join discards local_path);
+        // `..` would climb out. Reject anything that isn't a single safe component
+        // up front so the whole tree stays under the chosen destination. Strip
+        // trailing slashes first so `/home/user/data/` still yields `data`.
         let folder_name = remote_path
             .trim_end_matches('/')
             .rsplit('/')
@@ -22757,41 +24468,24 @@ async fn sftp_download_dir(
                 folder_name
             ));
         }
-        check_download_dir_target(
-            &local_path,
-            if folder_name.is_empty() { "folder" } else { folder_name },
-        )?;
-    }
+        (local_path.clone(), if folder_name.is_empty() { "folder" } else { folder_name }.to_string())
+    };
+    check_download_dir_target(&parent, &folder_name)?;
 
     // Overwrite protection for the destination folder: if the target
     // `local_path/{folder}` already exists, refuse unless explicitly
     // allowed. Per-file confirmation inside the tree would be unworkable
     // for the bulk path — the user picks once at the directory level.
-    {
-        let folder_name = remote_path
-            .trim_end_matches('/')
-            .rsplit('/')
-            .next()
-            .unwrap_or("folder");
-        let dst_root = std::path::PathBuf::from(&local_path).join(folder_name);
-        if overwrite != Some(true) && dst_root.exists() {
+    if overwrite != Some(true) {
+        let dst_root = std::path::PathBuf::from(&parent).join(&folder_name);
+        if dst_root.exists() {
             return Err(format!("EXISTS:{}", dst_root.to_string_lossy()));
         }
     }
 
     let sftp = get_sftp_session(&state, &session_id).await?;
 
-    // Compute the folder name from the remote path. Strip trailing slashes
-    // first so `/home/user/data/` still yields `data`, not "".
-    let folder_name = remote_path
-        .trim_end_matches('/')
-        .rsplit('/')
-        .next()
-        .unwrap_or("folder")
-        .to_string();
-    let folder_name = if folder_name.is_empty() { "folder".to_string() } else { folder_name };
-
-    let id = session_transfer_id(&session_id);
+    let id = session_transfer_id_for(&session_id, transfer_id.as_deref())?;
     let event_name = format!("sftp-transfer-{}", session_id);
 
     // Register cancel flag early so the user can abort even during the
@@ -22833,8 +24527,8 @@ async fn sftp_download_dir(
     // its relative path (so we can preserve the tree on the local side) and
     // its size (so the progress bar has a meaningful total).
     let remote_root = remote_path.trim_end_matches('/').to_string();
-    // The tree goes in {local_path}/{folder_name}/.
-    let local_root = std::path::PathBuf::from(&local_path).join(&folder_name);
+    // The tree goes in {parent}/{folder_name}/.
+    let local_root = std::path::PathBuf::from(&parent).join(&folder_name);
     let over_shell = state.sftp_shell.lock().await.contains(&session_id);
     let listings = if over_shell { 1 } else { DIR_LISTINGS_AT_ONCE };
     let mut tree = DownloadTree::default();
@@ -22874,7 +24568,7 @@ async fn sftp_download_dir(
     }
 
     // Phase 2: download. The local destination tree is rooted at
-    // {local_path}/{folder_name}/... so multi-level files preserve their
+    // {parent}/{folder_name}/... so multi-level files preserve their
     // structure. Create each parent directory lazily right before we open
     // the file.
     if let Err(e) = tokio::fs::create_dir_all(&local_root).await {
@@ -22926,6 +24620,7 @@ async fn sftp_upload_file(
     local_path: String,
     remote_path: String,
     overwrite: Option<bool>,
+    transfer_id: Option<String>,
 ) -> Result<(), String> {
     use tauri::Emitter;
     use tokio::io::AsyncWriteExt;
@@ -22954,7 +24649,7 @@ async fn sftp_upload_file(
         .and_then(|n| n.to_str())
         .unwrap_or("file")
         .to_string();
-    let id = session_transfer_id(&session_id);
+    let id = session_transfer_id_for(&session_id, transfer_id.as_deref())?;
     let event_name = format!("sftp-transfer-{}", session_id);
     let emit_progress = |bytes: u64, status: &str, error: Option<String>| {
         let _ = app.emit(
@@ -23097,6 +24792,7 @@ async fn finish_cancelled_upload(
 /// EXISTS sentinel match the download path so the UI can reuse its prompt /
 /// progress / abort hooks unchanged.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn sftp_upload_dir(
     app: tauri::AppHandle,
     state: tauri::State<'_, SshState>,
@@ -23104,12 +24800,16 @@ async fn sftp_upload_dir(
     local_path: String,
     remote_path: String,
     overwrite: Option<bool>,
+    transfer_id: Option<String>,
+    save_as: Option<bool>,
 ) -> Result<(), String> {
     use tauri::Emitter;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     // remote_path is the PARENT directory; we hang the basename of
     // local_path underneath it. Matches scp -r / sftp_download_dir.
+    // `save_as`: remote_path is the folder itself (a script's `put -r dir
+    // copy`, as in psftp).
     let _guarded_local = guard_local_path(&local_path, false)?;
 
     let local_root = std::path::PathBuf::from(&local_path);
@@ -23124,16 +24824,18 @@ async fn sftp_upload_dir(
 
     // Overwrite gate on the destination folder. Refuse unless the caller
     // explicitly opted in — symmetric with sftp_download_dir.
-    let remote_root = format!("{}/{}",
-        remote_path.trim_end_matches('/'),
-        folder_name);
+    let remote_root = if save_as == Some(true) {
+        own_remote_folder(&remote_path)?
+    } else {
+        format!("{}/{}", remote_path.trim_end_matches('/'), folder_name)
+    };
     if overwrite != Some(true) {
         if sftp.metadata(&remote_root).await.is_ok() {
             return Err(format!("EXISTS:{}", remote_root));
         }
     }
 
-    let id = session_transfer_id(&session_id);
+    let id = session_transfer_id_for(&session_id, transfer_id.as_deref())?;
     let event_name = format!("sftp-transfer-{}", session_id);
 
     // Cancel flag registered before the slow enumeration so the user can
@@ -23518,6 +25220,21 @@ fn session_transfer_id(session_id: &str) -> String {
     format!("{}~{}", session_id, transfer_id())
 }
 
+/// The same with the caller's own last part when it gave one: a script names
+/// its transfers so its Stop can cancel the one running (sftp_cancel_transfer
+/// with `{session}~{name}`). A name starts with a letter, so it is never one
+/// of `transfer_id`'s.
+fn session_transfer_id_for(session_id: &str, name: Option<&str>) -> Result<String, String> {
+    let Some(name) = name else { return Ok(session_transfer_id(session_id)) };
+    let ok = name.len() <= 64
+        && name.starts_with(|c: char| c.is_ascii_alphabetic())
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if !ok {
+        return Err("[SFTP] BAD_TRANSFER_ID: a transfer name is up to 64 letters, digits, - and _, starting with a letter.".into());
+    }
+    Ok(format!("{session_id}~{name}"))
+}
+
 /// Stop what `session_id` has moving, as its card's Cancel would. Not the
 /// sessions whose id only starts the same: `session-1` and `session-10`.
 async fn cancel_session_transfers(state: &SshState, session_id: &str) {
@@ -23552,6 +25269,25 @@ mod transfer_cancel_tests {
         cancel_session_transfers(&state, "session-1").await;
         let flipped: Vec<bool> = flags.iter().map(|f| f.load(Ordering::Relaxed)).collect();
         assert_eq!(flipped, [true, false, false, false]);
+    }
+
+    #[tokio::test]
+    async fn a_named_transfer_stays_under_its_session() {
+        let named = session_transfer_id_for("session-1", Some("script-7_a")).unwrap();
+        assert_eq!(named, "session-1~script-7_a");
+        assert!(session_transfer_id_for("session-1", None).unwrap().starts_with("session-1~"));
+        let long = "a".repeat(65);
+        for bad in ["", "7up", "-x", "a~b", "a/b", "a b", "ä", long.as_str()] {
+            assert!(session_transfer_id_for("session-1", Some(bad)).is_err(), "{bad:?} is refused");
+        }
+        assert!(session_transfer_id_for("session-1", Some(&"a".repeat(64))).is_ok());
+
+        // A Disconnect stops it like any other of the session's transfers.
+        let state = SshState::new();
+        let flag = Arc::new(AtomicBool::new(false));
+        state.transfer_cancels.lock().await.insert(named, Arc::clone(&flag));
+        cancel_session_transfers(&state, "session-1").await;
+        assert!(flag.load(Ordering::Relaxed));
     }
 }
 
@@ -24524,6 +26260,65 @@ struct ImportedHost {
     /// server, after the page asks when the profile is shared.
     #[serde(skip_serializing_if = "Option::is_none")]
     password: Option<String>,
+    /// The passphrase of the `identity_file` key, when the list has it (a
+    /// Termius CSV from the export tools). Saved with the key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    identity_passphrase: Option<String>,
+    /// The folder the source kept the host in, outermost first (Termius's
+    /// groups). The import finds or makes it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    folder: Option<Vec<String>>,
+    /// A key the source keeps itself rather than in a file (Termius): it
+    /// goes into the vault with the host, after the page asks when the
+    /// profile is shared.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key: Option<ImportedKey>,
+    /// The proxy the host is reached through.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proxy: Option<ImportedProxy>,
+    /// A proxy of a kind Submarine has none of (SOCKS4, say): the page says
+    /// it was left out, as the host would now connect without it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proxy_left_out: Option<String>,
+    /// Port forwards the source kept for the host (Termius's rules): saved
+    /// with the server, stopped, so none opens a port by itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tunnels: Option<Vec<ImportedTunnel>>,
+    /// Host keys the source trusts for this host and port ("type base64"):
+    /// trusted here too when nothing is on file for it (`import_host_keys`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host_keys: Option<Vec<String>>,
+}
+
+/// A port forward, as a server's `tunnels` keep one (tunnel::TunnelSpec):
+/// "L", "R" or "D", the side that listens, and where it goes.
+#[derive(serde::Serialize, Debug, PartialEq)]
+struct ImportedTunnel {
+    kind: String,
+    local: String,
+    remote: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+}
+
+/// A private key that came with an imported host (see `ImportedHost::key`).
+/// Wiped from memory once sent.
+#[derive(serde::Serialize, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
+struct ImportedKey {
+    /// The key's name in the source, its name in the vault.
+    name: String,
+    private_key: String,
+    public_key: String,
+    passphrase: Option<String>,
+}
+
+/// A SOCKS5 or HTTP proxy, as a server's proxy setting has them.
+#[derive(serde::Serialize, Debug, PartialEq)]
+struct ImportedProxy {
+    /// "socks5" or "http".
+    kind: String,
+    host: String,
+    port: u16,
 }
 
 /// Read the user's OpenSSH client config (default `~/.ssh/config`) and
@@ -24708,6 +26503,10 @@ async fn parse_ssh_config(path: Option<String>) -> Result<Vec<ImportedHost>, Str
 ///     line under `[Bookmarks]`, `[Bookmarks_1]`, … sections (see
 ///     `parse_mobaxterm_sessions`). SSH sessions only.
 ///
+///   • A CSV with a header row: Termius's import template (Groups, Label,
+///     Tags, Hostname/IP, Protocol, Port, Username, Password) and the like
+///     (termius/csv.rs). SSH and telnet hosts.
+///
 /// Anything the parser can't recognise is a soft-fail: the returned
 /// `Vec` is what we DID find, the message describes what got skipped.
 /// The command is desktop+Android — no filesystem access, just text.
@@ -24793,7 +26592,22 @@ fn parse_client_import(text: String) -> Result<Vec<ImportedHost>, String> {
         return parse_putty_reg(trimmed);
     }
 
-    Err("Unrecognised format — paste a JSON array, a PuTTY .reg export, a MobaXterm .mxtsessions block, or FileZilla's site list.".into())
+    // ── A CSV with a header row (a Termius CSV and the like).
+    if let Some(hosts) = termius::parse_csv(trimmed) {
+        return hosts;
+    }
+
+    Err("Unrecognised format — paste a JSON array, a PuTTY .reg export, a MobaXterm .mxtsessions block, FileZilla's site list, or a CSV such as Termius's.".into())
+}
+
+/// Termius's hosts on this computer, read from Termius's own data
+/// (termius/mod.rs). Off the async workers: it reads files, and on macOS
+/// reading Termius's key waits for the keychain's question to be answered.
+#[tauri::command]
+async fn read_termius_hosts() -> Result<termius::TermiusHosts, String> {
+    tokio::task::spawn_blocking(termius::read_installed)
+        .await
+        .map_err(|e| format!("Termius's data couldn't be read: {e}"))?
 }
 
 /// Parse `regedit /e` output of PuTTY's session key. The format is
@@ -25176,7 +26990,7 @@ fn read_filezilla_sites() -> Result<Vec<ImportedHost>, String> {
         let text = std::fs::read_to_string(&place).map_err(|e| format!("FileZilla's site list can't be read: {e}"))?;
         return parse_filezilla_sites(&text);
     }
-    Err("No FileZilla site list on this computer. In FileZilla, File → Export saves one; paste it under Paste.".into())
+    Err("No FileZilla site list on this computer. In FileZilla, File → Export saves one; paste it in the \"Paste an export\" tab.".into())
 }
 
 #[cfg(test)]
@@ -25365,6 +27179,140 @@ mod client_import_tests {
     }
 
     #[test]
+    fn a_termius_csv_is_recognised_after_the_other_formats() {
+        let text = "Groups,Label,Tags,Hostname/IP,Protocol,Port,Username,Password\nLab/Edge,router,,10.1.1.1,ssh,2222,admin,pw\n";
+        let hosts = parse_client_import(text.to_string()).unwrap();
+        assert_eq!((hosts[0].host_alias.as_str(), hosts[0].port, hosts[0].password.as_deref()), ("router", 2222, Some("pw")));
+        assert_eq!(hosts[0].folder.as_deref(), Some(&["Lab".to_string(), "Edge".to_string()][..]));
+        let err = parse_client_import("some, words\nnot, hosts\n".into()).err().unwrap();
+        assert!(err.contains("Termius"), "{err}");
+    }
+
+    /// Keys and folders an import adds: found again rather than added twice.
+    #[test]
+    fn imported_keys_and_folders_are_found_again() {
+        use super::{folder_at_path, store_ssh_key};
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE folders(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, parent_id INTEGER, color TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
+             CREATE TABLE ssh_keys(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, public_key TEXT, private_key TEXT, passphrase TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
+             INSERT INTO folders (name) VALUES ('Clients');
+             INSERT INTO ssh_keys (name, private_key) VALUES ('deploy', 'other key');",
+        )
+        .unwrap();
+        let (acme, made) = folder_at_path(&conn, &["Clients", "Acme"]).unwrap();
+        assert!(made);
+        let parent: i32 = conn.query_row("SELECT parent_id FROM folders WHERE id = ?1", [acme], |r| r.get(0)).unwrap();
+        assert_eq!(parent, 1, "inside the Clients folder that was there");
+        assert_eq!(folder_at_path(&conn, &["Clients", "Acme"]).unwrap(), (acme, false));
+        let (top, _) = folder_at_path(&conn, &["Acme"]).unwrap();
+        assert_ne!(top, acme, "Acme at the top is another folder");
+
+        let first = store_ssh_key(&conn, "deploy", "", "KEY", None).unwrap();
+        assert_eq!((first.name.as_str(), first.reused, first.has_passphrase), ("deploy (2)", false, false));
+        let again = store_ssh_key(&conn, "deploy", "", "KEY", Some("pp")).unwrap();
+        assert_eq!((again.id, again.reused, again.changed, again.has_passphrase), (first.id, true, true, true));
+        let kept = store_ssh_key(&conn, "x", "", "KEY", Some("other")).unwrap();
+        assert!(!kept.changed, "a passphrase the key has is kept");
+        let pp: String = conn.query_row("SELECT passphrase FROM ssh_keys WHERE id = ?1", [first.id], |r| r.get(0)).unwrap();
+        assert_eq!(pp, "pp");
+    }
+
+    /// Host keys from an import: only for a host and port with none on file,
+    /// fingerprinted as OpenSSH does (ssh-keygen -l printed these); saved
+    /// commands: once.
+    #[test]
+    fn imported_host_keys_and_commands() {
+        use super::{add_imported_commands, trust_imported_host_keys, ImportedCommand};
+        const ED: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHFHPFJKyc0TAuW8iwfcDFdkKSSF3M0FoEA+TVdiplcC";
+        const EC: &str = "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBIAx9mf1yoyLI+BDw7rqCS/oWJpSDPP8QUn4lSUCDxgitF+K6xFpiBNKmTkx4QNWJafLN7RaSiftPASF7kc8314=";
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE known_hosts (id INTEGER PRIMARY KEY AUTOINCREMENT, host TEXT, port INTEGER, fingerprint TEXT, key_type TEXT);
+             CREATE TABLE commands(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, content TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT, scope TEXT, is_secret INTEGER, tags TEXT);
+             INSERT INTO known_hosts (host, port, fingerprint, key_type) VALUES ('known.test', 22, 'ABC', 'ssh-rsa');",
+        )
+        .unwrap();
+        let keys = |v: &[&str]| v.iter().map(|k| k.to_string()).collect::<Vec<_>>();
+        assert_eq!(trust_imported_host_keys(&conn, "web.test", 22, &keys(&[ED, ED, "not a key", EC])).unwrap(), 2);
+        let rows: Vec<(String, String)> = conn
+            .prepare("SELECT fingerprint, key_type FROM known_hosts WHERE host = 'web.test' AND port = 22 ORDER BY key_type")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("MnHkFsa2v2nDs8y+TfQ+y27Ot/rJInWotTKJ0qea2Wo".to_string(), "ecdsa-sha2-nistp256".to_string()),
+                ("jlgPoCGvjzVRsxy0AN7fampdyCIVryDVnux6et87vyg".to_string(), "ssh-ed25519".to_string()),
+            ]
+        );
+        assert_eq!(trust_imported_host_keys(&conn, "web.test", 22, &keys(&[ED])).unwrap(), 0, "on file now");
+        assert_eq!(trust_imported_host_keys(&conn, "known.test", 22, &keys(&[ED])).unwrap(), 0, "another key on file: left alone");
+        assert_eq!(trust_imported_host_keys(&conn, "web.test", 2222, &keys(&[ED])).unwrap(), 1, "another port is another server");
+        assert_eq!(trust_imported_host_keys(&conn, "x.test", 22, &keys(&["ssh-ed25519 AAAA"])).unwrap(), 0);
+
+        let cmd = |t: &str, c: &str| ImportedCommand { title: t.into(), content: c.into(), ..Default::default() };
+        let list = [cmd("disk", "df -h"), cmd("disk", "df -h"), cmd("logs", "journalctl -f"), cmd("empty", "  ")];
+        assert_eq!(add_imported_commands(&conn, &list).unwrap(), 2);
+        assert_eq!(add_imported_commands(&conn, &list).unwrap(), 0, "again: nothing new");
+        let titles: Vec<String> =
+            conn.prepare("SELECT title FROM commands ORDER BY id").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+        assert_eq!(titles, vec!["disk", "logs"]);
+    }
+
+    /// A file of the Library's commands (#456): their tags and secret flag come
+    /// along, and an import that would leave the profile too big to sync adds
+    /// nothing at all.
+    #[test]
+    fn imported_commands_keep_tags_and_stop_before_a_profile_is_too_big_to_sync() {
+        use super::{add_imported_commands, retag_commands, CommandTags, ImportedCommand, MAX_ITEMS_TO_SYNC};
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE commands(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, content TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT, scope TEXT, is_secret INTEGER, tags TEXT);
+             CREATE TABLE sync_tombstones (uuid TEXT PRIMARY KEY, entity_type TEXT NOT NULL, updated_at TEXT NOT NULL);",
+        )
+        .unwrap();
+        let read = || -> Vec<(String, Option<String>, bool)> {
+            conn.prepare("SELECT title, tags, is_secret FROM commands ORDER BY id")
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        let list: Vec<ImportedCommand> = serde_json::from_str(
+            r#"[{"title":"flush","content":"wp cache flush","tags":" WordPress/Plugins , daily,","is_secret":true},
+                {"title":"disk","content":"df -h"}]"#,
+        )
+        .unwrap();
+        assert_eq!(add_imported_commands(&conn, &list).unwrap(), 2);
+        let both = vec![("flush".to_string(), Some("WordPress/Plugins, daily".to_string()), true), ("disk".to_string(), None, false)];
+        assert_eq!(read(), both);
+
+        // Room for one more only: two don't fit, so neither is added.
+        conn.execute_batch(&format!(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {}) INSERT INTO sync_tombstones SELECT i, 'notes', '' FROM n;",
+            MAX_ITEMS_TO_SYNC - 3
+        ))
+        .unwrap();
+        let more = |n: usize| (0..n).map(|i| ImportedCommand { title: format!("m{i}"), content: "x".into(), ..Default::default() }).collect::<Vec<_>>();
+        assert!(add_imported_commands(&conn, &more(2)).unwrap_err().contains("TOO_MANY_TO_SYNC"));
+        assert_eq!(read(), both, "all or none");
+        assert_eq!(add_imported_commands(&conn, &list).unwrap(), 0, "what is there already needs no room");
+        assert_eq!(add_imported_commands(&conn, &more(1)).unwrap(), 1);
+
+        // A folder renamed: the tags of its commands in one go, and only where they change.
+        let retag = |id: i32, tags: &str| CommandTags { id, tags: Some(tags.into()) };
+        assert_eq!(retag_commands(&conn, &[retag(1, "WP/Plugins, daily"), retag(2, "")]).unwrap(), 1);
+        assert_eq!(read()[0].1.as_deref(), Some("WP/Plugins, daily"));
+        assert!(retag_commands(&conn, &[retag(1, "x"), retag(2, &"a".repeat(65))]).is_err());
+        assert_eq!(read()[0].1.as_deref(), Some("WP/Plugins, daily"), "all or none");
+    }
+
+    #[test]
     fn json_arrays_still_import() {
         let hosts = parse_client_import("\n  [ {\"name\": \"box\", \"host\": \"j.example\", \"port\": 2200, \"user\": \"u\"} ]".into()).unwrap();
         assert_eq!((hosts[0].host_alias.as_str(), hosts[0].hostname.as_str(), hosts[0].port), ("box", "j.example", 2200));
@@ -25444,20 +27392,27 @@ pub(crate) fn is_safe_dir_entry_name(name: &str) -> bool {
 /// paths, so a `.`, `..` or empty step means a "name" that was several steps:
 /// `a/../../x` ends in a harmless `x` while the folder part of `local_path`
 /// has picked up `a/../..`, the server's and not the user's.
-fn validate_download_target(local_path: &str, remote_path: &str) -> Result<(), String> {
+///
+/// `save_as`: the caller named the file itself (a script's `get a.txt b.txt`),
+/// so the last component of `local_path` is the user's, not the server's. It
+/// is then the name that must be one this OS can store.
+fn validate_download_target(local_path: &str, remote_path: &str, save_as: bool) -> Result<(), String> {
     let name = remote_path.rsplit('/').next().unwrap_or("");
-    if !is_safe_dir_entry_name(name) {
+    let last = std::path::Path::new(local_path).file_name().and_then(|n| n.to_str());
+    // The name as typed: `file_name` steps over a separator at the end.
+    let typed = local_path.rsplit(|c| c == '/' || (cfg!(windows) && c == '\\')).next();
+    let saved_name = if save_as { typed.filter(|t| Some(*t) == last).unwrap_or("") } else { name };
+    if !is_safe_dir_entry_name(saved_name) {
         return Err(format!(
             "\"{}\" can't be saved here: its name isn't a valid file name on this computer.",
-            name
+            saved_name
         ));
     }
     // A leading `/` is an absolute path, and some servers answer with two.
     if remote_path.trim_start_matches('/').split('/').any(|step| step.is_empty() || step == "." || step == "..") {
         return Err(format!("Refusing a download whose remote path has a \".\", \"..\" or empty step: {}", remote_path));
     }
-    let last = std::path::Path::new(local_path).file_name().and_then(|n| n.to_str());
-    if last != Some(name) {
+    if !save_as && last != Some(name) {
         return Err(format!(
             "Refusing a download destination that doesn't end in the file's name: {}",
             local_path
@@ -25481,6 +27436,34 @@ fn check_download_dir_target(parent: &str, name: &str) -> Result<(), String> {
     }
     guard_local_path(&parent_dir.join(name).to_string_lossy(), true)?;
     Ok(())
+}
+
+/// A folder download under the caller's own name (`save_as`): `local_path`
+/// split into the folder it goes in and its name. The name is the path's last
+/// part as typed (not `..`, not a root) and one this computer can store.
+fn own_folder_target(local_path: &str) -> Result<(String, String), String> {
+    let path = std::path::Path::new(local_path);
+    // The name as typed: `file_name` steps over a separator at the end.
+    let typed = local_path.rsplit(|c| c == '/' || (cfg!(windows) && c == '\\')).next();
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| Some(*n) == typed && is_safe_dir_entry_name(n));
+    let parent = path.parent().and_then(|p| p.to_str()).filter(|p| !p.is_empty());
+    match (parent, name) {
+        (Some(parent), Some(name)) => Ok((parent.to_string(), name.to_string())),
+        _ => Err(format!("\"{}\" can't be made as a folder: give its full path, ending in its name.", local_path)),
+    }
+}
+
+/// The same on the server: `remote_path` is the folder itself, so its last
+/// part has to be a name.
+fn own_remote_folder(remote_path: &str) -> Result<String, String> {
+    let root = remote_path.trim_end_matches('/');
+    match root.rsplit('/').next() {
+        Some(last) if !last.is_empty() && last != "." && last != ".." => Ok(root.to_string()),
+        _ => Err(format!("\"{}\" can't be made as a folder: give its path, ending in its name.", remote_path)),
+    }
 }
 
 /// The note on a finished folder-download card when the walk skipped names
@@ -25619,7 +27602,8 @@ fn guard_mirror_folder(local: &str) -> Result<String, String> {
     if !folder.is_dir() {
         return Err(format!("[MIRROR] The local folder isn't a folder: {local}"));
     }
-    Ok(folder.to_string_lossy().into_owned())
+    // It shows in the mirror's log: without `\\?\` in front where Windows allows.
+    Ok(display_path(&folder))
 }
 
 /// The system folders `check_local_path_policy` refuses, as lowercase paths
@@ -25998,9 +27982,10 @@ async fn local_rename(from: String, to: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn select_local_folder() -> Result<Option<String>, String> {
+async fn select_local_folder(app: tauri::AppHandle) -> Result<Option<String>, String> {
     #[cfg(mobile)]
     {
+        let _ = app;
         return Err("Folder picker not available on a phone or tablet.".into());
     }
     #[cfg(desktop)]
@@ -26009,6 +27994,9 @@ async fn select_local_folder() -> Result<Option<String>, String> {
             .set_title("Choose Local Directory")
             .pick_folder()
             .await;
+        if let Some(p) = &folder {
+            folder_access::remember(&app, p.path());
+        }
         Ok(folder.map(|p| p.path().to_string_lossy().to_string()))
     }
 }
@@ -26141,6 +28129,35 @@ mod local_browse_tests {
         }
         let dir = std::env::temp_dir().to_string_lossy().to_string();
         assert!(check_download_dir_target(&dir, "submarine-no-such-folder").is_ok());
+    }
+
+    #[test]
+    fn a_folder_saved_under_its_own_name_ends_in_that_name() {
+        let tmp = std::env::temp_dir();
+        let inside = tmp.join("copy");
+        let parent = inside.parent().unwrap().to_string_lossy().to_string();
+        assert_eq!(own_folder_target(&inside.to_string_lossy()).unwrap(), (parent, "copy".to_string()));
+        let mut bad = vec![
+            format!("{}/..", tmp.display()),
+            format!("{}/.", tmp.display()),
+            format!("{}/", tmp.display()),
+            "/".to_string(),
+            String::new(),
+        ];
+        if cfg!(windows) {
+            bad.extend([r"C:\".to_string(), "C:".to_string(), format!(r"{}\nul", tmp.display()), format!(r"{}\a:b", tmp.display())]);
+        }
+        for path in bad {
+            assert!(own_folder_target(&path).is_err(), "{path:?}");
+        }
+        // Relative: refused where it's checked, as a parent that isn't a full path.
+        let (parent, name) = own_folder_target("relative/copy").unwrap();
+        assert!(check_download_dir_target(&parent, &name).is_err());
+
+        assert_eq!(own_remote_folder("/srv/copy/").unwrap(), "/srv/copy");
+        for path in ["/", "", "/srv/..", "/srv/.", "//"] {
+            assert!(own_remote_folder(path).is_err(), "{path:?}");
+        }
     }
 
     #[test]
@@ -26340,7 +28357,7 @@ fn resolve_node_auth_for_monitor(
                s.password, c.password,
                s.key_id,   c.key_id,
                s.auth_type, c.auth_type as cred_auth_type,
-               s.proxy_type, s.proxy_host, s.proxy_port, s.protocol
+               s.proxy_type, s.proxy_host, s.proxy_port, s.protocol, s.jump_host_id
         FROM servers s
         LEFT JOIN credentials c ON s.credential_id = c.id
         WHERE s.id = ?1
@@ -26364,6 +28381,11 @@ fn resolve_node_auth_for_monitor(
     // An RDP server has no shell to read numbers from (issue #3).
     if row.get::<_, Option<String>>(13).ok().flatten().as_deref() == Some("rdp") {
         return Err("an RDP server can't be monitored".into());
+    }
+    // The poller dials the server itself; one behind a jump host would be
+    // reached around it, or not at all.
+    if row.get::<_, Option<i64>>(14).ok().flatten().is_some() {
+        return Err("a server reached through a jump host can't be monitored yet".into());
     }
 
     let (username, password, key_id) = if auth_type == "vault" {
@@ -26406,6 +28428,8 @@ fn resolve_node_auth_for_monitor(
         proxy_type,
         proxy_host: proxy_host.filter(|s| !s.is_empty()),
         proxy_port: proxy_port.map(|p| p as u16),
+        via_agent: auth_type == "agent",
+        card: server_card_choice(conn, node_id),
     })
 }
 
@@ -26471,6 +28495,12 @@ struct MonitorRow {
     connected: bool,
     last_error: Option<String>,
     last_sample_ts: Option<u64>,
+    /// The live failure streak. `outage_since_ms` (its first failure) is
+    /// there once the streak reaches the outage threshold, as the outage
+    /// event fires: the card's "outage" chip and "Offline 3m" strip. A failed
+    /// poll before that shows as an error only.
+    consecutive_failures: u32,
+    outage_since_ms: Option<u64>,
 }
 
 fn load_settings_from_db(conn: &rusqlite::Connection) -> monitor::MonitorSettings {
@@ -26543,6 +28573,7 @@ async fn monitor_set_settings(
 async fn monitor_list(
     db_state: tauri::State<'_, DbState>,
     map: tauri::State<'_, MonitorMap>,
+    settings: tauri::State<'_, SharedSettings>,
 ) -> Result<Vec<MonitorRow>, String> {
     // Pull DB rows first so we always include configured-but-paused entries
     // even if they have no live MonitorEntry yet.
@@ -26591,6 +28622,7 @@ async fn monitor_list(
     let live_by_id: std::collections::HashMap<i32, monitor::MonitorInfo> =
         live.into_iter().map(|m| (m.node_id, m)).collect();
 
+    let threshold = settings.lock().await.outage_threshold;
     Ok(configs.into_iter().map(|(node_id, name, host, port, metrics, customs, paused)| {
         let live = live_by_id.get(&node_id);
         MonitorRow {
@@ -26603,6 +28635,8 @@ async fn monitor_list(
             connected: live.map(|l| l.connected).unwrap_or(false),
             last_error: live.and_then(|l| l.last_error.clone()),
             last_sample_ts: live.and_then(|l| l.last_sample_ts),
+            consecutive_failures: live.map(|l| l.consecutive_failures).unwrap_or(0),
+            outage_since_ms: live.filter(|l| l.consecutive_failures >= threshold).and_then(|l| l.outage_since_ms),
         }
     }).collect())
 }
@@ -26700,36 +28734,32 @@ async fn monitor_resume(
     if let Some(on) = use_ssh_agent {
         monitor::set_use_agent(on);
     }
-    let (auth, metrics, customs, name) = {
+    {
         let guard = db_state.conn.lock().map_err(|_| "lock")?;
         let conn = guard.as_ref().ok_or("db not ready")?;
         let (metrics, customs, _) = load_monitor_config(conn, node_id)
             .ok_or_else(|| format!("Node {} is not in the monitor list", node_id))?;
         upsert_monitor_config(conn, node_id, &metrics, &customs, false)?;
+    }
+    save_vault_internal(&db_state)?;
+    // Always a new poller: a paused one keeps the login it was started with,
+    // and the server may have been edited since.
+    restart_monitor(app, &db_state, map.inner(), settings.inner(), node_id).await
+}
+
+/// Starts `node_id`'s poller again with what the vault holds now. A poller
+/// keeps the login it was started with, so an edited server needs a new one.
+async fn restart_monitor(app: tauri::AppHandle, db_state: &DbState, map: &MonitorMap, settings: &SharedSettings, node_id: i32) -> Result<(), String> {
+    let (auth, metrics, customs, name) = {
+        let guard = db_state.conn.lock().map_err(|_| "lock")?;
+        let conn = guard.as_ref().ok_or("db not ready")?;
+        let (metrics, customs, _) = load_monitor_config(conn, node_id).unwrap_or((default_metrics(), vec![], false));
         let name = fetch_node_name(conn, node_id);
         // Commands held for this device's OK don't run (see approvals.rs).
         let customs = approvals::without_held_metrics(conn, approvals::server_uuid(conn, node_id as i64).as_deref(), customs);
         (resolve_node_auth_for_monitor(conn, node_id)?, metrics, customs, name)
     };
-    save_vault_internal(&db_state)?;
-
-    // If a poller already exists, just hot-flip paused; otherwise spawn one.
-    if monitor::set_paused(map.inner().clone(), node_id, false).await.is_err() {
-        let db_arc = std::sync::Arc::clone(&db_state.conn);
-        let settings_arc: SharedSettings = (*settings.inner()).clone();
-        monitor::start_monitor(
-            app,
-            map.inner().clone(),
-            db_arc,
-            settings_arc,
-            node_id,
-            name,
-            auth,
-            metrics,
-            customs,
-            false,
-        ).await;
-    }
+    monitor::start_monitor(app, map.clone(), std::sync::Arc::clone(&db_state.conn), settings.clone(), node_id, name, auth, metrics, customs, false).await;
     Ok(())
 }
 
@@ -26791,43 +28821,34 @@ async fn monitor_resume_all(
     };
     save_vault_internal(&db_state)?;
 
-    // Start (or hot-resume) each one.
+    // A new poller for each paused or missing one (a paused one keeps the
+    // login it was started with); running ones go on as they are.
+    let running: std::collections::HashSet<i32> =
+        monitor::list(map.inner().clone()).await.into_iter().filter(|m| !m.paused).map(|m| m.node_id).collect();
+    // One that can't start (say it now goes through a jump host) doesn't
+    // keep the rest from starting; its error is the answer.
+    let mut first_error = None;
     for node_id in node_ids {
-        if monitor::set_paused(map.inner().clone(), node_id, false).await.is_err() {
-            let (auth, metrics, customs, name) = {
-                let guard = db_state.conn.lock().map_err(|_| "lock")?;
-                let conn = guard.as_ref().ok_or("db not ready")?;
-                let (metrics, customs, _) = load_monitor_config(conn, node_id)
-                    .unwrap_or((default_metrics(), vec![], false));
-                let name = fetch_node_name(conn, node_id);
-                // Commands held for this device's OK don't run (see approvals.rs).
-                let customs = approvals::without_held_metrics(conn, approvals::server_uuid(conn, node_id as i64).as_deref(), customs);
-                (resolve_node_auth_for_monitor(conn, node_id)?, metrics, customs, name)
-            };
-            let db_arc = std::sync::Arc::clone(&db_state.conn);
-            let settings_arc: SharedSettings = (*settings.inner()).clone();
-            monitor::start_monitor(
-                app.clone(),
-                map.inner().clone(),
-                db_arc,
-                settings_arc,
-                node_id,
-                name,
-                auth,
-                metrics,
-                customs,
-                false,
-            ).await;
+        if !running.contains(&node_id) {
+            if let Err(e) = restart_monitor(app.clone(), &db_state, map.inner(), settings.inner(), node_id).await {
+                first_error.get_or_insert(e);
+            }
         }
     }
-    Ok(())
+    first_error.map_or(Ok(()), Err)
 }
 
-/// The clipboard's text, for a paste. The Linux and Android frontends ask;
-/// the others read it in the page.
+/// The clipboard's text, for a paste. The Windows, Linux and Android
+/// frontends ask; macOS and iOS read it in the page (WebKit shows its own
+/// Paste button for each read).
 ///
 /// Android's WebView refuses the page's `navigator.clipboard` altogether, so
 /// there the app's own Android plugin reads the system clipboard.
+///
+/// WebView2 on Windows asks the user to allow or block the page's
+/// `navigator.clipboard.readText()`, and after a Block every right-click
+/// paste (and the RDP and VNC tabs' paste) said "Clipboard read denied". So
+/// on Windows the page asks here and the clipboard is read directly.
 ///
 /// WebKitGTK refuses the page's `navigator.clipboard.readText()` (#89). And
 /// where the webview reads the clipboard itself (a keyboard paste, or the
@@ -26837,6 +28858,11 @@ async fn monitor_resume_all(
 /// gives an empty string.
 #[tauri::command]
 async fn clipboard_read_text(app: tauri::AppHandle) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        let _ = app;
+        file_clipboard::read_text().await
+    }
     #[cfg(target_os = "linux")]
     {
         let (tx, rx) = tokio::sync::oneshot::channel::<Option<String>>();
@@ -26856,16 +28882,18 @@ async fn clipboard_read_text(app: tauri::AppHandle) -> Result<String, String> {
     {
         android_bridge::clipboard_read(&app).await
     }
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
     {
         let _ = app;
-        Err("Reading the clipboard here is only for Linux and Android.".to_string())
+        Err("Reading the clipboard here is only for Windows, Linux and Android.".to_string())
     }
 }
 
 /// Text onto the clipboard, for a copy on Android: its WebView refuses the
 /// page's `navigator.clipboard`, so the app's own Android plugin writes the
-/// system clipboard. The other platforms copy in the page.
+/// system clipboard. The other platforms copy in the page, but for text a
+/// program on the server copied (OSC 52): no click or key comes with it, and
+/// WebKit lets the page write only after one.
 #[tauri::command]
 async fn clipboard_write_text(app: tauri::AppHandle, text: String) -> Result<(), String> {
     #[cfg(target_os = "android")]
@@ -26874,8 +28902,7 @@ async fn clipboard_write_text(app: tauri::AppHandle, text: String) -> Result<(),
     }
     #[cfg(not(target_os = "android"))]
     {
-        let _ = (app, text);
-        Err("Writing the clipboard here is only for Android.".to_string())
+        file_clipboard::write_text(&app, text).await
     }
 }
 
@@ -27043,9 +29070,11 @@ pub fn run() {
     // it intercepts window events; no JS-facing commands to lock down.
     // Mobile builds skip this entirely: Android and iOS decide window
     // geometry, not us, and the plugin's crate isn't compiled for them.
+    // Only the main window's: one a tab moved into opens where it's put.
     #[cfg(desktop)]
     let builder = {
-        let window_state = tauri_plugin_window_state::Builder::default();
+        let window_state = tauri_plugin_window_state::Builder::default()
+            .with_filter(|label| label == detach::MAIN);
 
         // On macOS, native window decorations are controlled by the app config,
         // not by a previously saved window state.
@@ -27071,8 +29100,10 @@ pub fn run() {
         .manage(SshState::new())
         .manage(rdp::RdpSessions::default())
         .manage(telnet::Pending::default())
+        .manage(serial::Open::default())
         .manage(vnc_client::VncClients::default())
         .manage(screen_flow::ScreenFlows::default())
+        .manage(detach::Detach::default())
         .manage(RdpClients::default())
         // Docker live-log stream registry — keyed by frontend-issued stream id,
         // values are tokio AbortHandles so the user can stop tailing on demand.
@@ -27099,6 +29130,8 @@ pub fn run() {
             keep_app_data_out_of_backups(app.handle());
             let cloud_state = cloud::CloudState::new(&app.handle());
             app.manage(cloud_state);
+            // The Mac App Store build: the folders the user picked before.
+            folder_access::restore(app.handle());
             // The agent gateway: off unless this device's settings say on.
             #[cfg(desktop)]
             gateway::hub::setup(app.handle());
@@ -27116,9 +29149,16 @@ pub fn run() {
             if payload.event() != tauri::webview::PageLoadEvent::Started {
                 return;
             }
+            // A window a tab moved into: its own (detach.rs).
+            if webview.label() != detach::MAIN {
+                detach::page_loading(webview);
+                return;
+            }
+            let app = webview.app_handle().clone();
+            // The tabs in windows of their own go with the rest.
+            detach::close_all(&app);
             // Taken here, before the new page can ask to open anything. If
             // it's taken already, a teardown is running and sees to it all.
-            let app = webview.app_handle().clone();
             let closing = std::sync::Arc::clone(&app.state::<DbState>().closing);
             if let Ok(closing) = closing.try_lock_owned() {
                 tauri::async_runtime::spawn(close_after_reload(app, closing));
@@ -27127,7 +29167,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             ai::ai_store_notice, ai::ai_providers_list, ai::ai_provider_save, ai::ai_provider_delete,
             ai::ai_consent, ai::ai_consent_withdraw, ai::ai_provider_test, ai::ai_models, ai::ai_effort_levels,
-            ai::ai_chats_list, ai::ai_chat_create, ai::ai_chat_load, ai::ai_chat_settings, ai::ai_chat_rename,
+            ai::ai_chats_list, ai::ai_chat_create, ai::ai_chat_servers, ai::ai_chat_workspace, ai::ai_chat_load, ai::ai_chat_settings, ai::ai_chat_rename,
             ai::ai_chat_delete, ai::ai_chats_delete_all, ai::ai_send, ai::ai_retry, ai::ai_stop, ai::ai_stop_session,
             ai::ai_last_chat, ai::ai_decide, ai::ai_level_get, ai::ai_level_set, ai::ai_always_list,
             ai::ai_always_remove, ai::ai_activity, ai::ai_terminal_replay, ai::ai_undo,
@@ -27151,21 +29191,27 @@ pub fn run() {
             accept_share, import_shared_profile, restore_personal_profile, share_set_role, share_revoke, share_leave, share_delete,
             profile_share_status, stop_sharing, profile_sync_stats, share_key_state, accept_share_key, share_replace_key, held_deletions_list, resolve_held_deletions, cloud_resume_profile, profile_copies, restore_profile_copy, folder_copy_status, folder_copy_choose, folder_copy_stop, folder_copy_now,
             set_editor_label,
-            add_server, save_quick_connect_node, edit_server, delete_server, add_mirror_to_server, get_servers, allow_held, get_ssh_keys, set_server_color, set_folder_color, set_server_notes, set_server_run_on_connect, set_server_auto_open, set_server_jump_host, set_server_protocol, reorder_servers, clone_server, reveal_server_password, reveal_credential_password, reveal_ssh_key,
+            add_server, save_quick_connect_node, edit_server, delete_server, add_mirror_to_server, get_servers, allow_held, get_ssh_keys, set_server_color, set_folder_color, set_server_notes, set_server_run_on_connect, set_server_auto_open, set_server_serial, set_server_start_dir, set_server_jump_host, set_server_protocol, network_cards, get_server_network_card, set_server_network_card, reorder_servers, clone_server, reveal_server_password, reveal_credential_password, reveal_ssh_key,
             get_credentials, generate_ssh_key,
             add_folder, rename_folder, delete_folder, get_folders, move_folder, move_server_to_folder,
             add_command, edit_command, set_command_scope, set_command_secret_tags, delete_command, get_commands,
             cmd_history_add, cmd_history_list, cmd_history_clear,
             add_note, edit_note, delete_note, get_notes,
+            add_script, edit_script, delete_script, get_scripts, allow_script,
             mirror_dry_run, start_mirror, stop_mirror, list_mirrors, pick_local_directory,
             shell_sync_probe, shell_sync_preview, shell_sync_push,
             add_credential, edit_credential, delete_credential,
             add_ssh_key, edit_ssh_key, delete_ssh_key,
-            pick_ssh_key_file, read_ssh_key_file, import_ssh_key_file,
+            pick_ssh_key_file, read_ssh_key_file, import_ssh_key_file, import_ssh_key_text, ensure_folder_path,
+            import_host_keys, import_commands, set_commands_tags, save_commands_file,
             initiate_connection, verify_fingerprint_response, submit_kbi_response, kbi_save_choice, disconnect_session, set_use_ssh_config, set_use_ssh_agent,
-            initiate_rdp, rdp_open_again, rdp_builtin_open, rdp_builtin_input, rdp_builtin_paste, rdp_builtin_paste_files, rdp_builtin_fetch_files, rdp_builtin_stop_files, rdp_builtin_files_mark,
+            initiate_rdp, rdp_open_again, rdp_builtin_open, rdp_builtin_input, rdp_builtin_paste, rdp_builtin_paste_key, rdp_builtin_paste_files, rdp_builtin_fetch_files, rdp_builtin_stop_files, rdp_builtin_files_mark,
             rdp_builtin_files_to_clipboard, rdp_builtin_resize, rdp_builtin_shown, rdp_builtin_close, rdp_share_drives,
-            telnet_connect, telnet_open_terminal, ftp_connect, vnc_open, vnc_input, vnc_resize, vnc_paste, vnc_shown, screen_ack,
+            telnet_connect, telnet_open_terminal, local_shells, local_open_terminal, local_wsl_home, serial_ports, serial_connect, serial_send_break, ftp_connect, vnc_open, vnc_input, vnc_resize, vnc_paste, vnc_shown, screen_ack,
+            screen_park, screen_reattach, detach_session_alive,
+            detach::detach_open, detach::detach_take, detach::detach_give, detach::detach_return, detach::detach_take_back,
+            detach::detach_backs, detach::detach_focus, detach::detach_close, detach::detach_pointer_over,
+            detach::terminal_hold, detach::terminal_release,
             start_tunnel, stop_tunnel, list_tunnels, restart_session_tunnels, persist_session_tunnels,
             list_tunnel_rules, remove_tunnel_rule, rename_tunnel_rule,
             open_terminal, session_log_default_folder, local_shell, write_terminal_data, type_saved_password, terminal_drawn, resize_terminal, close_terminal,
@@ -27194,6 +29240,7 @@ pub fn run() {
             parse_ssh_config,
             parse_client_import,
             read_filezilla_sites,
+            read_termius_hosts,
             sftp_list_dir, sftp_create_dir, sftp_remove_file, sftp_remove_dir,
             sftp_rename, sftp_set_permissions, sftp_set_owner, sftp_stat,
             sftp_download_file, sftp_download_dir, sftp_upload_file, sftp_upload_dir, sftp_cancel_transfer, sftp_batch_limits, sftp_open_remote_file,
@@ -27230,6 +29277,12 @@ pub fn run() {
             if let tauri::RunEvent::WindowEvent { event: window_event @ (tauri::WindowEvent::Suspended | tauri::WindowEvent::Resumed), .. } = &event {
                 use tauri::Emitter;
                 let _ = _app.emit("app-shown", matches!(window_event, tauri::WindowEvent::Resumed));
+            }
+            // A window closed: the main one takes the app with it, one a tab
+            // moved into may have lost it (detach.rs).
+            #[cfg(desktop)]
+            if let tauri::RunEvent::WindowEvent { label, event: tauri::WindowEvent::Destroyed, .. } = &event {
+                detach::destroyed(_app, label);
             }
             if let tauri::RunEvent::Exit = event {
                 // What is only in memory goes to the vault: the commands typed
@@ -27419,40 +29472,56 @@ mod tests {
         let sep = if cfg!(windows) { "\\" } else { "/" };
         let dest = |name: &str| format!("{}{}{}", dir, sep, name);
 
-        assert!(validate_download_target(&dest("report.txt"), "/srv/report.txt").is_ok());
-        assert!(validate_download_target(&dest(".bashrc"), "/home/x/.bashrc").is_ok());
+        assert!(validate_download_target(&dest("report.txt"), "/srv/report.txt", false).is_ok());
+        assert!(validate_download_target(&dest(".bashrc"), "/home/x/.bashrc", false).is_ok());
         // A `..` the user typed in their own folder is fine; only the name is
         // the server's.
         let typed = format!("{}{}..{}Desktop{}report.txt", dir, sep, sep, sep);
-        assert!(validate_download_target(&typed, "/srv/report.txt").is_ok());
+        assert!(validate_download_target(&typed, "/srv/report.txt", false).is_ok());
 
         // The destination must end in exactly the remote file's name.
-        assert!(validate_download_target(&dest("other.txt"), "/srv/report.txt").is_err());
+        assert!(validate_download_target(&dest("other.txt"), "/srv/report.txt", false).is_err());
         // No name at all, or `..` as the name.
-        assert!(validate_download_target(&dest(""), "/srv/").is_err());
-        assert!(validate_download_target(&dest(".."), "/srv/..").is_err());
+        assert!(validate_download_target(&dest(""), "/srv/", false).is_err());
+        assert!(validate_download_target(&dest(".."), "/srv/..", false).is_err());
 
         // A "name" of several steps from a hostile listing: the last step
         // alone looks fine, and the local path climbs out of the folder.
         for name in ["../x", "/../x", "a/../../x", "../../.ssh/config", "./x", "a/./x", "a//x"] {
             let remote = format!("/srv/{}", name);
-            assert!(validate_download_target(&dest(name), &remote).is_err(), "{name}");
+            assert!(validate_download_target(&dest(name), &remote, false).is_err(), "{name}");
         }
         // Clean paths from any corner of a server.
-        assert!(validate_download_target(&dest("x"), "/x").is_ok());
-        assert!(validate_download_target(&dest("x"), "//srv/x").is_ok());
-        assert!(validate_download_target(&dest("x"), "/C:/Users/me/x").is_ok());
-        assert!(validate_download_target(&dest("x"), "/srv/..a/a../.b/x").is_ok());
+        assert!(validate_download_target(&dest("x"), "/x", false).is_ok());
+        assert!(validate_download_target(&dest("x"), "//srv/x", false).is_ok());
+        assert!(validate_download_target(&dest("x"), "/C:/Users/me/x", false).is_ok());
+        assert!(validate_download_target(&dest("x"), "/srv/..a/a../.b/x", false).is_ok());
 
         // A name that climbs out on Windows is refused there; on POSIX it's
         // one literal (odd) file name that stays in the folder.
         let climb = "..\\..\\Startup\\x.bat";
         assert_eq!(
-            validate_download_target(&dest(climb), &format!("/srv/{}", climb)).is_ok(),
+            validate_download_target(&dest(climb), &format!("/srv/{}", climb), false).is_ok(),
             !cfg!(windows)
         );
         #[cfg(windows)]
-        assert!(validate_download_target(&dest("a:b"), "/srv/a:b").is_err());
+        assert!(validate_download_target(&dest("a:b"), "/srv/a:b", false).is_err());
+
+        // Saved under the caller's own name (a script's `get a b`): that
+        // name has to be a plain one, the server's doesn't matter.
+        assert!(validate_download_target(&dest("copy.txt"), "/srv/report.txt", true).is_ok());
+        #[cfg(windows)]
+        assert!(validate_download_target(&dest("a.txt"), "/srv/a:b", true).is_ok());
+        for bad in ["", "..", "nul.txt", "trailing."] {
+            if bad == "nul.txt" || bad == "trailing." {
+                assert_eq!(validate_download_target(&dest(bad), "/srv/report.txt", true).is_ok(), !cfg!(windows), "{bad}");
+            } else {
+                assert!(validate_download_target(&dest(bad), "/srv/report.txt", true).is_err(), "{bad}");
+            }
+        }
+        // The remote path is still checked step by step.
+        assert!(validate_download_target(&dest("x"), "/srv/a/../../x", true).is_err());
+        assert!(validate_download_target(&dest("x"), "/srv/", true).is_err());
     }
 
     // A server that lists only folders grows the list of folders to visit, not

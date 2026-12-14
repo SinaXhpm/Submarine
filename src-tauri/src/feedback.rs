@@ -160,8 +160,8 @@ pub async fn send_feedback(app: tauri::AppHandle, input: FeedbackInput) -> Resul
     let url = endpoint();
     let (config, _) = cloud_config::load(&app);
     // A saved proxy that can't be used falls back to the system's, as sync does.
-    let http = cloud_config::build_client(&url, &config.proxy, TIMEOUT)
-        .or_else(|_| cloud_config::build_client(&url, &ProxyConfig::default(), TIMEOUT))?;
+    let http = cloud_config::build_client(&url, &config.proxy, TIMEOUT, "")
+        .or_else(|_| cloud_config::build_client(&url, &ProxyConfig::default(), TIMEOUT, ""))?;
     let res = match http
         .post(&url)
         .header(USER_AGENT, "submarine-app")

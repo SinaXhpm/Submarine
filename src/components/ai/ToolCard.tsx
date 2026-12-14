@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Check, ChevronDown, Copy, FileEdit, FileText, Folder, ShieldAlert, Square, TerminalSquare, Trash2, Undo2, X, Pencil } from "lucide-react";
+import { Check, ChevronDown, Copy, Download, FileEdit, FileText, Folder, ShieldAlert, Square, TerminalSquare, Trash2, Undo2, Upload, X, Pencil } from "lucide-react";
 import { ExactSegments, ExactText, HiddenWarnings } from "./ExactText";
 import { LineDiff } from "./LineDiff";
 import { inspect, segments } from "../../util/hiddenChars";
@@ -29,6 +29,8 @@ export interface LiveCall {
   started: number | null;
   /** The final record, once it is answered. */
   record: CallRecord | null;
+  /** In a chat with several servers: the server it is for (its uuid). */
+  server: string | null;
 }
 
 /** What the page keeps of a running command's output. */
@@ -49,6 +51,7 @@ export const fromRecord = (r: CallRecord): LiveCall => ({
   err: r.err ?? "",
   started: null,
   record: r,
+  server: r.server ?? null,
 });
 
 const HOW: Record<string, string> = {
@@ -92,14 +95,41 @@ interface Props {
   onUndo?: (actionId: number, path: string) => void;
   /** This change was undone: it can't be undone again. */
   undone?: boolean;
+  /** In a chat with several servers: the name of the server it is for. */
+  serverName?: string | null;
 }
 
-export const ToolCard = ({ call, live, canAlways, onDecide, onStop, onUndo, undone }: Props) => {
+/** Which server a call is for, in a chat with several. */
+const ServerMark = ({ name }: { name: string }) => (
+  <span title={`On ${name}`} className="shrink-0 max-w-[10rem] truncate text-[10.5px] px-1.5 py-0.5 rounded-full border border-sky-500/30 bg-sky-500/10 text-sky-200" dir="auto">
+    {name}
+  </span>
+);
+
+/** What each tool's card is called. */
+const LABELS: Record<string, string> = {
+  list_directory: "List folder",
+  read_file: "Read file",
+  write_file: "Write file",
+  edit_file: "Edit file",
+  workspace_list: "List workspace folder",
+  workspace_read: "Read workspace file",
+  workspace_write: "Write workspace file",
+  copy_to_workspace: "Copy to workspace",
+  copy_from_workspace: "Copy to server",
+};
+
+export const ToolCard = ({ call, live, canAlways, onDecide, onStop, onUndo, undone, serverName }: Props) => {
   const waiting = live && call.needs === "approval" && !call.how && !call.record;
   const running = live && !!call.how && !call.record;
   const r = call.record;
   const isCommand = call.tool === "run_command";
-  const isChange = call.tool === "write_file" || call.tool === "edit_file";
+  const isChange = call.tool === "write_file" || call.tool === "edit_file" || call.tool === "workspace_write";
+  // A copy between the workspace folder on this computer and the server.
+  const isCopy = call.tool === "copy_to_workspace" || call.tool === "copy_from_workspace";
+  const from = isCopy ? str(call.input.from) : "";
+  // A copy's progress: the last line it sent, "120 MiB of 300 MiB".
+  const progress = isCopy ? call.out.trimEnd().split("\n").pop() ?? "" : "";
   const command = str(call.input.command);
   // The path as the server resolved it, once known; else the one asked for.
   const path = call.path || str(call.input.path);
@@ -132,8 +162,8 @@ export const ToolCard = ({ call, live, canAlways, onDecide, onStop, onUndo, undo
 
   // delete_file is an agent's (the gateway), never the assistant's.
   const isDelete = call.tool === "delete_file";
-  const Icon = isCommand ? TerminalSquare : call.tool === "list_directory" ? Folder : isChange ? FileEdit : isDelete ? Trash2 : FileText;
-  const label = isCommand ? "Command" : call.tool === "list_directory" ? "List folder" : call.tool === "read_file" ? "Read file" : call.tool === "write_file" ? "Write file" : call.tool === "edit_file" ? "Edit file" : isDelete ? "Delete file" : call.tool;
+  const Icon = isCommand ? TerminalSquare : call.tool === "list_directory" || call.tool === "workspace_list" ? Folder : isChange ? FileEdit : isDelete ? Trash2 : call.tool === "copy_to_workspace" ? Download : call.tool === "copy_from_workspace" ? Upload : FileText;
+  const label = isCommand ? "Command" : LABELS[call.tool] ?? (isDelete ? "Delete file" : call.tool);
   const red = !!call.red && (waiting || mode === "again");
   const border = red ? "border-rose-500/50" : waiting ? "border-amber-500/40" : "border-white/10";
   const output = stripAnsi(call.out + (call.err ? (call.out && !call.out.endsWith("\n") ? "\n" : "") + call.err : ""));
@@ -144,11 +174,12 @@ export const ToolCard = ({ call, live, canAlways, onDecide, onStop, onUndo, undo
 
   // A read or a listing that ran by itself is one line; it opens to show
   // exactly what was sent to the assistant.
-  if (!isCommand && !isChange && !waiting && r) {
+  if (!isCommand && !isChange && !isCopy && !waiting && r) {
     return (
       <div className="rounded-lg border border-white/5 bg-white/[0.02] text-[12px]">
         <button type="button" onClick={() => setOpen((o) => !o)} className="w-full flex items-center gap-2 px-2.5 py-3 sm:py-1.5 text-left text-zinc-400 hover:text-zinc-200">
           <Icon size={13} className="shrink-0" />
+          {serverName && <ServerMark name={serverName} />}
           <span className="truncate font-mono text-[11.5px]" dir="ltr"><ExactSegments segs={segments(r.summary || path)} /></span>
           {stateText && <span className="text-rose-300 shrink-0">· {stateText}</span>}
           <ChevronDown size={12} className={`ml-auto shrink-0 transition-transform ${open ? "" : "-rotate-90"}`} />
@@ -166,6 +197,7 @@ export const ToolCard = ({ call, live, canAlways, onDecide, onStop, onUndo, undo
       <div className="flex items-center gap-2 px-3 py-2 border-b border-white/5">
         <Icon size={14} className={red ? "text-rose-300" : "text-zinc-400"} />
         <span className="font-semibold text-zinc-200">{label}</span>
+        {serverName && <ServerMark name={serverName} />}
         {call.how && <span className="text-[10.5px] px-1.5 py-0.5 rounded bg-white/5 text-zinc-400">{HOW[call.how] ?? call.how}</span>}
         {stateText && <span className="text-[10.5px] px-1.5 py-0.5 rounded bg-rose-500/10 text-rose-300">{stateText}</span>}
         {isCommand && <span className="ml-auto text-[10.5px] text-zinc-500">timeout {Number(call.input.timeout_seconds ?? 60)} s</span>}
@@ -179,6 +211,14 @@ export const ToolCard = ({ call, live, canAlways, onDecide, onStop, onUndo, undo
             <ExactText text={call.command} maxHeight={COMMAND_BOX} />
           </div>
         )}
+        {isCopy && from && (
+          <div className="text-[11px] text-zinc-500">
+            {call.tool === "copy_to_workspace" ? "From the server:" : "From the workspace:"}{" "}
+            <span className="font-mono text-zinc-300 break-all" dir="ltr"><ExactSegments segs={segments(from)} /></span>
+            <HiddenWarnings found={inspect(from)} what="path" />
+          </div>
+        )}
+        {isCopy && path && <div className="text-[11px] text-zinc-500">{call.tool === "copy_to_workspace" ? "To the workspace:" : "To the server:"}</div>}
         {!isCommand && path && (
           <div>
             <div className="font-mono text-[11.5px] text-zinc-300 whitespace-pre-wrap break-all" dir="ltr"><ExactSegments segs={segments(path)} /></div>
@@ -205,7 +245,7 @@ export const ToolCard = ({ call, live, canAlways, onDecide, onStop, onUndo, undo
               <div className="flex flex-wrap gap-2">
                 <button type="button" disabled={busy} onClick={() => (call.red ? setMode("again") : void decide({ decision: "allow", always: false }))}
                   className={`h-10 sm:h-8 px-3 rounded-lg text-[12px] font-semibold border flex items-center gap-1.5 ${call.red ? "border-rose-500/40 text-rose-200 hover:bg-rose-500/10" : "border-primary/40 text-primary hover:bg-primary/10"}`}>
-                  <Check size={12} /> {isChange ? "Apply" : isCommand ? "Run" : isDelete ? "Delete" : "Allow"}
+                  <Check size={12} /> {isChange ? "Apply" : isCopy ? "Copy" : isCommand ? "Run" : isDelete ? "Delete" : "Allow"}
                 </button>
                 {isCommand && (
                   <button type="button" disabled={busy} onClick={() => { setEdited(command); setMode("edit"); }} className="h-10 sm:h-8 px-3 rounded-lg text-[12px] font-semibold border border-white/10 text-zinc-300 hover:bg-white/5 flex items-center gap-1.5">
@@ -264,7 +304,7 @@ export const ToolCard = ({ call, live, canAlways, onDecide, onStop, onUndo, undo
 
         {running && (
           <div className="flex items-center gap-2 text-[11.5px] text-zinc-400">
-            <span>Running · {call.started ? Math.floor((now - call.started) / 1000) : 0} s</span>
+            <span>Running · {call.started ? Math.floor((now - call.started) / 1000) : 0} s{isCopy && progress ? ` · ${progress}` : ""}</span>
             {onStop && (
               <button type="button" onClick={onStop} className="ml-auto h-10 sm:h-8 px-2.5 rounded-lg text-[11.5px] font-semibold border border-rose-500/40 text-rose-300 hover:bg-rose-500/10 flex items-center gap-1">
                 <Square size={10} fill="currentColor" /> Stop
@@ -273,7 +313,7 @@ export const ToolCard = ({ call, live, canAlways, onDecide, onStop, onUndo, undo
           </div>
         )}
 
-        {(output || (isCommand && r)) && (
+        {!isCopy && (output || (isCommand && r)) && (
           <div className="space-y-1">
             {r && <div className={`text-[11.5px] ${r.state === "done" && (r.exit ?? 0) === 0 ? "text-zinc-400" : "text-amber-300/90"}`} dir="ltr">{r.summary}</div>}
             {output && (
@@ -294,11 +334,11 @@ export const ToolCard = ({ call, live, canAlways, onDecide, onStop, onUndo, undo
           </div>
         )}
 
-        {r && !isCommand && (r.state !== "done" || isChange) && (
+        {r && !isCommand && (r.state !== "done" || isChange || isCopy) && (
           <div className={`text-[11.5px] ${r.state === "done" ? "text-zinc-400" : "text-rose-300"}`} dir="ltr"><ExactSegments segs={segments(r.summary)} /></div>
         )}
         {/* A write that failed part-way may have changed the file too: its log entry keeps what was there before. */}
-        {r && isChange && r.action_id != null && onUndo && (undone ? (
+        {r && (isChange || isCopy) && r.action_id != null && onUndo && (undone ? (
           <div className="text-[11px] text-zinc-500 flex items-center gap-1.5"><Undo2 size={11} /> Undone</div>
         ) : (
           <button type="button" onClick={() => onUndo(r.action_id as number, path)} className="h-10 sm:h-8 px-2.5 rounded-lg text-[11.5px] font-semibold border border-white/10 text-zinc-300 hover:bg-white/5 flex items-center gap-1.5">

@@ -63,7 +63,10 @@ export const AiPanel = ({ sessionId, serverUuid, serverName, connected, active, 
   const [running, setRunning] = useState(false);
   // "Continue in a new chat" is writing its summary: the tab stays too.
   const [continuing, setContinuing] = useState(false);
-  const busyTab = running || continuing;
+  // The chat holds messages queued for after its answer: between two answers
+  // nothing runs, and the tab stays on it too.
+  const [held, setHeld] = useState(false);
+  const busyTab = running || continuing || held;
   const [error, setError] = useState<string | null>(null);
   // What the store has to say (set aside, nearly full). It is told once, to
   // this tab or the AI page, whichever asks first.
@@ -170,8 +173,9 @@ export const AiPanel = ({ sessionId, serverUuid, serverName, connected, active, 
     window.dispatchEvent(new CustomEvent<AiOpenDetail>(AI_OPEN_EVENT, { detail: chatId != null ? { chatId } : {} }));
   };
 
-  const onRunEvent = useCallback((e: AiEvent) => {
-    feed?.emit(e);
+  // `routed`: a chat with several servers sent it to each server's terminal itself.
+  const onRunEvent = useCallback((e: AiEvent, routed: boolean) => {
+    if (!routed) feed?.emit(e);
     const p = pending.current;
     if (e.type === "run_started") { p.clear(); opened.current = false; setRunning(true); }
     if (e.type === "tool_call" && e.needs === "approval") p.add(e.call_id);
@@ -188,8 +192,16 @@ export const AiPanel = ({ sessionId, serverUuid, serverName, connected, active, 
 
   const attach = readTerminal ? { selection: () => readTerminal("selection"), tail: () => readTerminal("tail") } : undefined;
   const current = chats.find((c) => c.id === chatId);
-  // The name as it is now (the tab keeps the one it opened with): turning on
-  // Full access asks for it to be typed.
+  // The open chat answering in another view: the list is read again until
+  // that run ends, so the banner goes and the chat shows the answer.
+  const runningElsewhere = !running && current?.state === "running";
+  useEffect(() => {
+    if (!active || !runningElsewhere) return;
+    const t = window.setInterval(() => void refreshChats(), 3000);
+    return () => window.clearInterval(t);
+  }, [active, runningElsewhere, refreshChats]);
+  // The name as it is now (the tab keeps the one it opened with), for the
+  // level picker's questions and the Full access banner.
   const currentName = info?.name || serverName;
   // The level picker turns on Full access through this session, when it is up.
   const liveSession = connected ? sessionId : null;
@@ -210,7 +222,7 @@ export const AiPanel = ({ sessionId, serverUuid, serverName, connected, active, 
         <ChevronDown size={13} className="shrink-0 text-zinc-500" />
       </button>
       {chatMenu && (
-        <div className="absolute left-0 top-10 z-40 w-[min(22rem,90vw)] max-h-96 overflow-y-auto rounded-xl border border-white/10 bg-[#16161a] shadow-2xl p-1 text-[12px]">
+        <div className="absolute left-0 top-10 z-40 w-[min(22rem,90vw)] max-h-96 overflow-y-auto rounded-xl border border-white/10 bg-shade-16161a shadow-2xl p-1 text-[12px]">
           <button type="button" disabled={!connected || busy || !providers?.length} onClick={() => void newChat()} className="w-full text-left px-3 py-3 sm:py-2 rounded-lg hover:bg-white/5 text-primary flex items-center gap-2 disabled:opacity-40">
             <Plus size={12} /> New chat
           </button>
@@ -218,7 +230,10 @@ export const AiPanel = ({ sessionId, serverUuid, serverName, connected, active, 
           {chats.map((c) => (
             <button key={c.id} type="button" onClick={() => { setChatId(c.id); setChatMenu(false); }} className={`w-full text-left px-3 py-3 sm:py-2 rounded-lg hover:bg-white/5 ${c.id === chatId ? "text-primary" : "text-zinc-200"}`}>
               <div className="truncate" dir="auto">{c.title}</div>
-              <div className="text-[10.5px] text-zinc-500 truncate">{c.provider_name ?? "No provider"} · {c.model}</div>
+              <div className="text-[10.5px] text-zinc-500 truncate">
+                {c.multi && c.servers.length > 1 && <span dir="auto">With {c.servers.map((x) => x.label).join(", ")} · </span>}
+                {c.provider_name ?? "No provider"} · {c.model}
+              </div>
             </button>
           ))}
           <div className="mt-1 pt-1 border-t border-white/5">
@@ -308,7 +323,7 @@ export const AiPanel = ({ sessionId, serverUuid, serverName, connected, active, 
   );
 
   const activityView = activity && serverUuid && (
-    <div data-ai-overlay="" className="absolute inset-0 z-30 flex flex-col bg-[#121214]">
+    <div data-ai-overlay="" className="absolute inset-0 z-30 flex flex-col bg-shade-121214">
       <ActivityView
         serverUuid={serverUuid}
         serverName={serverName}
@@ -320,7 +335,7 @@ export const AiPanel = ({ sessionId, serverUuid, serverName, connected, active, 
   );
 
   const settingsView = settingsOpen && (
-    <div data-ai-overlay="" data-ai-settings="" className="absolute inset-0 z-30 flex flex-col bg-[#121214]">
+    <div data-ai-overlay="" data-ai-settings="" className="absolute inset-0 z-30 flex flex-col bg-shade-121214">
       <div className="h-11 px-2 sm:px-3 flex items-center gap-2 border-b border-white/5 bg-white/[0.02] shrink-0">
         <Settings size={14} className="text-zinc-400 shrink-0" />
         <div className="flex-1 min-w-0 truncate text-[12px] font-semibold text-zinc-400">AI assistant settings</div>
@@ -387,6 +402,7 @@ export const AiPanel = ({ sessionId, serverUuid, serverName, connected, active, 
         onDeleted={() => { setChatId(null); void refreshChats(); }}
         onInsert={onInsert}
         sessionId={liveSession}
+        tabServer={serverUuid}
         level={level}
         onRunEvent={onRunEvent}
         attach={attach}
@@ -396,6 +412,7 @@ export const AiPanel = ({ sessionId, serverUuid, serverName, connected, active, 
         banner={banner}
         onContinued={(id) => { setChatId(id); void refreshChats(); }}
         onContinuing={setContinuing}
+        onBusy={setHeld}
         elsewhere={!running && current?.state === "running"}
       />
     );

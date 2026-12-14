@@ -59,6 +59,9 @@ pub enum Cmd {
     /// Whether the tab is shown: while it isn't, no update is asked for (the
     /// server sends none unasked); shown again, what changed comes at once.
     Shown(bool),
+    /// The tab moved to another window, whose page has nothing yet: the
+    /// desktop's size and the whole picture, as it is here.
+    Redraw,
     Close,
 }
 
@@ -168,16 +171,16 @@ pub const MAX_PASTE: usize = 1_000_000;
 pub const COPY_EVERY: Duration = Duration::from_millis(250);
 
 /// The server's copy waiting for the tab, and when the last one went (the
-/// built-in RDP client's too).
+/// built-in RDP client's too, where a copy without text is told as well).
 #[derive(Default)]
-pub struct Copies {
-    pub due: Option<String>,
+pub struct Copies<T = String> {
+    pub due: Option<T>,
     sent_at: Option<Instant>,
 }
 
-impl Copies {
+impl<T> Copies<T> {
     /// The copy to hand on at `now`, if one is due and the last went long enough ago.
-    pub fn take(&mut self, now: Instant) -> Option<String> {
+    pub fn take(&mut self, now: Instant) -> Option<T> {
         if self.sent_at.is_some_and(|at| now.saturating_duration_since(at) < COPY_EVERY) {
             return None;
         }
@@ -471,6 +474,12 @@ pub fn keysym(key: &str) -> Option<u32> {
         "Meta" | "OS" => 0xffeb,
         "Alt" => 0xffe9,
         "AltGraph" => 0xfe03,
+        // The Japanese and Korean input keys.
+        "NonConvert" => 0xff22,
+        "Convert" => 0xff23,
+        "KanaMode" | "HiraganaKatakana" => 0xff27,
+        "HangulMode" => 0xff31,
+        "HanjaMode" => 0xff34,
         _ => {
             let n: u32 = key.strip_prefix('F')?.parse().ok().filter(|n| (1..=24).contains(n))?;
             0xffbe + n - 1
@@ -727,7 +736,7 @@ fn bounds(rects: &[Rect]) -> Rect {
 
 fn size_frame(w: u16, h: u16) -> Vec<u8> {
     let mut f = Vec::with_capacity(5);
-    f.push(1u8);
+    f.push(crate::screen_flow::SIZE_FRAME);
     f.extend_from_slice(&w.to_le_bytes());
     f.extend_from_slice(&h.to_le_bytes());
     f
@@ -872,6 +881,15 @@ where
                         } else {
                             probe.out = None;
                         }
+                    }
+                }
+                // The picture as it is here, not asked of the server: the
+                // size, then all of it. None before the server said its size.
+                Some(Cmd::Redraw) => {
+                    if screen.w > 0 && screen.h > 0 {
+                        page_size.anew((screen.w, screen.h));
+                        screen.dirty = vec![Rect { x: 0, y: 0, width: screen.w, height: screen.h }];
+                        tick.reset_immediately();
                     }
                 }
                 Some(Cmd::Close) | None => {
@@ -1085,6 +1103,9 @@ mod tests {
         assert_eq!(keysym("ArrowDown"), Some(0xff54));
         assert_eq!(keysym("F1"), Some(0xffbe));
         assert_eq!(keysym("F12"), Some(0xffc9));
+        assert_eq!(keysym("F24"), Some(0xffd5));
+        assert_eq!(keysym("Convert"), Some(0xff23));
+        assert_eq!(keysym("HangulMode"), Some(0xff31));
         assert_eq!(keysym("F25"), None);
         assert_eq!(keysym("Fn"), None);
         assert_eq!(keysym("Unidentified"), None);
@@ -1782,7 +1803,7 @@ mod tests {
     #[test]
     fn the_servers_copies_reach_the_tab_at_most_every_quarter_second_the_latest_one() {
         let t0 = Instant::now();
-        let mut c = Copies::default();
+        let mut c: Copies = Copies::default();
         assert_eq!(c.take(t0), None, "nothing copied");
         c.due = Some("one".into());
         assert_eq!(c.take(t0).as_deref(), Some("one"));

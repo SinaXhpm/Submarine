@@ -84,6 +84,10 @@ export interface ConfirmOptions {
   /** Hidden text the user can reveal inside the dialog (a secret command
    *  about to run): the message stays hidden until they ask to see it. */
   revealableText?: string;
+  /** Seconds the OK button stays off once the question shows, counted down
+   *  in its label: time to read before saying yes. Cancel works at once.
+   *  Use it with `safeDefault`: an off button can't take the focus. */
+  okDelaySeconds?: number;
 }
 
 type Resolver = (value: boolean) => void;
@@ -166,7 +170,7 @@ const UNSAVED_POINTER_GRACE_MS = 300;
 const sameConfirm = (a: ConfirmOptions, b: ConfirmOptions) =>
   a.title === b.title && a.message === b.message && a.okLabel === b.okLabel &&
   a.cancelLabel === b.cancelLabel && !!a.destructive === !!b.destructive &&
-  a.revealableText === b.revealableText;
+  a.revealableText === b.revealableText && a.okDelaySeconds === b.okDelaySeconds;
 
 // A dialog comes up under the pointer of the click that asked for it, so the
 // second click of a double-click lands on the dialog: beside it, or on one of
@@ -283,7 +287,28 @@ export const ConfirmProvider = ({ children }: { children: React.ReactNode }) => 
     return true;
   };
 
+  // The OK button's countdown (`okDelaySeconds`), from when the question
+  // shows: it may wait in line behind another one first. The time it ends
+  // is a ref, so the Enter handler below reads it fresh.
+  const okReadyAtRef = useRef(0);
+  const [okWait, setOkWait] = useState(0);
+  useLayoutEffect(() => {
+    const delay = state?.opts.okDelaySeconds ?? 0;
+    okReadyAtRef.current = performance.now() + delay * 1000;
+    setOkWait(delay);
+    if (delay <= 0) return;
+    const tick = window.setInterval(() => {
+      const left = Math.max(0, Math.ceil((okReadyAtRef.current - performance.now()) / 1000));
+      setOkWait(left);
+      if (left === 0) window.clearInterval(tick);
+    }, 250);
+    return () => window.clearInterval(tick);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [state?.id]);
+
   const close = (value: boolean) => {
+    // No yes while the OK button still counts down, from Enter either.
+    if (value && performance.now() < okReadyAtRef.current) return;
     if (state && advance(state)) state.resolve(value);
   };
   const closeOverwrite = (choice: OverwriteChoice) => {
@@ -322,11 +347,12 @@ export const ConfirmProvider = ({ children }: { children: React.ReactNode }) => 
 
   // Esc cancels, Enter confirms — matches the native dialog conventions so
   // muscle memory keeps working. A key still held down from before (auto
-  // repeat) answers nothing: it was not pressed for this prompt. In a prompt
-  // whose default is Cancel (`safeDefault`), Enter does what the focused
-  // button does, so an Enter alone never says yes. The reveal toggle is
-  // not a dialog answer: Enter on it only flips the reveal, it never
-  // confirms or cancels the prompt.
+  // repeat) answers nothing: it was not pressed for this prompt. Enter does
+  // what the focused button does: on Cancel or X it says no. With the focus
+  // elsewhere it says yes, except in a prompt whose default is Cancel
+  // (`safeDefault`), so there an Enter alone never says yes. The reveal
+  // toggle is not a dialog answer: Enter on it only flips the reveal, it
+  // never confirms or cancels the prompt.
   useEffect(() => {
     if (!state) return;
     const onKey = (e: KeyboardEvent) => {
@@ -334,11 +360,13 @@ export const ConfirmProvider = ({ children }: { children: React.ReactNode }) => 
       if (e.key === "Enter")  {
         e.preventDefault();
         if (!e.repeat) {
-          if (document.activeElement === confirmRevealRef.current) {
+          const focused = document.activeElement;
+          if (focused === confirmRevealRef.current) {
             setConfirmRevealed((r) => !r);
             return;
           }
-          close(state.opts.safeDefault ? document.activeElement === confirmOkRef.current : true);
+          const onButton = focused instanceof HTMLButtonElement && !!confirmPanelRef.current?.contains(focused);
+          close(onButton ? focused === confirmOkRef.current : !state.opts.safeDefault);
         }
       }
     };
@@ -348,12 +376,20 @@ export const ConfirmProvider = ({ children }: { children: React.ReactNode }) => 
   }, [state]);
 
   // Same Esc/Enter wiring for the overwrite modal. Esc cancels the whole
-  // batch; Enter picks "Overwrite" (the most common "yes I meant it" path).
+  // batch; Enter does what the focused button does, and Overwrite has the
+  // focus at first (the most common "yes I meant it" path).
   useEffect(() => {
     if (!owState) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") { e.preventDefault(); if (!e.repeat) closeOverwrite("cancel"); }
-      if (e.key === "Enter")  { e.preventDefault(); if (!e.repeat) closeOverwrite("overwrite"); }
+      if (e.key === "Enter")  {
+        e.preventDefault();
+        if (e.repeat) return;
+        const focused = document.activeElement;
+        const choice = focused instanceof HTMLElement && owPanelRef.current?.contains(focused) ? focused.dataset.choice : undefined;
+        const known: OverwriteChoice[] = ["overwrite", "skip", "overwrite-all", "skip-all", "cancel"];
+        closeOverwrite(known.find((c) => c === choice) ?? "overwrite");
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -401,17 +437,20 @@ export const ConfirmProvider = ({ children }: { children: React.ReactNode }) => 
       {/* Each dialog is keyed by its prompt, so one that follows another of
           the same kind is a new dialog (it animates in and its default
           control takes focus) and not the old one with the text swapped. */}
+      {/* A click beside this one answers nothing. Closing it cancels the
+          whole batch, and files dragged in from the file manager ask while
+          that window is still in front: the click that brought Submarine
+          back landed here and cancelled the upload (#408). Its buttons, the
+          X and Escape answer it. */}
       {owState && createPortal(
         <div key={owState.id}
              className="fixed inset-0 z-[9999] bg-black/60 backdrop-blur-sm flex items-center justify-center p-4"
-             onClickCapture={ignoreLaterClicks}
-             onClick={() => closeOverwrite("cancel")}>
+             onClickCapture={ignoreLaterClicks}>
           <div ref={owPanelRef}
                role="dialog"
                aria-modal="true"
                aria-labelledby="overwrite-modal-title"
-               onClick={(e) => e.stopPropagation()}
-               className="w-full max-w-[420px] bg-[#121214] border border-white/10 rounded-xl shadow-2xl p-4 font-mono text-[12px] animate-in zoom-in-95 fade-in duration-150">
+               className="w-full max-w-[420px] bg-shade-121214 border border-white/10 rounded-xl shadow-2xl p-4 font-mono text-[12px] animate-in zoom-in-95 fade-in duration-150">
             <div className="flex items-start justify-between gap-3 mb-3">
               <div className="flex items-center gap-2">
                 <AlertTriangle size={14} className="text-amber-400" />
@@ -419,7 +458,7 @@ export const ConfirmProvider = ({ children }: { children: React.ReactNode }) => 
                   {owState.opts.direction === "download" ? t("Local file exists") : t("Remote file exists")}
                 </span>
               </div>
-              <button aria-label={t("Close")}onClick={() => closeOverwrite("cancel")} className="p-[14px] -m-[14px] sm:p-0 sm:m-0 text-zinc-500 hover:text-white shrink-0">
+              <button aria-label={t("Close")} data-choice="cancel" onClick={() => closeOverwrite("cancel")} className="p-[14px] -m-[14px] sm:p-0 sm:m-0 text-zinc-500 hover:text-white shrink-0">
                 <X size={12} />
               </button>
             </div>
@@ -432,21 +471,21 @@ export const ConfirmProvider = ({ children }: { children: React.ReactNode }) => 
               {owState.opts.name}
             </p>
             <div className="grid grid-cols-2 gap-2">
-              <button onClick={() => closeOverwrite("overwrite")} data-default-focus
+              <button data-choice="overwrite" onClick={() => closeOverwrite("overwrite")} data-default-focus
                       className="h-10 sm:h-9 rounded text-[12px] font-semibold bg-primary/15 border border-primary/40 text-primary hover:bg-primary/25">
                 {t("Overwrite")}
               </button>
-              <button onClick={() => closeOverwrite("skip")}
+              <button data-choice="skip" onClick={() => closeOverwrite("skip")}
                       className="h-10 sm:h-9 rounded text-[12px] font-semibold bg-white/[0.04] border border-white/10 text-zinc-300 hover:bg-white/[0.08] hover:text-white">
                 {t("Skip")}
               </button>
               {owState.opts.batchSize > 1 && (
                 <>
-                  <button onClick={() => closeOverwrite("overwrite-all")}
+                  <button data-choice="overwrite-all" onClick={() => closeOverwrite("overwrite-all")}
                           className="h-10 sm:h-9 rounded text-[12px] font-semibold bg-primary/10 border border-primary/30 text-primary hover:bg-primary/20">
                     {t("Overwrite all")}
                   </button>
-                  <button onClick={() => closeOverwrite("skip-all")}
+                  <button data-choice="skip-all" onClick={() => closeOverwrite("skip-all")}
                           className="h-10 sm:h-9 rounded text-[12px] font-semibold bg-white/[0.03] border border-white/10 text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-200">
                     {t("Skip all")}
                   </button>
@@ -454,7 +493,7 @@ export const ConfirmProvider = ({ children }: { children: React.ReactNode }) => 
               )}
             </div>
             <div className="mt-3 flex justify-end">
-              <button onClick={() => closeOverwrite("cancel")}
+              <button data-choice="cancel" onClick={() => closeOverwrite("cancel")}
                       className="px-3 h-7 rounded text-[11px] font-semibold bg-rose-500/10 border border-rose-500/30 text-rose-300 hover:bg-rose-500/20">
                 {t("Cancel batch")}
               </button>
@@ -473,7 +512,7 @@ export const ConfirmProvider = ({ children }: { children: React.ReactNode }) => 
                aria-modal="true"
                aria-labelledby="confirm-modal-title"
                onClick={(e) => e.stopPropagation()}
-               className="w-full max-w-[380px] bg-[#121214] border border-white/10 rounded-xl shadow-2xl p-4 font-mono text-[12px] animate-in zoom-in-95 fade-in duration-150">
+               className="w-full max-w-[380px] bg-shade-121214 border border-white/10 rounded-xl shadow-2xl p-4 font-mono text-[12px] animate-in zoom-in-95 fade-in duration-150">
             <div className="flex items-start justify-between gap-3 mb-3">
               <div className="flex items-center gap-2">
                 <AlertTriangle size={14} className={state.opts.destructive ? "text-rose-400" : "text-amber-400"} />
@@ -509,12 +548,14 @@ export const ConfirmProvider = ({ children }: { children: React.ReactNode }) => 
               </button>
               <button onClick={() => close(true)} ref={confirmOkRef}
                       data-default-focus={state.opts.safeDefault ? undefined : true}
-                      className={`px-3 h-10 sm:h-8 rounded text-[12px] font-semibold border ${
+                      disabled={okWait > 0}
+                      className={`px-3 h-10 sm:h-8 rounded text-[12px] font-semibold border tabular-nums disabled:opacity-50 disabled:cursor-not-allowed ${
                         state.opts.destructive
-                          ? "bg-rose-500/15 border-rose-500/40 text-rose-300 hover:bg-rose-500/25"
-                          : "bg-primary/15 border-primary/40 text-primary hover:bg-primary/25"
+                          ? "bg-rose-500/15 border-rose-500/40 text-rose-300 enabled:hover:bg-rose-500/25"
+                          : "bg-primary/15 border-primary/40 text-primary enabled:hover:bg-primary/25"
                       }`}>
                 {state.opts.okLabel || (state.opts.destructive ? t("Delete") : t("OK"))}
+                {okWait > 0 && ` (${okWait})`}
               </button>
             </div>
           </div>
@@ -531,7 +572,7 @@ export const ConfirmProvider = ({ children }: { children: React.ReactNode }) => 
                aria-modal="true"
                aria-labelledby="text-prompt-modal-title"
                onClick={(e) => e.stopPropagation()}
-               className="w-full max-w-[400px] bg-[#121214] border border-white/10 rounded-xl shadow-2xl p-4 font-mono text-[12px] animate-in zoom-in-95 fade-in duration-150">
+               className="w-full max-w-[400px] bg-shade-121214 border border-white/10 rounded-xl shadow-2xl p-4 font-mono text-[12px] animate-in zoom-in-95 fade-in duration-150">
             <div className="flex items-start justify-between gap-3 mb-3">
               <span id="text-prompt-modal-title" className="text-[12px] font-semibold text-zinc-200">
                 {tpState.opts.title || t("Enter value")}
@@ -584,7 +625,7 @@ export const ConfirmProvider = ({ children }: { children: React.ReactNode }) => 
                aria-labelledby="unsaved-modal-title"
                aria-describedby="unsaved-modal-message"
                onClick={(e) => e.stopPropagation()}
-               className="w-full max-w-[400px] bg-[#121214] border border-white/10 rounded-xl shadow-2xl p-4 font-mono text-[12px] animate-in zoom-in-95 fade-in duration-150">
+               className="w-full max-w-[400px] bg-shade-121214 border border-white/10 rounded-xl shadow-2xl p-4 font-mono text-[12px] animate-in zoom-in-95 fade-in duration-150">
             <div className="flex items-start justify-between gap-3 mb-3">
               <div className="flex items-center gap-2">
                 <AlertTriangle size={14} className="text-amber-400" />

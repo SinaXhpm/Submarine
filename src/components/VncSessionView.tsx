@@ -9,12 +9,13 @@ import { usePageShown } from "../hooks/usePageShown";
 import { readUseSshAgent } from "../util/sshAgent";
 import type { LinkStats } from "../util/screenLink";
 import { VNC_PRESETS, readVncOptions, vncNeedsReconnect, writeVncOptions, type VncOptions } from "../util/vncOptions";
-import { type PasteKeys, pasteKeysOf, readLocalClipboard, takeServerCopy } from "../util/rdpClipboard";
+import { type PasteKeys, ServerCopyWatch, type WatchState, pasteKeysOf, readLocalClipboard, takeServerCopy } from "../util/rdpClipboard";
 import { scancodeFor } from "../util/scancodes";
 import { useT, tk } from "../i18n";
 import NotConnected from "./NotConnected";
 import { useWaitToConnect } from "../hooks/useWaitToConnect";
 import { copyText } from "../util/clipboard";
+import { exportSession, isLeaving, markLeaving, takeArrival } from "../util/detach";
 
 // A VNC server's tab: the server's screen in the tab itself (vnc_client.rs),
 // straight to it or through the node's SSH server, whose host-key and login
@@ -24,6 +25,24 @@ import { copyText } from "../util/clipboard";
 type LogLine = { msg: string; type: string; time: string };
 type Status = "connecting" | "connected" | "failed" | "disconnected";
 
+// What the tab takes along to another window (util/detach): the session goes
+// on, and the view there starts from this. `waiting`: it was opened without
+// connecting, and waits there too.
+type MovedVnc = {
+  waiting: boolean;
+  status: Status;
+  logs: LogLine[];
+  reason: string;
+  via: string | null;
+  shareClipboard: boolean;
+  serverCopy: string | null;
+  // Whether the user copied on the server last (ServerCopyWatch).
+  watch: WatchState | null;
+  pasteNote: string | null;
+  usedOpts: VncOptions | null;
+  link: LinkStats | null;
+};
+
 // How vnc_client.rs (explain) says the server refused the password.
 const PASSWORD_REFUSED = /refused the password|said: Authentication failed/i;
 
@@ -32,14 +51,19 @@ const NOT_ENCRYPTED = tk("VNC isn't encrypted: the screen and what is typed cros
 // `shown`: the tab is on screen (alone, or in a split), not behind another view.
 export default function VncSessionView({ session, displayName, onClose, onStatusChange, isActiveView = false, shown = true, onPromptChange }: any) {
   const t = useT();
+  // Came from another window with its session (util/detach): it starts from
+  // there instead of connecting.
+  const [arrived] = useState(() => takeArrival<MovedVnc>(session.id));
+  const adopted = arrived && !arrived.waiting ? arrived : undefined;
+  const adoptRef = useRef(adopted);
   // A tab opened at startup without connecting waits for Connect: the tab
   // shows it as "idle", and the status here stays "connecting" until then.
-  const { waiting, connectNow } = useWaitToConnect(session);
-  const [status, setStatus] = useState<Status>("connecting");
-  const [logs, setLogs] = useState<LogLine[]>([]);
-  const [reason, setReason] = useState("");
+  const { waiting, connectNow } = useWaitToConnect(session, !!adopted);
+  const [status, setStatus] = useState<Status>(() => adopted?.status ?? "connecting");
+  const [logs, setLogs] = useState<LogLine[]>(() => adopted?.logs ?? []);
+  const [reason, setReason] = useState(() => adopted?.reason ?? "");
   // Set once connected: the SSH server it goes through, or "" straight.
-  const [via, setVia] = useState<string | null>(null);
+  const [via, setVia] = useState<string | null>(() => adopted?.via ?? null);
   const screenRef = useRef<RemoteScreenHandle | null>(null);
   // The saved VNC password was refused: the next connect asks for it (with a
   // "Save password" tick) instead of trying it again.
@@ -51,16 +75,18 @@ export default function VncSessionView({ session, displayName, onClose, onStatus
   // tab connects); text copied on the server that didn't go on this device's
   // clipboard by itself (the tab wasn't in front, or a webview that wants a
   // click for that); and why a paste didn't go to the server.
-  const [shareClipboard, setShareClipboard] = useState(false);
-  const [serverCopy, setServerCopy] = useState<string | null>(null);
+  const [shareClipboard, setShareClipboard] = useState(() => adopted?.shareClipboard ?? false);
+  const [serverCopy, setServerCopy] = useState<string | null>(() => adopted?.serverCopy ?? null);
+  // Whether the user copied on the server last (see pasteToServer).
+  const [watch] = useState(() => new ServerCopyWatch(adopted?.watch));
   const inFront = useRef(false);
-  const [pasteNote, setPasteNote] = useState<string | null>(null);
+  const [pasteNote, setPasteNote] = useState<string | null>(() => adopted?.pasteNote ?? null);
   // The tab's tools: this server's options on this device as the settings
   // panel changes them, the ones the session now open was opened with, and
   // how its link is doing.
   const [opts, setOpts] = useState<VncOptions>(() => readVncOptions(session.serverUuid));
-  const [usedOpts, setUsedOpts] = useState<VncOptions | null>(null);
-  const [link, setLink] = useState<LinkStats | null>(null);
+  const [usedOpts, setUsedOpts] = useState<VncOptions | null>(() => adopted?.usedOpts ?? null);
+  const [link, setLink] = useState<LinkStats | null>(() => adopted?.link ?? null);
   const [panel, setPanel] = useState<"link" | "settings" | null>(null);
 
   const [fingerprintPrompt, setFingerprintPrompt] = useState<any>(null);
@@ -70,6 +96,43 @@ export default function VncSessionView({ session, displayName, onClose, onStatus
   const kbiNonceRef = useRef<string | null>(null);
   const kbiFirstInputRef = useRef<HTMLInputElement | null>(null);
   const promptWaiting = !!(fingerprintPrompt || kbiPrompt);
+
+  // What a move to another window takes along, as things are now.
+  const nowRef = useRef<() => MovedVnc>(null!);
+  nowRef.current = () => ({ waiting, status, logs, reason, via, shareClipboard, serverCopy, watch: null, pasteNote, usedOpts, link });
+  const promptRef = useRef(promptWaiting);
+  promptRef.current = promptWaiting;
+  // This page shows the screen (again): it comes over a new channel, whole.
+  const reattach = () => {
+    const screen = screenRef.current;
+    if (!screen) return Promise.reject(new Error(t("The tab isn't ready yet. Try again.")));
+    return invoke("screen_reattach", { sessionId: session.id, frames: screen.newChannel() });
+  };
+  useEffect(() => exportSession(session.id, {
+    blocked: () => {
+      const now = nowRef.current();
+      if (now.waiting) return null;
+      // A refused password is asked for again in a moment (askPassword).
+      if (now.status === "connecting" || askPassword.current) return t("This tab is still connecting.");
+      if (promptRef.current) return t("Answer the login prompt first.");
+      return null;
+    },
+    freeze: async () => {
+      const view = nowRef.current();
+      if (view.waiting) return { view, terminals: {} };
+      // The screen's frames wait for the window it goes to. A session that
+      // ended meanwhile shows as ended there.
+      if (view.status === "connected") await invoke("screen_park", { sessionId: session.id }).catch(() => {});
+      view.watch = await watch.save();
+      markLeaving([session.id], true);
+      return { view, terminals: {} };
+    },
+    thaw: async () => {
+      markLeaving([session.id], false);
+      if (nowRef.current().status === "connected") await reattach().catch(() => {});
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }), [session.id]);
 
   useEffect(() => { onStatusChange?.(session.id, waiting ? "idle" : status); }, [onStatusChange, session.id, status, waiting]);
   useEffect(() => { onPromptChange?.(session.id, promptWaiting); }, [onPromptChange, session.id, promptWaiting]);
@@ -115,7 +178,8 @@ export default function VncSessionView({ session, displayName, onClose, onStatus
     setShareClipboard(options.clipboard);
     setServerCopy(null);
     setPasteNote(null);
-  }, [session.id, session.serverId, session.serverUuid, pushLog, t]);
+    watch.forget();
+  }, [session.id, session.serverId, session.serverUuid, pushLog, t, watch]);
 
   // Listen first, then connect: a result that comes back at once must find
   // its listener (see #167).
@@ -175,7 +239,11 @@ export default function VncSessionView({ session, displayName, onClose, onStatus
       // Text the user copied on the server, for this device's clipboard.
       listen(`vnc-clipboard-${id}`, (e: any) => {
         const text = String(e.payload?.text ?? "");
-        takeServerCopy(text, inFront.current, setServerCopy);
+        if (inFront.current && document.hasFocus()) watch.serverCopied();
+        else watch.forget();
+        void takeServerCopy(text, inFront.current, setServerCopy).then((here) => {
+          if (here) watch.copiedHere(text);
+        });
         // The server sends its clipboard as Latin-1; the VNC library reads it as
         // UTF-8, so a character beyond ASCII arrives as a replacement mark.
         if (text.includes("\uFFFD")) {
@@ -183,7 +251,30 @@ export default function VncSessionView({ session, displayName, onClose, onStatus
         }
       }),
     ]);
-    subs.then(() => { if (!cancelled) connect(); });
+    // Came from another window: the session there goes on here, if it's
+    // still up; the screen is drawn here from now on. A tab hidden a while
+    // before it moved had its updates paused: they come again here.
+    const takeOver = async (from: MovedVnc) => {
+      if (from.status !== "connected") return;
+      const alive = await invoke<boolean>("detach_session_alive", { sessionId: id, terminals: [] }).catch(() => false);
+      if (cancelled) return;
+      try {
+        if (!alive) throw new Error(t("The connection closed."));
+        await reattach();
+        invoke("vnc_shown", { sessionId: id, shown: true }).catch(() => {});
+      } catch (e) {
+        if (cancelled) return;
+        setReason(e instanceof Error ? e.message : String(e));
+        setStatus("disconnected");
+      }
+    };
+    subs.then(() => {
+      if (cancelled) return;
+      const from = adoptRef.current;
+      adoptRef.current = undefined;
+      if (from) void takeOver(from);
+      else connect();
+    });
     // The tab menu's Reconnect.
     const onReconnect = () => connect();
     window.addEventListener(`session-reconnect-${id}`, onReconnect);
@@ -191,9 +282,14 @@ export default function VncSessionView({ session, displayName, onClose, onStatus
       cancelled = true;
       window.removeEventListener(`session-reconnect-${id}`, onReconnect);
       subs.then((fns) => fns.forEach((f) => f()));
+      // Gone to another window (util/detach): the session goes on there.
+      if (isLeaving(id)) {
+        markLeaving([id], false);
+        return;
+      }
       invoke("disconnect_session", { sessionId: id }).catch(console.error);
     };
-  }, [session.id, connect, pushLog, t, waiting]);
+  }, [session.id, connect, pushLog, t, waiting, watch]);
 
   const handleFingerprintResponse = async (accepted: boolean) => {
     const nonce = fingerprintPrompt?.nonce;
@@ -213,7 +309,9 @@ export default function VncSessionView({ session, displayName, onClose, onStatus
   // button only sets the server's clipboard). Text the server's clipboard
   // can't carry isn't sent, and the tab says why; a held-back key press still
   // goes on its own (its modifier is down on the server already), and the
-  // server pastes what it has.
+  // server pastes what it has. So it does when the user copied on the server
+  // last and nothing was copied here since (`watch`), or this device's
+  // clipboard has no text.
   const pasteToServer = async (keys: PasteKeys, fromKey: boolean) => {
     const key = (code: string, k: string, down: boolean) => ({ t: "key", code: scancodeFor(code) ?? 0, key: k, down });
     const sendKey = () => {
@@ -225,6 +323,10 @@ export default function VncSessionView({ session, displayName, onClose, onStatus
         : [key("KeyV", "v", true), key("KeyV", "v", false)];
       invoke("vnc_input", { sessionId: session.id, events }).catch(() => {});
     };
+    if (fromKey && (await watch.sameMark())) {
+      sendKey();
+      return;
+    }
     let text: string;
     try {
       text = await readLocalClipboard();
@@ -233,8 +335,19 @@ export default function VncSessionView({ session, displayName, onClose, onStatus
       sendKey();
       return;
     }
+    if (fromKey && (await watch.sameText(text))) {
+      sendKey();
+      return;
+    }
+    // Empty text would empty the server's clipboard: never sent.
+    if (!text) {
+      if (!fromKey) setPasteNote(t("This device's clipboard holds no text to paste."));
+      sendKey();
+      return;
+    }
     try {
       await invoke("vnc_paste", { sessionId: session.id, text });
+      watch.sentFromHere(text);
       setPasteNote(null);
     } catch (e) {
       setPasteNote(String(e));
@@ -295,10 +408,10 @@ export default function VncSessionView({ session, displayName, onClose, onStatus
     : null;
 
   return (
-    <div data-vnc-status={status} className="relative flex-1 flex flex-col bg-[#0a0a0c] text-white overflow-hidden">
+    <div data-vnc-status={status} className="relative flex-1 flex flex-col bg-shade-0a0a0c text-white overflow-hidden">
       {/* The labels show by the bar's own width, not the window's: in a split
           view the tab is a part of the window. */}
-      <div className="shrink-0 h-9 px-2 sm:px-3 flex items-center gap-2 border-b border-white/5 bg-[#141417] [container-type:inline-size]">
+      <div className="shrink-0 h-9 px-2 sm:px-3 flex items-center gap-2 border-b border-white/5 bg-shade-141417 [container-type:inline-size]">
         <span className={`shrink-0 ${broken ? "text-red-400" : "text-primary"}`} aria-hidden="true">
           {working ? <Loader2 size={14} className="animate-spin-brief" /> : broken ? <AlertTriangle size={14} /> : <MonitorSmartphone size={14} />}
         </span>
@@ -371,7 +484,10 @@ export default function VncSessionView({ session, displayName, onClose, onStatus
         <div role="status" className="shrink-0 px-3 py-1.5 flex items-center gap-2 border-b border-white/5 bg-primary/10 text-[11.5px] text-zinc-200">
           <span className="min-w-0 truncate">{t("Text was copied on the server ({count} characters).", { count: serverCopy.length })}</span>
           <button
-            onClick={() => copyText(serverCopy).then(() => setServerCopy(null), () => {})}
+            onClick={() => copyText(serverCopy).then(() => {
+              watch.copiedHere(serverCopy);
+              setServerCopy(null);
+            }, () => {})}
             className="shrink-0 h-6 px-2 rounded-md bg-primary/20 text-primary hover:bg-primary/30 font-semibold"
           >
             {t("Copy it here")}
@@ -400,11 +516,11 @@ export default function VncSessionView({ session, displayName, onClose, onStatus
           scale={opts.resolution}
         />
         {(!connected || showLog) && (
-          <div className="absolute inset-0 z-10 flex flex-col p-4 sm:p-8 bg-[#0a0a0c]/90">
+          <div className="absolute inset-0 z-10 flex flex-col p-4 sm:p-8 bg-shade-0a0a0c/90">
             <div className="max-w-2xl w-full mx-auto flex-1 flex flex-col min-h-0">
               {broken && reason && <p className="mb-3 sm:mb-4 text-[12.5px] text-red-300/90 break-words">{reason}</p>}
               <div
-                className="flex-1 min-h-0 bg-[#121214] border border-white/5 rounded-2xl p-4 font-mono text-[12px] overflow-y-auto overscroll-contain custom-scrollbar select-text cursor-text"
+                className="flex-1 min-h-0 bg-shade-121214 border border-white/5 rounded-2xl p-4 font-mono text-[12px] overflow-y-auto overscroll-contain custom-scrollbar select-text cursor-text"
                 style={{ WebkitOverflowScrolling: "touch", lineHeight: 1.5 }}
               >
                 {logs.map((l, i) => (
