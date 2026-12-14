@@ -33,7 +33,7 @@ export const CAN_DETACH = !IS_MOBILE;
 
 // ── What moves ────────────────────────────────────────────────────────────
 
-/** A terminal's screen and scrollback (as xterm-addon-serialize writes them),
+/** A terminal's screen and scrollback (as @xterm/addon-serialize writes them),
  *  at the size they were drawn at, and what its view knew. */
 export type TermSnapshot = {
   data: string;

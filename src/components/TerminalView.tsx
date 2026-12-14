@@ -1,11 +1,11 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { Terminal } from 'xterm';
+import { Terminal } from '@xterm/xterm';
 import { disposeTerminal } from '../util/xtermDispose';
-import { FitAddon } from 'xterm-addon-fit';
-import { SearchAddon, ISearchOptions } from 'xterm-addon-search';
+import { FitAddon } from '@xterm/addon-fit';
+import { SearchAddon, ISearchOptions } from '@xterm/addon-search';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import 'xterm/css/xterm.css';
+import '@xterm/xterm/css/xterm.css';
 import { ClipboardPaste, Copy, KeyRound, TextSelect } from 'lucide-react';
 import { useIsNarrow } from '../hooks/useViewport';
 import { MobileKeyBar, ModifiersState, ModKey, SpecialKey } from './MobileKeyBar';
@@ -85,7 +85,7 @@ const FIND: readonly ShortcutAction[] = ['find'];
 // match in orange. `decorations` uses the marker overlay so the highlight
 // survives scrollback and repaints (the addon's built-in selection-based
 // mode would clobber the user's own selection every keystroke). The
-// overview-ruler fields are typed as required in xterm-addon-search 0.13
+// overview-ruler fields are required by @xterm/addon-search
 // but we don't render an overview ruler (no `overviewRulerLane` on the
 // terminal), so their values are cosmetic — mirror the match colors so
 // they'd still read sensibly if a ruler were ever enabled.
@@ -134,7 +134,7 @@ const WALL_TILE_CLOSED = 'submarine-wall-tile-closed';
 // would keep the connection up. Not when a newer view has the terminal by then:
 // a server tab closed and opened again has the same first terminal.
 const shellViews = new Map<string, object>();
-// What xterm-addon-serialize leaves out of a terminal's state, for a move to
+// What @xterm/addon-serialize leaves out of a terminal's state, for a move to
 // another window: the scroll region, the mouse report format and a hidden
 // cursor, which full-screen programs set. From xterm's private fields; when
 // they aren't there, the program puts things right at its next full redraw.
@@ -981,10 +981,7 @@ const TerminalView = ({
   // Close + clear search decorations. Refocuses xterm so the user's next
   // keystroke goes to the shell, not to nowhere.
   const closeSearch = () => {
-    const addon = searchAddonRef.current;
-    // clearDecorations arrived in xterm-addon-search 0.13; guard for older
-    // typings even though our lockfile pins 0.13.0.
-    addon?.clearDecorations?.();
+    searchAddonRef.current?.clearDecorations();
     setShowSearch(false);
     // Return focus to xterm so keystrokes resume typing at the prompt.
     xtermRef.current?.focus();
@@ -2626,7 +2623,7 @@ const TerminalView = ({
           drawnTimer = 0;
           if (drawnBytes) invoke('terminal_drawn', { terminalId, bytes: drawnBytes }).catch(() => {});
           drawnBytes = 0;
-          const { SerializeAddon } = await import('xterm-addon-serialize');
+          const { SerializeAddon } = await import('@xterm/addon-serialize');
           const serializer = new SerializeAddon();
           term.loadAddon(serializer);
           let data: string;

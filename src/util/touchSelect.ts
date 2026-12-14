@@ -1,7 +1,7 @@
 // Selecting terminal text by touch (#324): the buffer side. xterm selects
 // text only with a mouse, so a long press finds the word here and hands
 // xterm the cells with term.select().
-import type { IBuffer } from 'xterm';
+import type { IBuffer } from '@xterm/xterm';
 
 /** A cell of the buffer: its column, and its row with the scrollback counted. */
 export type Cell = { x: number; y: number };

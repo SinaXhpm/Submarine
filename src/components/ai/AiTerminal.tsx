@@ -1,8 +1,8 @@
 import { useEffect, useRef } from "react";
-import { Terminal } from "xterm";
+import { Terminal } from "@xterm/xterm";
 import { disposeTerminal } from "../../util/xtermDispose";
-import { FitAddon } from "xterm-addon-fit";
-import "xterm/css/xterm.css";
+import { FitAddon } from "@xterm/addon-fit";
+import "@xterm/xterm/css/xterm.css";
 import { DEFAULT_FONT_STACK, readFontSize } from "../../util/terminalFont";
 import { readScheme } from "../../util/terminalTheme";
 import { ai, type AiEvent, type CallRecord } from "../../util/aiApi";
