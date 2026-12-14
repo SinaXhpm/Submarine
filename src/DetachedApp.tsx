@@ -27,6 +27,7 @@ import { isFtp } from "./util/serverProtocol";
 import { clearTerminal } from "./util/pasteText";
 import { errText, AI_CHATS_DELETED_EVENT, AI_LEVEL_EVENT, AI_OPEN_EVENT } from "./util/aiApi";
 import { joinSentences } from "./util/sentences";
+import { NATIVE_WINDOW_BUTTONS } from "./util/platform";
 import {
   AI_PAGE_ASKED, FONT_SIZE_ASKED, MAIN_WINDOW, TAB_DRAGGING, TAB_ENDED, TAB_LOG, TAB_RENAMED, TAB_RETURNED, TAB_STATE,
   TERM_COME_BACK, TERM_ENDED, TERM_NEW_ASKED, TERM_STATE, TERM_STATE_ASKED, WINDOW_LOST,
@@ -608,14 +609,16 @@ function DetachedWindow() {
           if ((e.target as HTMLElement).closest(".no-drag")) return;
           toggleMaximize();
         }}
-        className="h-10 bg-shade-08080a flex items-center justify-between px-3 select-none shrink-0 z-50 drag absolute top-0 left-0 right-0"
+        className={`h-10 bg-shade-08080a flex items-center justify-between ${
+          NATIVE_WINDOW_BUTTONS ? "pl-[80px] pr-3" : "px-3"
+        } select-none shrink-0 z-50 drag absolute top-0 left-0 right-0`}
       >
         {/* The bar's bottom edge, under the chip, which covers it. */}
         <span aria-hidden className="absolute inset-x-0 bottom-0 h-px bg-white/10 pointer-events-none" />
         <div data-tauri-drag-region className="flex items-end h-full min-w-0 flex-1">
-          {/* The logo, with room on its left for a Mac's window buttons, as
-              in the main window. */}
-          <div data-tauri-drag-region className="hidden sm:flex items-center self-center pr-3 pl-[75px] md:pl-2 shrink-0">
+          {/* The logo. A Mac's window buttons have their room in the bar's
+              own padding, as in the main window. */}
+          <div data-tauri-drag-region className={`hidden sm:flex items-center self-center pr-3 ${NATIVE_WINDOW_BUTTONS ? "pl-2" : "pl-[75px] md:pl-2"} shrink-0`}>
             <img src={logoUrl} alt="" draggable={false} className="h-6 w-auto max-w-[24px] object-contain select-none" />
           </div>
           {(pkg || term) && (
@@ -669,6 +672,9 @@ function DetachedWindow() {
             </div>
           )}
         </div>
+        {/* A Mac shows its own buttons; its red one closes the window
+            through the same close request as the X here. */}
+        {!NATIVE_WINDOW_BUTTONS && (
         <div className="flex items-center h-full gap-1 no-drag shrink-0">
           <button
             onClick={() => void appWindow.minimize().catch(() => {})}
@@ -691,6 +697,7 @@ function DetachedWindow() {
             className="w-10 h-full flex items-center justify-center hover:bg-red-500 group transition-all"
           ><X size={14} className="text-zinc-600 group-hover:text-white" /></button>
         </div>
+        )}
       </div>
 
       <div className="flex-1 flex overflow-hidden pt-10">

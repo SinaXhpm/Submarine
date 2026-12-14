@@ -33,6 +33,12 @@ export const IS_LINUX: boolean =
 export const IS_MAC: boolean =
   typeof navigator !== "undefined" && /Mac/i.test(navigator.platform || navigator.userAgent) && !IS_ANDROID;
 
+// A Mac draws its own window buttons over the top-left corner of every window
+// (tauri.macos.conf.json: an overlay title bar, which a tab moved into its own
+// window copies), so the app draws none and keeps that corner free. Not on an
+// iPad, which says it is a Mac.
+export const NATIVE_WINDOW_BUTTONS: boolean = IS_MAC && !IS_MOBILE;
+
 // Windows, where drives have letters (an RDP server may be given a whole one).
 export const IS_WINDOWS: boolean =
   typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent);
