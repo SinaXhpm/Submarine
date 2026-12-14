@@ -29,7 +29,7 @@ import { forgetStartFolderHere, readStartFolderHere, writeStartFolderHere } from
 import { SHOW_RECENT_KEY, forgetAllRecent, readPinned, readRecent, readShowRecent, withPin, withRecent, writePinned, writeRecent, type RecentServer } from "./util/recentServers";
 import { SHOW_THIS_PC_KEY, listLocalShells, localShellLabel, readShowThisPc, type LocalShell } from "./util/localShells";
 import { useIsNarrow } from "./hooks/useViewport";
-import { IS_MOBILE } from "./util/platform";
+import { IS_MOBILE, NATIVE_WINDOW_BUTTONS } from "./util/platform";
 import { FONT_FAMILY_KEY, FONT_SIZE_KEY, FONT_SIZE_REQUEST, readFontFamily, readFontSize, requestedFontSize } from "./util/terminalFont";
 import { UI_FONT_FAMILY_KEY, applyFonts, readUiFontFamily } from "./util/uiFont";
 import { BG_COLOR_KEY, PRIMARY_COLOR_KEY, applyTheme, readBackgroundColor, readPrimaryColor } from "./util/appTheme";
@@ -2342,15 +2342,17 @@ function DesktopApp() {
         if (IS_MOBILE || target.closest('.no-drag')) return;
         toggleMaximize();
       }}
-      className="h-10 bg-shade-08080a flex items-center justify-between px-3 select-none shrink-0 z-50 drag absolute top-0 left-0 right-0"
+      className={`h-10 bg-shade-08080a flex items-center justify-between ${
+        NATIVE_WINDOW_BUTTONS ? "pl-[80px] pr-3" : "px-3"
+      } select-none shrink-0 z-50 drag absolute top-0 left-0 right-0`}
     >
       {/* The bar's bottom edge, drawn under the tabs: the open tab covers it
           and joins the session's toolbar below. */}
       <span aria-hidden className="absolute inset-x-0 bottom-0 h-px bg-white/10 pointer-events-none" />
       {/* Logo + product name: hidden on phones to give the tab strip the
-          whole row. Desktop keeps the original 75 px left padding for
-          macOS traffic lights, plus the icon and brand. */}
-      <div className="hidden sm:flex items-center gap-2 pr-4 pl-[75px] md:pl-2" data-tauri-drag-region>
+          whole row. A Mac's window buttons have their room in the bar's own
+          padding. */}
+      <div className={`hidden sm:flex items-center gap-2 pr-4 ${NATIVE_WINDOW_BUTTONS ? "pl-2" : "pl-[75px] md:pl-2"}`} data-tauri-drag-region>
         <img src={logoUrl} alt="" draggable={false} className="h-6 w-auto max-w-[24px] object-contain select-none" />
         <span className="text-[12px] font-bold text-white tracking-tight">Submarine</span>
         {appVersion && (
@@ -2950,8 +2952,8 @@ function DesktopApp() {
           its own gesture nav / system back button, and the WebView window has
           no minimise or maximise affordance to surface — so the phone never
           shows the cluster, not even turned sideways, when it is as wide as a
-          desktop window. */}
-      {!IS_MOBILE && (
+          desktop window. A Mac shows its own buttons instead. */}
+      {!IS_MOBILE && !NATIVE_WINDOW_BUTTONS && (
         <div className="flex items-center h-full gap-1 no-drag">
           <button
             onClick={() => appWindow.minimize()}

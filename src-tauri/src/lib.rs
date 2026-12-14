@@ -29072,7 +29072,20 @@ pub fn run() {
     // geometry, not us, and the plugin's crate isn't compiled for them.
     // Only the main window's: one a tab moved into opens where it's put.
     #[cfg(desktop)]
-    let builder = builder.plugin(tauri_plugin_window_state::Builder::default().with_filter(|label| label == detach::MAIN).build());
+    let builder = {
+        let window_state = tauri_plugin_window_state::Builder::default()
+            .with_filter(|label| label == detach::MAIN);
+
+        // On macOS, native window decorations are controlled by the app config,
+        // not by a previously saved window state.
+        #[cfg(target_os = "macos")]
+        let window_state = window_state.with_state_flags(
+            tauri_plugin_window_state::StateFlags::all()
+                & !tauri_plugin_window_state::StateFlags::DECORATIONS,
+        );
+
+        builder.plugin(window_state.build())
+    };
     // Cross-platform URL opener — Android (Intent.ACTION_VIEW), Windows
     // (start), macOS (open), Linux (xdg-open). about.rs's open_external_url
     // dispatches through this so the same code path works in the desktop
