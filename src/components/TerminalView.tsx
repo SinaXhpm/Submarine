@@ -3,6 +3,7 @@ import { Terminal } from '@xterm/xterm';
 import { disposeTerminal } from '../util/xtermDispose';
 import { FitAddon } from '@xterm/addon-fit';
 import { SearchAddon, ISearchOptions } from '@xterm/addon-search';
+import { Unicode11Addon } from '@xterm/addon-unicode11';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import '@xterm/xterm/css/xterm.css';
@@ -1188,6 +1189,8 @@ const TerminalView = ({
     const searchAddon = new SearchAddon();
     searchAddonRef.current = searchAddon;
     term.loadAddon(searchAddon);
+    term.loadAddon(new Unicode11Addon());
+    term.unicode.activeVersion = '11';
     // The folder the shell says it is in (#245); xterm has no use of its own
     // for these. OSC 1337 carries other iTerm2 commands too, which stay ignored.
     const folder = (f: ShellFolder | null) => {
