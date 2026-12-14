@@ -27044,7 +27044,19 @@ pub fn run() {
     // Mobile builds skip this entirely: Android and iOS decide window
     // geometry, not us, and the plugin's crate isn't compiled for them.
     #[cfg(desktop)]
-    let builder = builder.plugin(tauri_plugin_window_state::Builder::default().build());
+    let builder = {
+        let window_state = tauri_plugin_window_state::Builder::default();
+
+        // On macOS, native window decorations are controlled by the app config,
+        // not by a previously saved window state.
+        #[cfg(target_os = "macos")]
+        let window_state = window_state.with_state_flags(
+            tauri_plugin_window_state::StateFlags::all()
+                & !tauri_plugin_window_state::StateFlags::DECORATIONS,
+        );
+
+        builder.plugin(window_state.build())
+    };
     // Cross-platform URL opener — Android (Intent.ACTION_VIEW), Windows
     // (start), macOS (open), Linux (xdg-open). about.rs's open_external_url
     // dispatches through this so the same code path works in the desktop

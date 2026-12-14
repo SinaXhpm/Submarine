@@ -23,7 +23,7 @@ import { useSlideOverFocus } from "./ui/slideOverFocus";
 import { RenameInput } from "./ui/renameInput";
 import { forgetServerBookmarks } from "./util/sftpBookmarks";
 import { useIsNarrow } from "./hooks/useViewport";
-import { IS_MOBILE } from "./util/platform";
+import { IS_MAC, IS_MOBILE } from "./util/platform";
 import { FONT_FAMILY_KEY, FONT_SIZE_KEY, FONT_SIZE_REQUEST, readFontFamily, readFontSize, requestedFontSize } from "./util/terminalFont";
 import { UI_FONT_FAMILY_KEY, applyFonts, readUiFontFamily } from "./util/uiFont";
 import { SCROLLBACK_KEY, readScrollback } from "./util/terminalScrollback";
@@ -1841,7 +1841,10 @@ function DesktopApp() {
         if (IS_MOBILE || target.closest('.no-drag')) return;
         toggleMaximize();
       }}
-      className="h-10 bg-[#08080a] flex items-center justify-between px-3 select-none shrink-0 z-50 drag absolute top-0 left-0 right-0"
+      className={`h-10 bg-[#08080a] flex items-center justify-between ${
+          IS_MAC ? "pl-[80px] pr-3" : "px-3"
+        } select-none shrink-0 z-50 drag absolute top-0 left-0 right-0`
+      }
     >
       {/* The bar's bottom edge, drawn under the tabs: the open tab covers it
           and joins the session's toolbar below. */}
@@ -2444,7 +2447,7 @@ function DesktopApp() {
           no minimise or maximise affordance to surface — so the phone never
           shows the cluster, not even turned sideways, when it is as wide as a
           desktop window. */}
-      {!IS_MOBILE && (
+      {!IS_MOBILE && !IS_MAC && (
         <div className="flex items-center h-full gap-1 no-drag">
           <button
             onClick={() => appWindow.minimize()}
