@@ -21,6 +21,7 @@ import { READABLE_CONTRAST, readBoldBright, readMinContrast, readScheme } from '
 import { readUseLocalShell } from '../util/terminalShell';
 import { sessionLogRequest } from '../util/sessionLog';
 import { holdTerminalInput, writeTerminal } from '../util/terminalWrite';
+import { attachMacImeGuard } from '../util/xtermInput';
 import { readUseSshAgent } from '../util/sshAgent';
 import { readSendKeepalives } from '../util/sessionKeep';
 import { IS_MOBILE, IS_ANDROID, IS_IOS, IS_MAC } from '../util/platform';
@@ -1638,9 +1639,12 @@ const TerminalView = ({
       if (e.inputType.startsWith("delete")) inputRef.current?.("\x7f");
       else if (e.inputType === "insertLineBreak" || e.inputType === "insertParagraph") inputRef.current?.("\r");
     };
+    let detachImeGuard: (() => void) | undefined;
     if (IS_ANDROID) {
       term.element?.addEventListener("keydown", onAndroidKeyDown, true);
       term.textarea?.addEventListener("input", onAndroidInput);
+    } else if (IS_MAC && !IS_IOS && term.element) {
+      detachImeGuard = attachMacImeGuard(term.element, () => Boolean(composingRef.current));
     }
 
     // ---- Copy on select / paste on right-click --------------------------------
@@ -2803,6 +2807,7 @@ const TerminalView = ({
       term.textarea?.removeEventListener("compositionend", onCompositionEnd);
       term.element?.removeEventListener("keydown", onAndroidKeyDown, true);
       term.textarea?.removeEventListener("input", onAndroidInput);
+      detachImeGuard?.();
       term.textarea?.removeEventListener('focus', onTextareaFocus);
       if (inputRef.current === handleData) inputRef.current = null;
       onResizeDisposable.dispose();
