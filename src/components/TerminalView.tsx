@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Terminal } from '@xterm/xterm';
 import { disposeTerminal } from '../util/xtermDispose';
+import { terminalRenderer } from '../util/terminalRenderer';
 import { FitAddon } from '@xterm/addon-fit';
 import { SearchAddon, ISearchOptions } from '@xterm/addon-search';
 import { Unicode11Addon } from '@xterm/addon-unicode11';
@@ -462,6 +463,7 @@ const TerminalView = ({
   onNewTerminalRef.current = onNewTerminal;
 
   const fitAddonRef = useRef<FitAddon | null>(null);
+  const rendererRef = useRef<ReturnType<typeof terminalRenderer> | null>(null);
   const searchAddonRef = useRef<SearchAddon | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const openedRef = useRef(false);
@@ -954,6 +956,7 @@ const TerminalView = ({
   }, [isActive]);
   // A pane of a split comes on screen without becoming the active terminal.
   useEffect(() => {
+    rendererRef.current?.setVisible(shown);
     if (!shown) return;
     const id = requestAnimationFrame(refit);
     return () => cancelAnimationFrame(id);
@@ -1144,6 +1147,7 @@ const TerminalView = ({
       drawBoldTextInBrightColors: readBoldBright(),
       minimumContrastRatio: readMinContrast() ? READABLE_CONTRAST : 1,
       allowProposedApi: true,
+      rescaleOverlappingGlyphs: true,
       // Inside a program that takes the mouse (vi with mouse=a, mc, htop) a
       // plain drag goes to the program, and xterm selects on Shift+drag
       // instead, as PuTTY does. A Mac has no such key by default: this turns
@@ -1252,6 +1256,10 @@ const TerminalView = ({
         if (!viewport._ignoreNextScrollEvent && box.scrollTop !== before) viewport._ignoreNextScrollEvent = true;
       };
     }
+
+    const renderer = terminalRenderer(term, () => { if (shownRef.current) refit(); });
+    rendererRef.current = renderer;
+    renderer.setVisible(shownRef.current);
 
     // The cursor blinks while the terminal is in use and holds still
     // CURSOR_BLINK_IDLE_MS after the last key, click or focus, the way Windows
@@ -2724,7 +2732,7 @@ const TerminalView = ({
       // Wait until the face is ready so xterm measures the real glyph width,
       // not the fallback's (a mis-measured cell leaves gaps or overlaps).
       const fonts = (document as any).fonts;
-      if (fonts?.load) fonts.load(`${size}px ${family}`).then(apply, apply);
+      if (fonts?.load) Promise.all([fonts.load(`${size}px ${family}`), fonts.load(`bold ${size}px ${family}`)]).then(apply, apply);
       else apply();
     };
     window.addEventListener('submarine-settings-changed', handleSettingsChange);
@@ -2839,6 +2847,8 @@ const TerminalView = ({
       unlistenPromise.then(unlisten => unlisten());
       searchAddon.dispose();
       searchAddonRef.current = null;
+      rendererRef.current = null;
+      renderer.dispose();
       disposeTerminal(term);
       // Only the PTY owner tears the backend PTY down on unmount.
       // Attach-only viewers unmount without closing so the primary
