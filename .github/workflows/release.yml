@@ -70,6 +70,14 @@ jobs:
             bundles: "deb,rpm,appimage"
             rust_target: x86_64-unknown-linux-gnu
 
+          # The same three bundles for arm64 Linux (Asahi on Apple Silicon,
+          # Raspberry Pi, ARM servers), built natively on GitHub's arm runner.
+          # No Arch package here: the archlinux image has no arm64 build.
+          - platform: ubuntu-22.04-arm
+            os_name: linux-arm64
+            bundles: "deb,rpm,appimage"
+            rust_target: aarch64-unknown-linux-gnu
+
     runs-on: ${{ matrix.platform }}
 
     steps:
@@ -181,7 +189,7 @@ jobs:
       # `linuxdeploy` (needs librsvg + libsoup3), and now also produces an
       # .rpm which requires the `rpm` package's `rpmbuild` binary.
       - name: Install Linux deps
-        if: matrix.os_name == 'linux-x64'
+        if: startsWith(matrix.os_name, 'linux')
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -340,7 +348,7 @@ jobs:
           [System.IO.Compression.ZipFile]::CreateFromDirectory($stage.FullName, $zip)
 
       - name: Stage artifacts (Linux)
-        if: matrix.os_name == 'linux-x64'
+        if: startsWith(matrix.os_name, 'linux')
         run: |
           mkdir -p artifacts
           # Tauri bundles land in target/.../release/bundle/{deb,rpm,appimage}/.
@@ -348,7 +356,9 @@ jobs:
           find "src-tauri/target/${{ matrix.rust_target }}/release/bundle" \
             \( -name "*.deb" -o -name "*.rpm" -o -name "*.AppImage" \) \
             -exec cp {} artifacts/ \;
-          find arch-build -maxdepth 1 -name "*.pkg.tar.zst" -exec cp {} artifacts/ \;
+          if [ -d arch-build ]; then
+            find arch-build -maxdepth 1 -name "*.pkg.tar.zst" -exec cp {} artifacts/ \;
+          fi
           ls -la artifacts/
 
       - name: Upload artifacts
