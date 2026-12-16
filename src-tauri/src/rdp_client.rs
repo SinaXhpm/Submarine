@@ -33,11 +33,13 @@ use ironrdp::core::{decode, decode_cursor, IntoOwned as _, ReadCursor, WriteBuf}
 use ironrdp::displaycontrol::client::DisplayControlClient;
 use ironrdp::dvc::DrdynvcClient;
 use ironrdp::graphics::image_processing::PixelFormat;
+use ironrdp::graphics::pointer::DecodedPointer;
 use ironrdp::input::{Database, MouseButton, MousePosition, Operation, Scancode, WheelRotations};
 use ironrdp::pdu::bitmap::{BitmapData, BitmapUpdateData, Compression};
 use ironrdp::pdu::fast_path::{FastPathHeader, FastPathUpdatePdu, Fragmentation, UpdateCode};
 use ironrdp::pdu::gcc::{ConnectionType, KeyboardType};
 use ironrdp::pdu::geometry::InclusiveRectangle;
+use ironrdp::pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags, SynchronizeFlags};
 use ironrdp::pdu::mcs::{decode_send_data_indication, SendDataIndicationCtx};
 use ironrdp::pdu::nego::SecurityProtocol;
 use ironrdp::pdu::slow_path::{decode_slow_path_bitmap, read_graphics_update_type, GraphicsUpdateType};
@@ -902,6 +904,10 @@ pub enum InputEvent {
     Wheel { vertical: bool, units: i16 },
     /// The page lost the keyboard: nothing may stay pressed on the server.
     ReleaseAll,
+    /// The lock keys as they are on this device: the server's are set the
+    /// same (else Num Lock could be on here and off there, and pressing it
+    /// swapped the two).
+    Sync { num: bool, caps: bool, scroll: bool },
 }
 
 /// How the refusal of a server without NLA starts; the RDP tab (rdpOptions.ts,
@@ -1224,9 +1230,14 @@ fn connector_config(login: &Login) -> connector::Config {
         platform: MajorPlatformType::IOS,
         #[cfg(not(any(windows, target_os = "macos", target_os = "android", target_os = "ios")))]
         platform: MajorPlatformType::UNIX,
-        // The page draws the local pointer; the server's isn't sent.
-        enable_server_pointer: false,
-        pointer_software_rendering: true,
+        // The server's pointer shapes (without this IronRDP drops them). They
+        // go to the page, which shows them as this device's pointer
+        // (`pointer_frame`); none is drawn into the picture: that is only done
+        // with software rendering, below.
+        enable_server_pointer: true,
+        // Shapes as a cursor takes them: plain alpha, and a pixel that inverts
+        // what is under it (the text I-beam) drawn in a pattern, not left out.
+        pointer_software_rendering: false,
         request_data: None,
         // The login goes in the logon info too (inside TLS: standard RDP
         // security is off), as mstsc does with a saved password: a server
@@ -1311,12 +1322,123 @@ fn union(a: &InclusiveRectangle, b: &InclusiveRectangle) -> InclusiveRectangle {
     }
 }
 
+/// A frame for the page: the server's mouse pointer, [3, what, w, h, x, y,
+/// RGBA rows] (little-endian u16s). What: 0 the standard arrow, 1 none (the
+/// server hid it), 2 the picture that follows, whose point (x, y) is the tip.
+fn pointer_frame(pointer: ServerPointer<'_>) -> Vec<u8> {
+    let mut f = vec![POINTER_FRAME];
+    match pointer {
+        ServerPointer::Picture(p)
+            if p.width > 0 && p.height > 0 && p.bitmap_data.len() >= usize::from(p.width) * usize::from(p.height) * 4 =>
+        {
+            f.push(2);
+            for v in [p.width, p.height, p.hotspot_x, p.hotspot_y] {
+                f.extend_from_slice(&v.to_le_bytes());
+            }
+            f.extend_from_slice(&p.bitmap_data[..usize::from(p.width) * usize::from(p.height) * 4]);
+        }
+        ServerPointer::Hidden => {
+            f.push(1);
+            f.extend([0; 8]);
+        }
+        // A picture that can't be read is the standard arrow too.
+        _ => {
+            f.push(0);
+            f.extend([0; 8]);
+        }
+    }
+    f
+}
+
+const POINTER_FRAME: u8 = 3;
+
+/// What the server says its pointer looks like.
+enum ServerPointer<'a> {
+    Standard,
+    Hidden,
+    Picture(&'a DecodedPointer),
+}
+
+/// A key from the page: set 1, bit 0x100 for an extended (E0) key.
+fn scancode(code: u16) -> Scancode {
+    Scancode::from_u8(code & 0x100 != 0, (code & 0xff) as u8)
+}
+
+const END: Scancode = Scancode::from_u8(true, 0x4f);
+const DELETE: Scancode = Scancode::from_u8(true, 0x53);
+
+/// The modifiers and the lock keys: a held one's repeats change nothing on
+/// the server, so they aren't sent.
+fn repeat_changes_nothing(sc: Scancode) -> bool {
+    matches!(sc.as_u8(), (false, 0x1d | 0x2a | 0x36 | 0x38 | 0x3a | 0x45 | 0x46) | (true, 0x1d | 0x38 | 0x5b | 0x5c))
+}
+
+/// What the session's keyboard keeps from one batch of input to the next.
+#[derive(Default)]
+struct Keys {
+    /// The End key that is down went to the server as Delete (Ctrl+Alt+End).
+    end_is_delete: bool,
+}
+
+/// The page's input as the server gets it, in order.
+/// - A key that is down already (this device repeats a held key) goes down
+///   again, without going up first. IronRDP's `Database` lets it go first,
+///   so a held Shift was many presses, and Windows took five of them for its
+///   Sticky Keys shortcut. A modifier's or a lock key's repeat isn't sent.
+/// - Ctrl+Alt+End is Ctrl+Alt+Del, as in Windows' own client: this device
+///   keeps Ctrl+Alt+Del for itself.
+/// - A release-all (the tab lost the keys) lets go of what was down before
+///   it, not of a key pressed after it in the same batch.
+fn to_server(db: &mut Database, keys: &mut Keys, events: Vec<InputEvent>) -> Vec<FastPathInputEvent> {
+    let mut fast = Vec::new();
+    for e in events {
+        match e {
+            InputEvent::ReleaseAll => {
+                fast.extend(db.release_all());
+                keys.end_is_delete = false;
+            }
+            InputEvent::Sync { num, caps, scroll } => {
+                let mut locks = SynchronizeFlags::empty();
+                locks.set(SynchronizeFlags::NUM_LOCK, num);
+                locks.set(SynchronizeFlags::CAPS_LOCK, caps);
+                locks.set(SynchronizeFlags::SCROLL_LOCK, scroll);
+                fast.push(FastPathInputEvent::SyncEvent(locks));
+            }
+            InputEvent::Key { code, down } => {
+                let mut sc = scancode(code);
+                if sc == END {
+                    let held = |code| db.is_key_pressed(Scancode::from_u8(false, code)) || db.is_key_pressed(Scancode::from_u8(true, code));
+                    // Not an End that was down before Ctrl and Alt: that one
+                    // is let go as End.
+                    if down && !keys.end_is_delete && !db.is_key_pressed(END) && held(0x1d) && held(0x38) {
+                        keys.end_is_delete = true;
+                    }
+                    if keys.end_is_delete {
+                        sc = DELETE;
+                        keys.end_is_delete = down;
+                    }
+                }
+                if down && db.is_key_pressed(sc) {
+                    if !repeat_changes_nothing(sc) {
+                        let (extended, code) = sc.as_u8();
+                        fast.push(FastPathInputEvent::KeyboardEvent(if extended { KeyboardFlags::EXTENDED } else { KeyboardFlags::empty() }, code));
+                    }
+                } else {
+                    fast.extend(db.apply([if down { Operation::KeyPressed(sc) } else { Operation::KeyReleased(sc) }]).into_vec());
+                }
+            }
+            other => fast.extend(db.apply(operations(vec![other])).into_vec()),
+        }
+    }
+    fast
+}
+
 fn operations(events: Vec<InputEvent>) -> Vec<Operation> {
     let mut ops = Vec::new();
     for e in events {
         match e {
             InputEvent::Key { code, down } => {
-                let sc = Scancode::from_u8(code & 0x100 != 0, (code & 0xff) as u8);
+                let sc = scancode(code);
                 ops.push(if down { Operation::KeyPressed(sc) } else { Operation::KeyReleased(sc) });
             }
             InputEvent::Text { ch, down } => {
@@ -1339,8 +1461,9 @@ fn operations(events: Vec<InputEvent>) -> Vec<Operation> {
             InputEvent::Wheel { vertical, units } => {
                 ops.push(Operation::WheelRotations(WheelRotations { is_vertical: vertical, rotation_units: units }))
             }
-            // The caller does it, from the database's own list of what's down.
-            InputEvent::ReleaseAll => {}
+            // The caller does these (`to_server`): a release-all from the
+            // database's own list of what's down, a sync isn't an operation.
+            InputEvent::ReleaseAll | InputEvent::Sync { .. } => {}
         }
     }
     ops
@@ -1515,6 +1638,10 @@ where
 
     let (mut reader, mut writer) = split_tokio_framed(framed);
     let mut db = Database::new();
+    let mut key_state = Keys::default();
+    // The server's pointer as last sent to the page, sent again when the page
+    // starts over (`Cmd::Redraw`).
+    let mut pointer: Option<Vec<u8>> = None;
     let mut dirty: Vec<InclusiveRectangle> = Vec::new();
     let mut tick = tokio::time::interval(FRAME_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1799,20 +1926,7 @@ where
                         return Ok("closed".into());
                     }
                     Some(Cmd::Input(events)) => {
-                        // In order: a release-all (the tab lost the keys) lets go
-                        // of what was down before it, not of a key pressed after
-                        // it in the same batch.
-                        let mut fast = Vec::new();
-                        let mut part = Vec::new();
-                        for e in events {
-                            if matches!(e, InputEvent::ReleaseAll) {
-                                fast.extend(db.apply(operations(std::mem::take(&mut part))).into_vec());
-                                fast.extend(db.release_all());
-                            } else {
-                                part.push(e);
-                            }
-                        }
-                        fast.extend(db.apply(operations(part)).into_vec());
+                        let fast = to_server(&mut db, &mut key_state, events);
                         stage.process_fastpath_input(&mut image, &fast).map_err(|e| format!("RDP: {e}"))?
                     }
                     Some(Cmd::PasteFiles(list, files, keys)) => {
@@ -1918,6 +2032,11 @@ where
                             right: image.width().saturating_sub(1),
                             bottom: image.height().saturating_sub(1),
                         });
+                        if let Some(p) = &pointer {
+                            if !frame(p.clone()) {
+                                return Ok("closed".into());
+                            }
+                        }
                         Vec::new()
                     }
                 },
@@ -1965,6 +2084,22 @@ where
                     }
                 }
                 ActiveStageOutput::Terminate(reason) => return Ok(format!("{reason}")),
+                // The pointer's shape over what is under it (a resize arrow on
+                // a window's edge, the I-beam over text). Where the server puts
+                // it isn't followed: the page can't move this device's pointer.
+                ActiveStageOutput::PointerDefault | ActiveStageOutput::PointerHidden | ActiveStageOutput::PointerBitmap(_) => {
+                    let f = pointer_frame(match &out {
+                        ActiveStageOutput::PointerHidden => ServerPointer::Hidden,
+                        ActiveStageOutput::PointerBitmap(p) => ServerPointer::Picture(p.as_ref()),
+                        _ => ServerPointer::Standard,
+                    });
+                    if pointer.as_ref() != Some(&f) {
+                        if !frame(f.clone()) {
+                            return Ok("closed".into());
+                        }
+                        pointer = Some(f);
+                    }
+                }
                 ActiveStageOutput::DeactivateAll => {
                     // The server starts the desktop over (a new size, mostly):
                     // the deactivation-reactivation sequence, then a new image.
@@ -2942,5 +3077,114 @@ mod tests {
             ],
         );
         assert_eq!(ops.len(), 4);
+    }
+
+    fn key(code: u16, down: bool) -> InputEvent {
+        InputEvent::Key { code, down }
+    }
+
+    /// The keys that go to the server: (up, extended, code).
+    fn sent_keys(fast: Vec<FastPathInputEvent>) -> Vec<(bool, bool, u8)> {
+        fast.into_iter()
+            .map(|e| match e {
+                FastPathInputEvent::KeyboardEvent(f, code) => (f.contains(KeyboardFlags::RELEASE), f.contains(KeyboardFlags::EXTENDED), code),
+                other => panic!("only keys: {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_held_key_goes_down_again_without_going_up_and_a_held_modifier_goes_down_once() {
+        // Why: IronRDP's own database lets a key that is down go up first.
+        let mut plain = Database::new();
+        let _ = plain.apply([Operation::KeyPressed(Scancode::from_u8(false, 0x2a))]);
+        assert_eq!(plain.apply([Operation::KeyPressed(Scancode::from_u8(false, 0x2a))]).len(), 2, "a release, then a press");
+        let (mut db, mut keys) = (Database::new(), Keys::default());
+        // Shift held (the device repeats it), then A held: Shift goes down
+        // once (five times down and up was Windows' Sticky Keys shortcut), A
+        // down twice, nothing goes up.
+        let fast = to_server(&mut db, &mut keys, vec![key(0x2a, true), key(0x2a, true), key(0x2a, true), key(0x1e, true), key(0x1e, true)]);
+        assert_eq!(sent_keys(fast), [(false, false, 0x2a), (false, false, 0x1e), (false, false, 0x1e)]);
+        let fast = to_server(&mut db, &mut keys, vec![key(0x1e, false), key(0x2a, false)]);
+        assert_eq!(sent_keys(fast), [(true, false, 0x1e), (true, false, 0x2a)]);
+        // An extended key keeps its flag when it repeats.
+        let fast = to_server(&mut db, &mut keys, vec![key(0x14b, true), key(0x14b, true), key(0x14b, false)]);
+        assert_eq!(sent_keys(fast), [(false, true, 0x4b), (false, true, 0x4b), (true, true, 0x4b)]);
+        // Nor do the other modifiers, the Windows keys or the lock keys repeat.
+        for code in [0x36, 0x1d, 0x11d, 0x38, 0x138, 0x15b, 0x15c, 0x3a, 0x45, 0x46] {
+            let fast = to_server(&mut db, &mut keys, vec![key(code, true), key(code, true), key(code, false)]);
+            assert_eq!(sent_keys(fast).len(), 2, "{code:#x}");
+        }
+    }
+
+    #[test]
+    fn ctrl_alt_end_is_ctrl_alt_del() {
+        let (mut db, mut keys) = (Database::new(), Keys::default());
+        // End's repeat and its release are Delete's too, also once Ctrl and
+        // Alt are up.
+        let fast = to_server(
+            &mut db,
+            &mut keys,
+            vec![key(0x1d, true), key(0x38, true), key(0x14f, true), key(0x14f, true), key(0x1d, false), key(0x38, false), key(0x14f, false)],
+        );
+        assert_eq!(
+            sent_keys(fast),
+            [(false, false, 0x1d), (false, false, 0x38), (false, true, 0x53), (false, true, 0x53), (true, false, 0x1d), (true, false, 0x38), (true, true, 0x53)]
+        );
+        assert!(!db.is_key_pressed(DELETE) && !db.is_key_pressed(END) && !keys.end_is_delete);
+        // The right Ctrl and Alt too.
+        let fast = to_server(&mut db, &mut keys, vec![key(0x11d, true), key(0x138, true), key(0x14f, true), key(0x14f, false), key(0x138, false), key(0x11d, false)]);
+        assert_eq!(sent_keys(fast)[2..4], [(false, true, 0x53), (true, true, 0x53)]);
+        // End alone, or with Ctrl only, is End.
+        let fast = to_server(&mut db, &mut keys, vec![key(0x1d, true), key(0x14f, true), key(0x14f, false), key(0x1d, false)]);
+        assert_eq!(sent_keys(fast), [(false, false, 0x1d), (false, true, 0x4f), (true, true, 0x4f), (true, false, 0x1d)]);
+        // An End held before Ctrl and Alt stays End.
+        let fast = to_server(
+            &mut db,
+            &mut keys,
+            vec![key(0x14f, true), key(0x1d, true), key(0x38, true), key(0x14f, true), key(0x14f, false), key(0x38, false), key(0x1d, false)],
+        );
+        assert_eq!(
+            sent_keys(fast),
+            [(false, true, 0x4f), (false, false, 0x1d), (false, false, 0x38), (false, true, 0x4f), (true, true, 0x4f), (true, false, 0x38), (true, false, 0x1d)]
+        );
+        // The tab losing the keys lets go of Delete with the rest; the next End is End.
+        let fast = to_server(&mut db, &mut keys, vec![key(0x1d, true), key(0x38, true), key(0x14f, true), InputEvent::ReleaseAll]);
+        assert_eq!(sent_keys(fast).iter().filter(|k| k.0).count(), 3);
+        assert!(!keys.end_is_delete && !db.is_key_pressed(DELETE));
+        let fast = to_server(&mut db, &mut keys, vec![key(0x14f, true), key(0x14f, false)]);
+        assert_eq!(sent_keys(fast), [(false, true, 0x4f), (true, true, 0x4f)]);
+    }
+
+    #[test]
+    fn the_lock_keys_are_set_as_they_are_on_this_device() {
+        let e: InputEvent = serde_json::from_str(r#"{"t":"sync","num":true,"caps":false,"scroll":true}"#).unwrap();
+        let fast = to_server(&mut Database::new(), &mut Keys::default(), vec![e, key(0x45, true)]);
+        match fast.as_slice() {
+            [FastPathInputEvent::SyncEvent(locks), FastPathInputEvent::KeyboardEvent(_, 0x45)] => {
+                assert_eq!(*locks, SynchronizeFlags::NUM_LOCK | SynchronizeFlags::SCROLL_LOCK)
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(include_str!("../../src/components/RemoteScreen.tsx").contains(r#"t: "sync""#), "RemoteScreen sends the sync");
+    }
+
+    #[test]
+    fn the_pointer_goes_to_the_page_as_a_frame() {
+        // Its shapes come (IronRDP drops them unless the server pointer is on),
+        // as pictures, not drawn into the desktop.
+        let config = connector_config(&login_with(Graphics::default()));
+        assert!(config.enable_server_pointer && !config.pointer_software_rendering);
+        let p = DecodedPointer { width: 2, height: 1, hotspot_x: 1, hotspot_y: 0, bitmap_data: vec![1, 2, 3, 4, 5, 6, 7, 8] };
+        assert_eq!(pointer_frame(ServerPointer::Picture(&p)), [3, 2, 2, 0, 1, 0, 1, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(pointer_frame(ServerPointer::Standard), [3, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(pointer_frame(ServerPointer::Hidden), [3, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
+        // A picture without all its pixels, or with none, is the standard arrow.
+        let short = DecodedPointer { bitmap_data: vec![0; 7], ..p };
+        assert_eq!(pointer_frame(ServerPointer::Picture(&short))[1], 0);
+        let empty = DecodedPointer { width: 0, height: 0, hotspot_x: 0, hotspot_y: 0, bitmap_data: Vec::new() };
+        assert_eq!(pointer_frame(ServerPointer::Picture(&empty))[1], 0);
+        assert_eq!(POINTER_FRAME, 3);
+        assert!(include_str!("../../src/components/RemoteScreen.tsx").contains("kind === 3"), "RemoteScreen reads the pointer frame");
     }
 }
