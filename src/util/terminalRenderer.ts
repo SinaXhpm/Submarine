@@ -1,6 +1,7 @@
 import { CanvasAddon } from '@xterm/addon-canvas';
 import { WebglAddon } from '@xterm/addon-webgl';
 import type { Terminal } from '@xterm/xterm';
+import { IS_MOBILE } from './platform';
 
 const MAX_WEBGL_TERMINALS = 8;
 let activeWebgl = 0;
@@ -48,6 +49,9 @@ export function terminalRenderer(term: Terminal, refit: () => void) {
 
   return {
     setVisible(visible: boolean) {
+      // A phone or tablet keeps xterm's own DOM renderer for now: WebGL is
+      // only tested on the desktop so far.
+      if (IS_MOBILE) return;
       window.clearTimeout(releaseTimer);
       idleWebgl.delete(release);
       if (!visible) {
