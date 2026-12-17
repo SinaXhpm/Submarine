@@ -690,17 +690,18 @@ async fn answer(
             // refuse a history with an empty answer in it, so every later
             // message in the chat would fail. The chat says what happened,
             // and Retry asks again.
-            let note = if reply.stop == Stop::CutOff {
-                "The reply reached the output limit before any answer."
-            } else {
-                "The model sent an empty reply."
+            let note = match reply.stop {
+                Stop::CutOff => format!("The reply reached the output limit ({}) before any answer.", out_limit(ep.kind, &settings, caps.as_ref())),
+                Stop::ContextFull => CONTEXT_FULL_NOTE.to_string(),
+                _ => "The model sent an empty reply.".to_string(),
             };
+            let tag = if reply.stop == Stop::ContextFull { "context_full" } else { "empty" };
             with_store_at(generation, move |s| {
-                s.add_note(chat_id, "empty", note)?;
+                s.add_note(chat_id, tag, &note)?;
                 s.save()
             })
             .await?;
-            return Ok("empty".into());
+            return Ok(if reply.stop == Stop::ContextFull { "context_full".into() } else { "empty".into() });
         }
         let calls: Vec<(String, String, Value)> = reply
             .turn
@@ -713,6 +714,7 @@ async fn answer(
             .collect();
         let stop_name = match reply.stop {
             Stop::CutOff => "cut_off",
+            Stop::ContextFull => "context_full",
             _ => "end",
         };
         let thinking: Vec<String> = reply
@@ -751,6 +753,13 @@ async fn answer(
         if !pending.is_empty() {
             ui["calls"] = Value::Array(pending);
         }
+        // A reply that stopped early says why, so the chat doesn't read as a
+        // whole answer: an output limit and a full context want different things.
+        let cut_note: Option<(&str, String)> = match reply.stop {
+            Stop::CutOff => Some(("cut_off", format!("The reply reached the output limit ({}) and was cut off.", out_limit(ep.kind, &settings, caps.as_ref())))),
+            Stop::ContextFull => Some(("context_full", CONTEXT_FULL_NOTE.to_string())),
+            _ => None,
+        };
         debug_assert_eq!(reply.turn.role, Role::Assistant);
         let (turn, wire, model, k, ui2) = (reply.turn.clone(), reply.wire.clone(), reply.model.clone(), key.clone(), ui.clone());
         let assistant_seq = with_store_at(generation, move |s| {
@@ -758,8 +767,8 @@ async fn answer(
             if let Some(c) = &context {
                 s.set_meta(&format!("context:{chat_id}"), c)?;
             }
-            if stop_name == "cut_off" {
-                s.add_note(chat_id, "cut_off", "The reply reached the output limit and was cut off.")?;
+            if let Some((tag, text)) = &cut_note {
+                s.add_note(chat_id, tag, text)?;
             }
             s.save()?;
             Ok(seq)
@@ -771,8 +780,12 @@ async fn answer(
         }
 
         // Every call gets its answer before anything else is sent.
-        let records = if reply.stop == Stop::CutOff {
-            calls.iter().map(|(id, name, input)| act::unanswered(id, name, input, "not run: the reply was cut off by the output limit")).collect()
+        let records = if let Some(why) = match reply.stop {
+            Stop::CutOff => Some("not run: the reply was cut off by the output limit"),
+            Stop::ContextFull => Some("not run: the chat filled the model's context window"),
+            _ => None,
+        } {
+            calls.iter().map(|(id, name, input)| act::unanswered(id, name, input, why)).collect()
         } else if let Some(crew) = crew.as_mut() {
             let step = act::Step { app, run_id, stop: stop.clone(), emit: send_ev };
             act::run_calls(&step, crew, &calls).await
@@ -807,8 +820,10 @@ async fn answer(
         .await?;
         history.extend(entries);
         *last_user = seq;
-        if stop_name == "cut_off" {
-            return Ok("cut_off".into());
+        // Cut off by the output limit, or by a full context: the calls of such
+        // a turn were not run, and asking again would end the same way.
+        if stop_name != "end" {
+            return Ok(stop_name.into());
         }
         if *stop.borrow() {
             finish_failed(generation, chat_id, seq, None, true).await?;
@@ -842,6 +857,21 @@ fn context_used(kind: Kind, u: &provider::Usage) -> u64 {
         Kind::Anthropic => u.input + u.cache_read + u.cache_write,
         Kind::OpenAi | Kind::Compat => u.input,
     }
+}
+
+/// What the chat says when the model's context window is full: raising the
+/// output limit does nothing against this, so it says what does help.
+const CONTEXT_FULL_NOTE: &str = "This chat no longer fits in the model's context window, so the reply was cut off. \
+Continue in a new chat, which starts from a summary of this one, or pick a model with a larger context window.";
+
+/// How many tokens the model may write in one reply, as the request says it:
+/// what the chat asks for, capped by what the model takes. Anthropic sends a
+/// default when the chat asks for nothing; the others leave it to the provider.
+fn out_limit(kind: Kind, settings: &provider::Settings, caps: Option<&ModelCaps>) -> String {
+    if kind != Kind::Anthropic && settings.max_tokens.is_none() {
+        return "the provider's default".to_string();
+    }
+    format!("{} tokens", provider::anthropic::output_limit(settings, caps))
 }
 
 /// The model's input limit, when it is known: Anthropic says it in its models
@@ -990,9 +1020,10 @@ pub async fn summarize(app: &tauri::AppHandle, chat_id: i64, generation: u64, st
             let t = r.turn.text();
             if t.trim().is_empty() {
                 Err("[AI] EMPTY_SUMMARY: the model sent no summary; try again".into())
-            } else if r.stop == Stop::CutOff {
+            } else if matches!(r.stop, Stop::CutOff | Stop::ContextFull) {
                 // Said, so the new chat doesn't take half a summary for all of it.
-                Ok(format!("{}\n\n[The summary was cut off here by the output limit.]", t.trim_end()))
+                let why = if r.stop == Stop::ContextFull { "the chat filled the model's context window" } else { "the output limit" };
+                Ok(format!("{}\n\n[The summary was cut off here by {why}.]", t.trim_end()))
             } else {
                 Ok(t)
             }

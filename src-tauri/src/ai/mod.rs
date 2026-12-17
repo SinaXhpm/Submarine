@@ -778,10 +778,21 @@ pub async fn ai_chat_create(app: tauri::AppHandle, db: tauri::State<'_, crate::D
                 } else {
                     (prompt::server(facts.as_ref(), &tag), tools::definitions())
                 };
+                // The folder this server's chats used last, when it is still
+                // there: the new chat opens on it, with the workspace tools
+                // from the start, so nothing about the chat changes later.
+                let workspace = last_workspace(s, uuid)?;
+                let tools = match &workspace {
+                    Some(_) => workspace::with_tools(&tools, workspace::ChatKind::One),
+                    None => tools,
+                };
                 let id = s.create_chat("New chat", Some((uuid, label)), &system, &tools, &settings)?;
                 s.set_meta(&format!("note_tag:{id}"), &tag)?;
                 if let Some(f) = facts {
                     s.set_chat_facts(id, &serde_json::to_string(f).map_err(|e| e.to_string())?)?;
+                }
+                if let Some(f) = &workspace {
+                    s.set_meta(&format!("workspace:{id}"), f)?;
                 }
                 s.set_meta(&format!("last_chat:{uuid}"), &id.to_string())?;
                 id
@@ -1047,6 +1058,29 @@ pub fn servers_note_due(s: &mut Store, chat_id: i64, sessions: &HashMap<String, 
     Ok(Some(text))
 }
 
+/// The folder the last chat about this server used, when it is still a
+/// folder: a folder that was renamed, taken off or unplugged is forgotten
+/// instead, so a new chat never opens on a path that isn't there. On a phone
+/// a chat has no workspace folder at all.
+fn last_workspace(s: &mut Store, uuid: &str) -> Result<Option<String>, String> {
+    #[cfg(mobile)]
+    {
+        let _ = (s, uuid);
+        Ok(None)
+    }
+    #[cfg(desktop)]
+    {
+        let Some(kept) = s.meta(&format!("workspace_last:{uuid}"))? else { return Ok(None) };
+        match workspace::check_folder(&kept) {
+            Ok(f) => Ok(Some(f)),
+            Err(_) => {
+                s.del_meta(&format!("workspace_last:{uuid}"))?;
+                Ok(None)
+            }
+        }
+    }
+}
+
 /// The note about the chat's workspace folder, when the model hasn't been
 /// told about it as it is now: a folder picked, changed or taken away. Only
 /// for a chat that has the workspace tools.
@@ -1138,6 +1172,16 @@ pub async fn ai_chat_workspace(db: tauri::State<'_, crate::DbState>, chat_id: i6
                     s.set_meta(&format!("workspace:{chat_id}"), f)?;
                 }
                 None => s.del_meta(&format!("workspace:{chat_id}"))?,
+            }
+            // The next chat about this server starts in the same folder: one
+            // server, one folder, kept until it is changed or taken away. A
+            // chat with several servers, or none, speaks for no single server.
+            if let (false, Some(uuid)) = (chat.multi, chat.server_uuid.as_deref()) {
+                let key = format!("workspace_last:{uuid}");
+                match &folder {
+                    Some(f) => s.set_meta(&key, f)?,
+                    None => s.del_meta(&key)?,
+                }
             }
             s.save()?;
             s.chat_view(chat_id)

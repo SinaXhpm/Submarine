@@ -1279,6 +1279,12 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
   // The tool is shown without the terminal: always in a compact window, by
   // choice in a roomy one.
   const toolAlone = isCompact || toolFull;
+  // Read by callbacks that keep one identity for the whole session (showing
+  // the AI terminal), so they see how the panel stands now.
+  const toolFullRef = useRef(toolFull);
+  toolFullRef.current = toolFull;
+  const compactRef = useRef(isCompact);
+  compactRef.current = isCompact;
   // Nothing to toggle in a compact window, where the tool is always alone.
   const fullToggle = isCompact ? null : (
     <FullToggle full={toolFull} onToggle={() => setToolFullPersisted(!toolFull)} />
@@ -1319,9 +1325,16 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
   const confirmRef = useRef(confirm);
   confirmRef.current = confirm;
   const insertTarget = terminals.some(t => t.id === userTab && !t.ai && !t.away) ? userTab : (terminals.find(t => !t.ai && !t.away)?.id ?? null);
+  // Shows the AI terminal, and makes room for it: with the tool panel alone
+  // on screen the terminals are hidden, so adding the tab alone would look
+  // like nothing happened. Full screen goes off; in a compact window, where
+  // the tool is always alone, the panel steps aside (its tab button brings
+  // it back).
   const showAiTerminal = useCallback(() => {
     setTerminals(prev => (prev.some(t => t.id === aiTermId) ? prev : [...prev, { id: aiTermId, title: 'AI', ai: true }]));
     showTab(aiTermId);
+    if (toolFullRef.current) setToolFullPersisted(false);
+    if (compactRef.current) setActiveTool(null);
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [aiTermId]);
   // The AI terminal's Ctrl+C stops every run that acts through this session,

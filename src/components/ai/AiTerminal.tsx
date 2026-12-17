@@ -264,15 +264,23 @@ export const AiTerminal = ({ feed, active, onStop }: Props) => {
     // live. Calls of the current run are left out of the replay: the run's
     // own events carry them.
     let gone = false;
-    let unsubscribe = () => {};
+    // While the chat's earlier commands are being read, live events only go
+    // to the feed's own list, which the replay ends with: written now they
+    // would come twice, or before what came before them.
+    let reading = false;
+    let turn = 0;
     const startOver = async (chatId: number | null) => {
+      const token = ++turn;
+      reading = true;
       term.reset();
       shown.clear();
       filters.clear();
-      if (chatId == null) return;
+      if (chatId == null) { reading = false; return; }
       let records: CallRecord[] = [];
       try { records = await ai.terminalReplay(chatId); } catch { /* the chat may be gone */ }
-      if (gone || feed.chatId() !== chatId) return;
+      // A newer start owns the terminal, and `reading` with it.
+      if (gone || turn !== token) return;
+      if (feed.chatId() !== chatId) { reading = false; return; }
       const current = feed.current();
       const inRun = new Set(current.flatMap((e) => (e.type === "tool_call" || e.type === "tool_result" ? [e.call_id] : [])));
       // A chat with several servers: this session's server's commands only (a
@@ -286,10 +294,10 @@ export const AiTerminal = ({ feed, active, onStop }: Props) => {
         term.write(`${DIM("──")}\r\n`);
       }
       current.forEach(onEvent);
+      reading = false;
     };
-    void startOver(feed.chatId()).then(() => {
-      if (!gone) unsubscribe = feed.subscribe(onEvent);
-    });
+    const unsubscribe = feed.subscribe((e) => { if (!reading) onEvent(e); });
+    void startOver(feed.chatId());
     const offChat = feed.onChat((id) => { void startOver(id); });
 
     const ro = new ResizeObserver(() => { try { fit.fit(); } catch { /* hidden */ } });

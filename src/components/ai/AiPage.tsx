@@ -5,7 +5,7 @@ import { useIsCompact } from "../../hooks/useViewport";
 import { ChatPanel } from "./ChatPanel";
 import { ActivityView } from "./ActivityView";
 import { AiSettings } from "./AiSettings";
-import { ai, errText, AI_OPEN_EVENT, AI_OPEN_SERVER_EVENT, type AiOpenDetail, type AiOpenServerDetail, type ChatSummary, type ProviderView } from "../../util/aiApi";
+import { ai, errText, AI_OPEN_EVENT, AI_OPEN_SERVER_EVENT, type AiEvent, type AiOpenDetail, type AiOpenServerDetail, type ChatSummary, type ProviderView } from "../../util/aiApi";
 
 // The AI page: every chat, saved on this device, in one list. Kept mounted
 // while the app runs (as Monitor is), so a reply going on in the background
@@ -63,24 +63,38 @@ export const AiPage = ({ active, openSessions, serverNames }: Props) => {
   // The providers and their keys, over the page: the same as Settings → AI
   // assistant, without leaving it.
   const [settingsOpen, setSettingsOpen] = useState(false);
-  // The open chat is answering: its cards wait on this view, so it stays.
-  const [pageBusy, setPageBusy] = useState(false);
-  const [held, setHeld] = useState(false);
-  const busyRef = useRef(false);
-  busyRef.current = pageBusy;
-  const openRef = useRef(open);
-  openRef.current = open;
-  useEffect(() => { if (!pageBusy) setHeld(false); }, [pageBusy]);
+  // The chats this page is answering in: the open one, and the ones it keeps
+  // going out of sight. Their panels stay, so a run goes on, its cards wait
+  // where they were, and the chat is as it was when it comes back.
+  const [answering, setAnswering] = useState<number[]>([]);
+  const onChatBusy = useCallback((id: number, on: boolean) => {
+    setAnswering((prev) => (on ? (prev.includes(id) ? prev : [...prev, id]) : prev.filter((x) => x !== id)));
+  }, []);
 
-  /** Opens a chat, unless the open one is answering. */
+  /** Opens a chat. A chat answering meanwhile keeps answering. */
   const switchTo = useCallback((id: number | null) => {
-    if (busyRef.current && id !== openRef.current) {
-      setHeld(true);
-      return false;
-    }
-    setHeld(false);
     setOpen(id);
     return true;
+  }, []);
+
+  // The calls waiting for the user, by chat, so a chat answering out of sight
+  // can say that one of its cards waits.
+  const pending = useRef(new Map<number, Set<string>>());
+  const [waiting, setWaiting] = useState<Record<number, number>>({});
+  const runEvent = useCallback((id: number, e: AiEvent) => {
+    const p = pending.current;
+    const calls = p.get(id) ?? new Set<string>();
+    if (!p.has(id)) p.set(id, calls);
+    if (e.type === "run_started") calls.clear();
+    if (e.type === "tool_call" && e.needs === "approval") calls.add(e.call_id);
+    if (e.type === "tool_running" || e.type === "tool_result") calls.delete(e.call_id);
+    if (e.type === "run_finished") p.delete(id);
+    const counts: Record<number, number> = {};
+    p.forEach((set, chat) => { if (set.size) counts[chat] = set.size; });
+    setWaiting((prev) => {
+      const same = Object.keys(counts).length === Object.keys(prev).length && Object.entries(counts).every(([k, n]) => prev[Number(k)] === n);
+      return same ? prev : counts;
+    });
   }, []);
 
   // Only the last load's answer counts: an earlier one, with another search
@@ -127,18 +141,14 @@ export const AiPage = ({ active, openSessions, serverNames }: Props) => {
 
   // The list refreshes while a chat answers in the background.
   useEffect(() => {
-    if (!active || !chats.some((c) => c.state === "running")) return;
+    if (!active || (!chats.some((c) => c.state === "running") && answering.length === 0)) return;
     const t = window.setInterval(() => void reloadChats(), 3000);
     return () => window.clearInterval(t);
-  }, [active, chats, reloadChats]);
+  }, [active, chats, answering.length, reloadChats]);
 
   const servers = useMemo(() => [...new Map([...allServers, ...serversOf(chats)]).entries()], [allServers, chats]);
 
   const newChat = async () => {
-    if (busyRef.current) {
-      setHeld(true);
-      return;
-    }
     try {
       // A plain chat: servers picked in it make it one with several (free
       // while it has no messages: nothing is read again).
@@ -197,12 +207,56 @@ export const AiPage = ({ active, openSessions, serverNames }: Props) => {
   }
 
   const showList = !compact || open === null;
-  const showChat = !compact || open !== null;
   // The list's notes. A narrow page hides the list while a chat is open, so
-  // there they show in the chat, under its bar: Back held while the chat
-  // answers, or "Open the server" turned down, says why.
-  const heldNote = held && <div className="shrink-0 m-2 text-[11.5px] text-amber-300 bg-amber-500/10 border border-amber-500/20 rounded-lg px-3 py-2">The open chat is answering. Wait for it, or stop it, to open another.</div>;
+  // there they show in the chat, under its bar: "Open the server" turned
+  // down, say, says why.
   const errorNote = error && <div className="shrink-0 m-2 text-[11.5px] text-rose-300 bg-rose-500/10 border border-rose-500/20 rounded-lg px-3 py-2">{error}</div>;
+
+  // The chats still answering while another one is open. They keep going;
+  // this says so, and opens them, so an answer or a call waiting for you is
+  // never lost behind a switch.
+  const away = answering.filter((id) => id !== open);
+  const awayWaiting = away.reduce((n, id) => n + (waiting[id] ?? 0), 0);
+  const awayNote = away.length > 0 && (
+    <div className="shrink-0 m-2 text-[11.5px] text-zinc-400 bg-white/[0.03] border border-white/10 rounded-lg px-3 py-2 flex items-center gap-2">
+      <Loader2 size={11} className="animate-spin text-primary shrink-0" />
+      <span className="flex-1 min-w-0 truncate" dir="auto">
+        {away.length === 1
+          ? `${chats.find((c) => c.id === away[0])?.title ?? "Another chat"} is still answering.`
+          : `${away.length} other chats are still answering.`}
+        {awayWaiting > 0 && <span className="text-amber-300"> {awayWaiting === 1 ? "A call waits for you." : `${awayWaiting} calls wait for you.`}</span>}
+      </span>
+      {away.length === 1 && (
+        <button type="button" onClick={() => switchTo(away[0])} className="shrink-0 h-7 px-2 rounded-lg border border-white/10 text-[11px] text-zinc-300 hover:bg-white/5">Open it</button>
+      )}
+    </div>
+  );
+
+  // The open chat, and every chat still answering: each keeps its panel, in
+  // one list, by chat, so a switch moves none of them. Out of sight a panel
+  // is hidden, and takes no focus and no key.
+  const mounted = open == null ? answering : [open, ...away];
+  const panels = mounted.map((id) => {
+    const shown = id === open;
+    return (
+      <div key={id} className={shown ? "flex-1 flex min-h-0 min-w-0" : "hidden"} inert={shown ? undefined : ""}>
+        <ChatPanel
+          chatId={id}
+          providers={providers}
+          onChanged={() => void reloadChats()}
+          onDeleted={() => { if (shown) setOpen(null); onChatBusy(id, false); void reloadChats(); }}
+          onBack={compact && shown ? () => void switchTo(null) : undefined}
+          sessions={openSessions ?? {}}
+          onContinued={(next) => { if (shown) setOpen(next); void reloadChats(); }}
+          onOpenServer={openServer}
+          onRunEvent={(e) => runEvent(id, e)}
+          onBusy={(on) => onChatBusy(id, on)}
+          elsewhere={!answering.includes(id) && chats.find((c) => c.id === id)?.state === "running"}
+          banner={shown && !showList ? <>{awayNote}{errorNote}</> : undefined}
+        />
+      </div>
+    );
+  });
 
   return (
     <div className="relative flex-1 flex min-h-0 min-w-0">
@@ -270,7 +324,7 @@ export const AiPage = ({ active, openSessions, serverNames }: Props) => {
             )}
           </div>
           {notice && <div className="m-2 text-[11.5px] text-amber-300 bg-amber-500/10 border border-amber-500/20 rounded-lg px-3 py-2">{notice}</div>}
-          {heldNote}
+          {awayNote}
           {errorNote}
           <div className="flex-1 min-h-0 overflow-y-auto p-2 space-y-1">
             {chats.length === 0 && <p className="text-[12px] text-zinc-500 text-center mt-6">No chats yet.</p>}
@@ -282,7 +336,8 @@ export const AiPage = ({ active, openSessions, serverNames }: Props) => {
                 className={`w-full text-left px-3 py-2 rounded-xl border transition-all ${open === c.id ? "bg-primary/10 border-primary/20" : "border-transparent hover:bg-white/[0.04]"}`}
               >
                 <div className="flex items-center gap-1.5">
-                  {c.state === "running" && <Loader2 size={11} className="animate-spin text-primary shrink-0" />}
+                  {(c.state === "running" || answering.includes(c.id)) && <Loader2 size={11} className="animate-spin text-primary shrink-0" />}
+                  {!!waiting[c.id] && <span className="shrink-0 text-[10px] text-amber-300">waits for you</span>}
                   {c.state === "failed" && <span className="h-1.5 w-1.5 rounded-full bg-rose-400 shrink-0" title="No answer" />}
                   <span className="text-[12.5px] text-zinc-100 truncate" dir="auto">{c.title}</span>
                 </div>
@@ -302,25 +357,9 @@ export const AiPage = ({ active, openSessions, serverNames }: Props) => {
           )}
         </div>
       )}
-      {showChat && (
-        open !== null ? (
-          <ChatPanel
-            key={open}
-            chatId={open}
-            providers={providers}
-            onChanged={() => void reloadChats()}
-            onDeleted={() => { setOpen(null); void reloadChats(); }}
-            onBack={compact ? () => void switchTo(null) : undefined}
-            sessions={openSessions ?? {}}
-            onContinued={(id) => { setOpen(id); void reloadChats(); }}
-            onOpenServer={openServer}
-            onBusy={setPageBusy}
-            elsewhere={!pageBusy && chats.find((c) => c.id === open)?.state === "running"}
-            banner={showList ? undefined : <>{heldNote}{errorNote}</>}
-          />
-        ) : (
-          <div className="flex-1 flex items-center justify-center text-[13px] text-zinc-500">Pick a chat, or start a new one.</div>
-        )
+      {panels}
+      {!compact && open === null && (
+        <div className="flex-1 flex items-center justify-center text-[13px] text-zinc-500">Pick a chat, or start a new one.</div>
       )}
       </div>
     </div>

@@ -43,8 +43,8 @@ export interface LevelChange {
  * no; errors are thrown for the caller to show.
  * - Auto asks whenever it would be saved anew, from Full access too: Full
  *   access ends with the session, Auto stays on.
- * - Full access needs the open session, and its "I'm sure" button waits 5
- *   seconds: time to read what it allows.
+ * - Full access needs the open session, and its "I'm sure" button is pressed
+ *   twice: the first press arms it, so it is never turned on in passing.
  * - The other levels ask nothing: they are all below Auto.
  */
 export const useLevelChange = () => {
@@ -67,7 +67,8 @@ export const useLevelChange = () => {
         okLabel: "I'm sure",
         destructive: true,
         safeDefault: true,
-        okDelaySeconds: 5,
+        okTwoStep: true,
+        okAgainLabel: "Press again: full access",
       });
       if (!ok) return false;
       await ai.setLevel(serverUuid, "full", { sessionId });

@@ -11,7 +11,7 @@ import { ServerBar, ServerPicker, CONVERT_NOTE, type ChatServer } from "./Server
 import {
   ai, consentNeeded, consentNote, errText, undoChangedQuestion, CONTEXT_WARN, AI_CHATS_DELETED_EVENT, AI_LEVEL_EVENT,
   type AiChatsDeletedDetail, type AiEvent, type AiLevelDetail, type Answer, type CallRecord, type ChatItem, type ChatSettings, type ChatView, type ContextUse, type Level, type LevelInfo,
-  type ProviderView, type Usage,
+  type ModelInfo, type ProviderView, type Usage,
 } from "../../util/aiApi";
 import { feedOf, type AiFeed } from "../../util/aiEvents";
 import { useAiServers, sessionsOf, connectServer } from "../../util/aiServers";
@@ -120,6 +120,11 @@ const DRAWER_KEY = "submarine-ai-options-open";
 const readDrawer = () => {
   try { return localStorage.getItem(DRAWER_KEY) === "1"; } catch { return false; }
 };
+
+/** Each provider's models, as it last named them, for as long as the app
+ *  runs. Reading them is a call to the provider, so the Model picker asks
+ *  once; its reload button asks again. */
+const modelLists = new Map<number, ModelInfo[]>();
 
 /** A label above a field in the options drawer. */
 const Field = ({ label, children }: { label: string; children: ReactNode }) => (
@@ -478,6 +483,40 @@ export const ChatPanel = ({
     return () => { gone = true; };
   }, [settings?.provider_id, settings?.model, provider]);
 
+  // The provider's models, for the Model picker and the output limit's hint.
+  // Read when the options drawer opens, once per provider for as long as the
+  // app runs; the reload button in the picker reads them again.
+  const [models, setModels] = useState<ModelInfo[] | null>(null);
+  const [modelsBusy, setModelsBusy] = useState(false);
+  const [modelsError, setModelsError] = useState<string | null>(null);
+  const providerId = settings?.provider_id ?? null;
+  const loadModels = useCallback(async (again: boolean) => {
+    if (!providerId) return;
+    const kept = modelLists.get(providerId);
+    if (kept && !again) { setModels(kept); return; }
+    setModelsBusy(true);
+    setModelsError(null);
+    try {
+      const list = await ai.models(providerId);
+      modelLists.set(providerId, list);
+      if (alive.current) setModels(list);
+    } catch (e) {
+      // No list: the picker keeps the model it has and takes a typed one.
+      if (alive.current) { setModels(null); setModelsError(errText(e)); }
+    } finally {
+      if (alive.current) setModelsBusy(false);
+    }
+  }, [providerId]);
+  useEffect(() => {
+    setModelsError(null);
+    setModels(providerId ? modelLists.get(providerId) ?? null : null);
+  }, [providerId]);
+  useEffect(() => {
+    if (drawer && providerId && !modelLists.has(providerId)) void loadModels(false);
+  }, [drawer, providerId, loadModels]);
+  /** The most the model takes as output, when the provider said so. */
+  const modelCap = models?.find((m) => m.id === settings?.model)?.max_output ?? null;
+
   const setDrawer = (open: boolean) => {
     setDrawerState(open);
     try { localStorage.setItem(DRAWER_KEY, open ? "1" : "0"); } catch { /* not kept */ }
@@ -556,11 +595,11 @@ export const ChatPanel = ({
       } else if (e.type === "tool_result") {
         uuid = e.record.server ?? callServer.current.get(e.call_id);
       } else {
-        routed.all.forEach((f) => f.emit(e));
+        routed.all.forEach((f) => f.emit(e, chatId));
       }
-      if (uuid) routed.by[uuid]?.emit(e);
+      if (uuid) routed.by[uuid]?.emit(e, chatId);
     } else {
-      runFeed.current?.emit(e);
+      runFeed.current?.emit(e, chatId);
     }
     setLive((cur) => reduce(cur ?? fresh(""), e));
     if (e.type === "run_finished") {
@@ -569,7 +608,7 @@ export const ChatPanel = ({
       void load().then(() => setLive(null));
       changedRef.current();
     }
-  }, [load]);
+  }, [load, chatId]);
 
   /** Asks once per provider before anything goes to it. The yes is for the
    *  host the dialog names: if the provider's address changed since this
@@ -839,12 +878,27 @@ export const ChatPanel = ({
     setMenu(false);
     const t = await prompt({
       title: "Max output tokens",
-      message: "Empty means the provider's default.",
+      message: modelCap
+        ? `Empty means the provider's default. This model writes at most ${modelCap.toLocaleString()} tokens in a reply, whatever is asked for here.`
+        : "Empty means the provider's default.",
       initialValue: settings?.max_tokens ? String(settings.max_tokens) : "",
       validate: (v) => (v.trim() === "" || /^[1-9]\d{0,6}$/.test(v.trim()) ? null : "A whole number from 1"),
     });
     if (t == null) return;
     void change({ max_tokens: t.trim() ? Number(t.trim()) : null });
+  };
+
+  /** A model id that the provider's list doesn't have. */
+  const typeModel = async () => {
+    const m = await prompt({
+      title: "Model id",
+      message: "The id the provider knows this model by.",
+      initialValue: settings?.model ?? "",
+      validate: (v) => (v.trim() ? null : "An id, as the provider writes it"),
+    });
+    if (m == null) return;
+    const id = m.trim();
+    if (id && id !== settings?.model) void change({ model: id });
   };
 
   // As a terminal's links ask. The host gets a line of its own: an address
@@ -1059,7 +1113,16 @@ export const ChatPanel = ({
                   </select>
                 </Field>
                 <Field label="Model">
-                  <ModelField value={settings?.model ?? ""} disabled={running} onCommit={(m) => m !== settings?.model && void change({ model: m })} />
+                  <ModelPicker
+                    value={settings?.model ?? ""}
+                    models={models}
+                    busy={modelsBusy}
+                    error={modelsError}
+                    disabled={running}
+                    onPick={(m) => void change({ model: m })}
+                    onType={() => void typeModel()}
+                    onReload={() => void loadModels(true)}
+                  />
                 </Field>
               </div>
               <div className="flex flex-wrap items-end gap-x-4 gap-y-2">
@@ -1078,8 +1141,12 @@ export const ChatPanel = ({
                   </Field>
                 )}
                 <Field label="Max output">
-                  <button type="button" disabled={running} onClick={() => void setMaxTokens()} className="h-10 sm:h-8 px-2 rounded-lg border border-white/10 bg-zinc-950 text-[12px] text-zinc-200 text-left hover:bg-white/5">
-                    {settings?.max_tokens ? `${settings.max_tokens.toLocaleString()} tokens` : "Provider's default"}
+                  <button type="button" disabled={running} onClick={() => void setMaxTokens()}
+                    title={modelCap && settings?.max_tokens && settings.max_tokens > modelCap ? `${settings.max_tokens.toLocaleString()} asked for, but this model writes at most ${modelCap.toLocaleString()} tokens in a reply.` : undefined}
+                    className="h-10 sm:h-8 px-2 rounded-lg border border-white/10 bg-zinc-950 text-[12px] text-zinc-200 text-left hover:bg-white/5">
+                    {!settings?.max_tokens ? "Provider's default"
+                      : modelCap && settings.max_tokens > modelCap ? `${modelCap.toLocaleString()} tokens (model's most)`
+                      : `${settings.max_tokens.toLocaleString()} tokens`}
                   </button>
                 </Field>
                 {kind === "anthropic" && (
@@ -1392,27 +1459,56 @@ export const ChatPanel = ({
   );
 };
 
-/** A model name the user can type; committed on Enter or when the field loses focus. */
-const ModelField = ({ value, disabled, onCommit }: { value: string; disabled: boolean; onCommit: (m: string) => void }) => {
-  const [v, setV] = useState(value);
-  useEffect(() => setV(value), [value]);
-  const commit = () => {
-    const m = v.trim();
-    if (m) onCommit(m);
-    else setV(value);
-  };
+/** The value of the option that asks for an id instead of picking one. An id
+ *  no provider would answer with, so it can't collide with a model. */
+const TYPE_MODEL = "\u0000type";
+
+/** The chat's model, picked from the ones its provider lists. A model that
+ *  isn't listed — one too new for the list, or a name an OpenAI-compatible
+ *  server takes without listing — is kept as it is, and can be typed. */
+const ModelPicker = ({ value, models, busy, error, disabled, onPick, onType, onReload }: {
+  value: string;
+  models: ModelInfo[] | null;
+  busy: boolean;
+  error: string | null;
+  disabled: boolean;
+  onPick: (m: string) => void;
+  onType: () => void;
+  onReload: () => void;
+}) => {
+  const listed = !!value && !!models?.some((m) => m.id === value);
   return (
-    <input
-      aria-label="Model"
-      disabled={disabled}
-      value={v}
-      dir="ltr"
-      spellCheck={false}
-      onChange={(e) => setV(e.target.value)}
-      onBlur={commit}
-      onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); commit(); } }}
-      className="h-10 sm:h-8 w-full min-w-0 px-2 bg-zinc-950 border border-white/10 rounded-lg text-[12px] text-zinc-200 font-mono"
-    />
+    <div className="flex items-center gap-1 min-w-0">
+      <select
+        aria-label="Model"
+        dir="ltr"
+        disabled={disabled}
+        className="h-10 sm:h-8 flex-1 min-w-0 px-2 bg-zinc-950 border border-white/10 rounded-lg text-[12px] text-zinc-200"
+        value={value}
+        onChange={(e) => {
+          const m = e.target.value;
+          if (m === TYPE_MODEL) onType();
+          else if (m && m !== value) onPick(m);
+        }}
+      >
+        {!value && <option value="">{busy ? "Reading the models…" : "Pick a model"}</option>}
+        {!listed && value && <option value={value}>{value}</option>}
+        {models?.map((m) => (
+          <option key={m.id} value={m.id}>{m.name && m.name !== m.id ? `${m.name} (${m.id})` : m.id}</option>
+        ))}
+        <option value={TYPE_MODEL}>Type an id…</option>
+      </select>
+      <button
+        type="button"
+        disabled={disabled || busy}
+        onClick={onReload}
+        aria-label="Read the models again"
+        title={error ? `Couldn't read the models: ${error}` : "Read the models again"}
+        className={`${barIcon} border border-white/10 ${error ? "text-amber-400" : "text-zinc-400"} hover:bg-white/5 disabled:opacity-40`}
+      >
+        {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RotateCcw className="h-3.5 w-3.5" />}
+      </button>
+    </div>
   );
 };
 
@@ -1449,7 +1545,7 @@ const Item = ({ item, onOpenLink, onInsert, onReport, undoFor, nameOf, undone }:
   undone: number[];
 }) => {
   if (item.kind === "note") {
-    const warn = item.note === "refused" || item.note === "cut_off" || item.note === "empty" || item.note === "hidden";
+    const warn = item.note === "refused" || item.note === "cut_off" || item.note === "context_full" || item.note === "empty" || item.note === "hidden";
     return <div className={`text-center text-[11px] ${warn ? "text-amber-400/90" : "text-zinc-500"}`} dir="auto">{item.text}</div>;
   }
   if (item.kind === "user") {
