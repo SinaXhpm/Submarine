@@ -120,6 +120,9 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-process:2.10.0")
     // BiometricPrompt for quick unlock (SubmarinePlugin.kt, #166).
     implementation("androidx.biometric:biometric:1.1.0")
+    // USB serial adapters (UsbSerial.kt, #479): FTDI, CP210x, CH34x, Prolific, CDC-ACM. MIT.
+    // 3.10.0: from 3.11 on it needs Kotlin 2's standard library, which this project's Kotlin 1.9 can't read.
+    implementation("com.github.mik3y:usb-serial-for-android:3.10.0")
     testImplementation("junit:junit:4.13.2")
     androidTestImplementation("androidx.test.ext:junit:1.1.4")
     androidTestImplementation("androidx.test.espresso:espresso-core:3.5.0")

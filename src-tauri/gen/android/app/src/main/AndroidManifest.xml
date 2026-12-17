@@ -29,6 +29,8 @@
 
     <!-- AndroidTV support -->
     <uses-feature android:name="android.software.leanback" android:required="false" />
+    <!-- USB serial adapters (#479): used when there, not needed to install. -->
+    <uses-feature android:name="android.hardware.usb.host" android:required="false" />
 
     <!--
         allowBackup="false" + dataExtractionRules disables Android's Auto Backup
