@@ -4323,17 +4323,39 @@ mod sync_engine_tests {
         assert_eq!(decrypt_entity(&blob, &dek2).unwrap(), b"{\"host\":\"h\"}");
     }
 
-    // The poller dials a server itself, so one behind a jump host isn't
-    // monitored (it was dialed directly, around the jump host).
+    // A server behind a jump host is monitored through it, as its terminal
+    // goes (#472): the jump host with its own saved login, one level.
     #[test]
-    fn a_server_behind_a_jump_host_is_not_monitored() {
+    fn a_server_behind_a_jump_host_is_monitored_through_it() {
         let (a, _h) = device("A");
-        a.execute("INSERT INTO servers(name,host,port) VALUES('hop','j.example',22)", []).unwrap();
-        a.execute("INSERT INTO servers(name,host,port,jump_host_id) VALUES('web','w.example',22,(SELECT id FROM servers WHERE name='hop'))", []).unwrap();
+        a.execute("INSERT INTO servers(name,host,port,username,password,auth_type) VALUES('hop','j.example',2201,'jumper','jpw','custom_pass')", []).unwrap();
+        a.execute(
+            "INSERT INTO servers(name,host,port,username,password,auth_type,proxy_type,proxy_host,proxy_port,jump_host_id)
+             VALUES('web','w.example',22,'webber','wpw','custom_pass','socks5','p.example',1080,(SELECT id FROM servers WHERE name='hop'))",
+            [],
+        )
+        .unwrap();
         let id = |n: &str| a.query_row("SELECT id FROM servers WHERE name=?1", [n], |r| r.get::<_, i32>(0)).unwrap();
+        let web = resolve_node_auth_for_monitor(&a, id("web")).unwrap();
+        assert_eq!((web.host.as_str(), web.username.as_str(), web.password.as_deref()), ("w.example", "webber", Some("wpw")));
+        let hop = web.jump.as_deref().expect("through the jump host");
+        assert_eq!((hop.host.as_str(), hop.port, hop.username.as_str(), hop.password.as_deref()), ("j.example", 2201, "jumper", Some("jpw")));
+        assert_eq!(hop.name.as_deref(), Some("hop"));
+        // The jump host is reached straight, as the terminal reaches it, and has no jump host of its own.
+        assert_eq!(hop.proxy_type, "none");
+        assert!(hop.jump.is_none());
+        // The jump host alone is a server like any other.
+        let alone = resolve_node_auth_for_monitor(&a, id("hop")).unwrap();
+        assert_eq!(alone.host, "j.example");
+        assert!(alone.jump.is_none());
+
+        // A jump host that isn't an SSH server, or isn't there any more, is said.
+        a.execute("UPDATE servers SET protocol='rdp' WHERE name='hop'", []).unwrap();
         let err = resolve_node_auth_for_monitor(&a, id("web")).err().unwrap();
-        assert!(err.contains("jump host"), "{err}");
-        assert_eq!(resolve_node_auth_for_monitor(&a, id("hop")).unwrap().host, "j.example");
+        assert!(err.contains("only an SSH server can be gone through"), "{err}");
+        a.execute("UPDATE servers SET jump_host_id=9999 WHERE name='web'", []).unwrap();
+        let err = resolve_node_auth_for_monitor(&a, id("web")).err().unwrap();
+        assert!(err.contains("isn't there any more"), "{err}");
     }
 
     fn device(node: &str) -> (Connection, std::sync::Arc<hlc::Hlc>) {
@@ -28382,11 +28404,38 @@ fn resolve_node_auth_for_monitor(
     if row.get::<_, Option<String>>(13).ok().flatten().as_deref() == Some("rdp") {
         return Err("an RDP server can't be monitored".into());
     }
-    // The poller dials the server itself; one behind a jump host would be
-    // reached around it, or not at all.
-    if row.get::<_, Option<i64>>(14).ok().flatten().is_some() {
-        return Err("a server reached through a jump host can't be monitored yet".into());
-    }
+    // Through its saved jump host, as its terminal goes (#472): one level,
+    // the jump host with its own saved login (`resolve_jump_auth`, which
+    // refuses one that isn't an SSH server) and reached the way the terminal
+    // reaches it, by this server's network card when it has one.
+    let jump = match row.get::<_, Option<i64>>(14).ok().flatten() {
+        Some(jid) => {
+            let jid = i32::try_from(jid).map_err(|_| "the jump host this server goes through isn't there any more".to_string())?;
+            let (j_host, j_port, j_user, j_password, j_key, j_agent) =
+                resolve_jump_auth(conn, jid)?.ok_or("the jump host this server goes through isn't there any more")?;
+            let (j_key, j_passphrase) = match j_key {
+                Some((pem, passphrase, _name)) => (Some(pem), passphrase),
+                None => (None, None),
+            };
+            Some(Box::new(monitor::NodeAuth {
+                host: j_host,
+                port: u16::try_from(j_port).map_err(|_| format!("the jump host's port {j_port} isn't one"))?,
+                username: j_user,
+                password: j_password,
+                private_key: j_key,
+                passphrase: j_passphrase,
+                // As in the terminal: no saved proxy on the way to the jump host.
+                proxy_type: "none".into(),
+                proxy_host: None,
+                proxy_port: None,
+                via_agent: j_agent,
+                card: server_card_choice(conn, node_id).or_else(|| server_card_choice(conn, jid)),
+                jump: None,
+                name: server_display_name(conn, jid),
+            }))
+        }
+        None => None,
+    };
 
     let (username, password, key_id) = if auth_type == "vault" {
         (c_user.unwrap_or_default(), c_pass, c_key)
@@ -28430,6 +28479,8 @@ fn resolve_node_auth_for_monitor(
         proxy_port: proxy_port.map(|p| p as u16),
         via_agent: auth_type == "agent",
         card: server_card_choice(conn, node_id),
+        jump,
+        name: None,
     })
 }
 

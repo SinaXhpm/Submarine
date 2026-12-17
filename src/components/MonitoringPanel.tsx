@@ -424,9 +424,8 @@ const MonitoringPanel = ({ servers, addLog, active = true }: Props) => {
 
   const availableToAdd = useMemo(
     // Only an SSH server has a shell to read numbers from (not RDP, issue
-    // #3, or telnet, #179), and one reached directly: the poller doesn't go
-    // through a jump host.
-    () => servers.filter((s: any) => (s.protocol ?? "ssh") === "ssh" && !s.jump_host_id && !rows.some((r) => r.node_id === s.id)),
+    // #3, or telnet, #179). One behind a jump host is read through it (#472).
+    () => servers.filter((s: any) => (s.protocol ?? "ssh") === "ssh" && !rows.some((r) => r.node_id === s.id)),
     [servers, rows]
   );
   const anyRunning = rows.some((r) => !r.paused);
