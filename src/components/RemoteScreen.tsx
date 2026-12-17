@@ -1,7 +1,7 @@
-import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from "react";
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { Keyboard, Loader2 } from "lucide-react";
-import { IS_MOBILE } from "../util/platform";
+import { IS_MAC, IS_MOBILE } from "../util/platform";
 import { codeForKey, scancodeFor } from "../util/scancodes";
 import { useT } from "../i18n";
 
@@ -50,7 +50,44 @@ type Ev =
   | { t: "move"; x: number; y: number }
   | { t: "button"; b: number; down: boolean }
   | { t: "wheel"; vertical: boolean; units: number }
-  | { t: "releaseall" };
+  | { t: "releaseall" }
+  | { t: "sync"; num: boolean; caps: boolean; scroll: boolean };
+
+// The lock keys: pressed, they change the server's lock too, so what it has
+// is checked again at the next key.
+const LOCK_KEYS = new Set(["NumLock", "CapsLock", "ScrollLock"]);
+
+// A Mac (or an iPad) has no Num Lock: its keypad always types digits, so the
+// server's stays on.
+const NUM_LOCK_ALWAYS_ON = IS_MAC;
+
+// The server's mouse pointer (RDP): the standard arrow, none, or a picture
+// with its tip at (x, y).
+type ServerPointer = "default" | "none" | { image: ImageData; x: number; y: number };
+
+/** The CSS cursor for the server's pointer, drawn `ratio` times its size
+ *  (as the desktop is drawn), at most 128 pixels a side (the most browsers
+ *  show). */
+function cursorFor(p: ServerPointer, ratio: number): string {
+  if (p === "default" || p === "none") return p;
+  const { width: pw, height: ph } = p.image;
+  // Close to its own size: kept sharp.
+  const k = Math.min(Math.abs(ratio - 1) < 0.05 ? 1 : ratio, 128 / pw, 128 / ph);
+  const w = Math.max(1, Math.round(pw * k)), h = Math.max(1, Math.round(ph * k));
+  const own = document.createElement("canvas");
+  own.width = pw;
+  own.height = ph;
+  own.getContext("2d")?.putImageData(p.image, 0, 0);
+  let shown = own;
+  if (w !== pw || h !== ph) {
+    shown = document.createElement("canvas");
+    shown.width = w;
+    shown.height = h;
+    shown.getContext("2d")?.drawImage(own, 0, 0, w, h);
+  }
+  const x = Math.min(w - 1, Math.round((p.x * w) / pw)), y = Math.min(h - 1, Math.round((p.y * h) / ph));
+  return `url(${shown.toDataURL("image/png")}) ${x} ${y}, default`;
+}
 
 type Props = {
   sessionId: string;
@@ -62,10 +99,13 @@ type Props = {
   resizeCommand: string;
   /** The desktop's size as a part of the tab's (1 unless chosen lower). */
   scale?: number;
+  /** The server takes this device's lock keys (RDP): sent before a key when
+   *  they may differ from what it has. */
+  syncLocks?: boolean;
 };
 
 const RemoteScreen = forwardRef<RemoteScreenHandle, Props>(
-  ({ sessionId, active, connected, inputCommand, resizeCommand, scale = 1 }, ref) => {
+  ({ sessionId, active, connected, inputCommand, resizeCommand, scale = 1, syncLocks = false }, ref) => {
     const t = useT();
     const boxRef = useRef<HTMLDivElement | null>(null);
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -115,6 +155,15 @@ const RemoteScreen = forwardRef<RemoteScreenHandle, Props>(
     const fit = desk && box.w > 0 ? (() => { const k = Math.min(box.w / desk.w, box.h / desk.h); return { w: Math.floor(desk.w * k), h: Math.floor(desk.h * k) }; })() : null;
     const fitRef = useRef(fit);
     fitRef.current = fit;
+    // The server's pointer, shown at the size the desktop is drawn. A phone
+    // has no pointer to show it as.
+    const [serverPointer, setServerPointer] = useState<ServerPointer>("default");
+    const pointerRatio = fit && desk ? fit.w / desk.w : 1;
+    const cursor = useMemo(() => (IS_MOBILE ? undefined : cursorFor(serverPointer, pointerRatio)), [serverPointer, pointerRatio]);
+    // The lock keys as last sent to the server (num, caps, scroll); null when
+    // it may have others (a new connection, the keys were elsewhere, a lock
+    // key went to it).
+    const sentLocks = useRef<string | null>(null);
     // A zoomed desktop still covers the tab: it can't be panned off it.
     const clampView = (z: number, x: number, y: number) => {
       const f = fitRef.current;
@@ -160,6 +209,8 @@ const RemoteScreen = forwardRef<RemoteScreenHandle, Props>(
       newChannel: () => {
         paintedRef.current = false;
         setPainted(false);
+        setServerPointer("default");
+        sentLocks.current = null;
         const gen = ++channelGen.current;
         unacked.current = 0;
         const ch = new Channel<ArrayBuffer>();
@@ -193,6 +244,16 @@ const RemoteScreen = forwardRef<RemoteScreenHandle, Props>(
             if (!paintedRef.current) {
               paintedRef.current = true;
               setPainted(true);
+            }
+          } else if (kind === 3 && buf.byteLength >= 10 && !IS_MOBILE) {
+            // The server's pointer: [3, what, w, h, x, y, RGBA rows], what
+            // 0 the arrow, 1 none, 2 the picture (rdp_client.rs, pointer_frame).
+            const what = v.getUint8(1);
+            const w = v.getUint16(2, true), h = v.getUint16(4, true);
+            if (what === 2 && w > 0 && h > 0 && buf.byteLength >= 10 + w * h * 4) {
+              setServerPointer({ image: new ImageData(new Uint8ClampedArray(buf.slice(10, 10 + w * h * 4)), w, h), x: v.getUint16(6, true), y: v.getUint16(8, true) });
+            } else {
+              setServerPointer(what === 1 ? "none" : "default");
             }
           }
         };
@@ -318,9 +379,27 @@ const RemoteScreen = forwardRef<RemoteScreenHandle, Props>(
     };
 
     // ---- keyboard ----
+    // The server's lock keys set as this device's before a key that isn't one
+    // (Num Lock on here and off there typed arrows on the keypad, and pressing
+    // it swapped the two).
+    const syncLocksFor = (e: React.KeyboardEvent) => {
+      if (!syncLocks || e.repeat) return;
+      if (LOCK_KEYS.has(e.code)) {
+        sentLocks.current = null;
+        return;
+      }
+      const num = NUM_LOCK_ALWAYS_ON || e.getModifierState("NumLock");
+      const caps = e.getModifierState("CapsLock");
+      const scroll = e.getModifierState("ScrollLock");
+      const now = `${num}${caps}${scroll}`;
+      if (sentLocks.current === now) return;
+      sentLocks.current = now;
+      send({ t: "sync", num, caps, scroll });
+    };
     const onKey = (down: boolean) => (e: React.KeyboardEvent) => {
       if (e.nativeEvent.isComposing) return;
       const code = scancodeFor(e.code);
+      if (down) syncLocksFor(e);
       if (code !== null) {
         send({ t: "key", code, key: e.key, down });
         e.preventDefault();
@@ -333,6 +412,8 @@ const RemoteScreen = forwardRef<RemoteScreenHandle, Props>(
     const onBlur = () => {
       held.current.clear();
       send({ t: "releaseall" });
+      // The lock keys may change while the keys are elsewhere.
+      sentLocks.current = null;
     };
 
     // ---- touch (a phone): tap is a click, a long press a right click,
@@ -502,7 +583,7 @@ const RemoteScreen = forwardRef<RemoteScreenHandle, Props>(
           tabIndex={0}
           aria-label={t("Remote desktop")}
           className="outline-none touch-none"
-          style={fit ? { width: fit.w, height: fit.h, transform: view.z === 1 ? undefined : `translate(${view.x}px, ${view.y}px) scale(${view.z})`, transformOrigin: "center" } : { display: "none" }}
+          style={fit ? { width: fit.w, height: fit.h, cursor, transform: view.z === 1 ? undefined : `translate(${view.x}px, ${view.y}px) scale(${view.z})`, transformOrigin: "center" } : { display: "none" }}
           onMouseMove={onMouseMove}
           onMouseDown={onMouseDown}
           onMouseUp={onMouseUp}

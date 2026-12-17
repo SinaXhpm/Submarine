@@ -480,31 +480,6 @@ export default function VncSessionView({ session, displayName, onClose, onStatus
         </div>
       </div>
 
-      {connected && serverCopy !== null && (
-        <div role="status" className="shrink-0 px-3 py-1.5 flex items-center gap-2 border-b border-white/5 bg-primary/10 text-[11.5px] text-zinc-200">
-          <span className="min-w-0 truncate">{t("Text was copied on the server ({count} characters).", { count: serverCopy.length })}</span>
-          <button
-            onClick={() => copyText(serverCopy).then(() => {
-              watch.copiedHere(serverCopy);
-              setServerCopy(null);
-            }, () => {})}
-            className="shrink-0 h-6 px-2 rounded-md bg-primary/20 text-primary hover:bg-primary/30 font-semibold"
-          >
-            {t("Copy it here")}
-          </button>
-          <button onClick={() => setServerCopy(null)} aria-label={t("Dismiss")} className="ml-auto shrink-0 text-zinc-500 hover:text-zinc-300">
-            <X size={12} />
-          </button>
-        </div>
-      )}
-      {connected && pasteNote !== null && (
-        <div role="status" className="shrink-0 px-3 py-1.5 flex items-center gap-2 border-b border-white/5 bg-amber-500/10 text-[11.5px] text-amber-200">
-          <span className="min-w-0">{pasteNote}</span>
-          <button onClick={() => setPasteNote(null)} aria-label={t("Dismiss")} className="ml-auto shrink-0 text-zinc-500 hover:text-zinc-300">
-            <X size={12} />
-          </button>
-        </div>
-      )}
       <div className="relative flex-1 min-h-0 flex flex-col" onKeyDownCapture={onPasteKey}>
         <RemoteScreen
           ref={screenRef}
@@ -534,6 +509,38 @@ export default function VncSessionView({ session, displayName, onClose, onStatus
                 ))}
               </div>
             </div>
+          </div>
+        )}
+      </div>
+      {/* Notes about the session lie over the top of the desktop, below the
+          bar. As rows above it, each one that came or went gave the desktop a
+          new size, which the server took as a resize (some start the session
+          over for it). Outside the screen's box: a paste key here isn't the
+          server's. */}
+      <div className="absolute top-9 inset-x-0 z-20 flex flex-col bg-shade-141417 shadow-lg shadow-black/40 empty:hidden">
+        {connected && serverCopy !== null && (
+          <div role="status" className="shrink-0 px-3 py-1.5 flex items-center gap-2 border-b border-white/5 bg-primary/10 text-[11.5px] text-zinc-200">
+            <span className="min-w-0 truncate">{t("Text was copied on the server ({count} characters).", { count: serverCopy.length })}</span>
+            <button
+              onClick={() => copyText(serverCopy).then(() => {
+                watch.copiedHere(serverCopy);
+                setServerCopy(null);
+              }, () => {})}
+              className="shrink-0 h-6 px-2 rounded-md bg-primary/20 text-primary hover:bg-primary/30 font-semibold"
+            >
+              {t("Copy it here")}
+            </button>
+            <button onClick={() => setServerCopy(null)} aria-label={t("Dismiss")} className="ml-auto shrink-0 text-zinc-500 hover:text-zinc-300">
+              <X size={12} />
+            </button>
+          </div>
+        )}
+        {connected && pasteNote !== null && (
+          <div role="status" className="shrink-0 px-3 py-1.5 flex items-center gap-2 border-b border-white/5 bg-amber-500/10 text-[11.5px] text-amber-200">
+            <span className="min-w-0">{pasteNote}</span>
+            <button onClick={() => setPasteNote(null)} aria-label={t("Dismiss")} className="ml-auto shrink-0 text-zinc-500 hover:text-zinc-300">
+              <X size={12} />
+            </button>
           </div>
         )}
       </div>
