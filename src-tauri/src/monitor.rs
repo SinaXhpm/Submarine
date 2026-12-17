@@ -225,6 +225,15 @@ pub struct NodeAuth {
     /// looked for at every check: one that isn't there fails the check.
     #[serde(default)]
     pub card: Option<crate::netcard::Choice>,
+    /// The saved jump host the node is reached through, the way its terminal
+    /// is (`ssh -J`): logged in to with its own saved login, then a channel
+    /// through it to the node. One level, as in the terminal.
+    #[serde(default)]
+    pub jump: Option<Box<NodeAuth>>,
+    /// The server's name, for `~/.ssh/config` (its Host alias) and for
+    /// messages. Set for a jump host.
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 /// A user-defined metric. The probe loop wraps each command in BEGIN/END
@@ -447,6 +456,8 @@ async fn run_poller(
     let node_id = entry.node_id;
     let mut last: Option<RawSnapshot> = None;
     let mut handle: Option<russh::client::Handle<MonitorHandler>> = None;
+    // The jump host's connection the node's goes through, kept as long.
+    let mut via: Option<russh::client::Handle<MonitorHandler>> = None;
     let mut backoff = Duration::from_secs(2);
     let backoff_max = Duration::from_secs(60);
 
@@ -541,6 +552,7 @@ async fn run_poller(
         if *entry.paused.lock().await {
             mark_disconnected(&app, &entry, None).await;
             handle = None;
+            via = None;
             // Pause should NOT count as outage: clear streak so a resume
             // doesn't instantly fire a recovered event.
             {
@@ -567,7 +579,7 @@ async fn run_poller(
         // stop signal so a Stop (profile switch, app close, toggle-off) during
         // a slow or hung handshake tears the poller down at once, instead of
         // waiting out the connect/handshake budget (up to connect_timeout * 2).
-        if handle.as_ref().map(|h| h.is_closed()).unwrap_or(true) {
+        if handle.as_ref().map(|h| h.is_closed()).unwrap_or(true) || via.as_ref().is_some_and(|v| v.is_closed()) {
             let (target, agent_config) = match with_ssh_config(&auth, &node_name).await {
                 Ok(t) => t,
                 Err(why) => {
@@ -583,7 +595,9 @@ async fn run_poller(
             };
             // Read at each connect, so a change in Settings counts from the next one.
             let use_agent = USE_AGENT.load(Ordering::Relaxed);
-            let via_agent = login_uses_agent(&target, use_agent);
+            let via_agent = login_uses_agent(&target, use_agent) || target.jump.as_deref().is_some_and(|j| login_uses_agent(j, use_agent));
+            // Two logins through a jump host: twice the time.
+            let limit = connect_limit(connect_timeout, via_agent) * if target.jump.is_some() { 2 } else { 1 };
             if via_agent {
                 let stopped = entry.agent_stopped.lock().await.clone();
                 if let Some(why) = stopped {
@@ -600,13 +614,14 @@ async fn run_poller(
             let connected = tokio::select! {
                 _ = &mut stop_rx => break,
                 r = within(
-                    connect_limit(connect_timeout, via_agent),
+                    limit,
                     connect_for_monitor(&db, &target, &agent_config, connect_timeout, use_agent),
                 ) => r,
             };
             match connected {
-                Ok(h) => {
+                Ok((h, through)) => {
                     handle = Some(h);
+                    via = through;
                     backoff = Duration::from_secs(2);
                     // Not a recovery yet: only a sample is (below). A server
                     // that takes the login but fails each probe would else
@@ -664,6 +679,7 @@ async fn run_poller(
             Err(e) => {
                 eprintln!("[monitor] poll failed for node {}: {}", node_id, e);
                 handle = None;
+                via = None;
                 record_failure(&app, &entry, &node_name, threshold, &e, notify, beep).await;
                 mark_disconnected(&app, &entry, Some(e)).await;
             }
@@ -1077,7 +1093,9 @@ fn monitor_client_config() -> client::Config {
 /// (and that has no proxy of its own) isn't checked at all: `Err` says why.
 async fn with_ssh_config(auth: &NodeAuth, node_name: &str) -> Result<(NodeAuth, AgentConfig), String> {
     let mut t = crate::ConfigTarget::resolve(&auth.host, auth.port, &auth.username, Some(node_name.to_string())).await;
+    // A saved jump host comes first, as in the terminal.
     let own_route = match auth.proxy_type.as_str() {
+        _ if auth.jump.is_some() => Some("jump host"),
         "socks5" => Some("SOCKS5 proxy"),
         "http" => Some("HTTP proxy"),
         _ => None,
@@ -1100,7 +1118,11 @@ const NOT_CHECKED_PROXY_COMMAND: &str =
 const NOT_CHECKED_PROXY_JUMP: &str =
     "Not checked: ~/.ssh/config reaches this server through a ProxyJump, which status checks don't use.";
 
-/// Connect and log in. `use_agent` is the device's "Use keys from an
+/// Connect and log in, through the node's jump host when it has one, as its
+/// terminal does: the jump host is logged in to with its own saved login (its
+/// host key must be on file, as the node's must), then a channel through it
+/// reaches the node. The jump host's connection comes back too, to be kept as
+/// long as the node's. `use_agent` is the device's "Use keys from an
 /// ssh-agent" setting; `agent_config` what `~/.ssh/config` says about the
 /// agent for this node.
 async fn connect_for_monitor(
@@ -1109,6 +1131,28 @@ async fn connect_for_monitor(
     agent_config: &AgentConfig,
     connect_timeout: Duration,
     use_agent: bool,
+) -> Result<(russh::client::Handle<MonitorHandler>, Option<russh::client::Handle<MonitorHandler>>), ConnectError> {
+    let Some(jump) = auth.jump.as_deref() else {
+        return log_in(db, auth, agent_config, connect_timeout, use_agent, None).await.map(|node| (node, None));
+    };
+    let name = jump.name.clone().unwrap_or_else(|| jump.host.clone());
+    let at_jump = |e: ConnectError| ConnectError { message: format!("Jump host {name}: {}", e.message), ..e };
+    let (jump, jump_agent) = with_ssh_config(jump, &name).await.map_err(|why| at_jump(why.into()))?;
+    let via = log_in(db, &jump, &jump_agent, connect_timeout, use_agent, None).await.map_err(at_jump)?;
+    let channel = crate::hop_channel(&via, &auth.host, auth.port).await.map_err(|e| at_jump(e.into()))?;
+    let node = log_in(db, auth, agent_config, connect_timeout, use_agent, Some(Box::new(channel) as Box<dyn AsyncStream>)).await?;
+    Ok((node, Some(via)))
+}
+
+/// Connect to one server and log in: over `via` (a channel through its jump
+/// host) when given, else the way `open_transport` reaches it.
+async fn log_in(
+    db: &Arc<std::sync::Mutex<Option<rusqlite::Connection>>>,
+    auth: &NodeAuth,
+    agent_config: &AgentConfig,
+    connect_timeout: Duration,
+    use_agent: bool,
+    via: Option<Box<dyn AsyncStream>>,
 ) -> Result<russh::client::Handle<MonitorHandler>, ConnectError> {
     if auth.username.trim().is_empty() {
         // A node saved without a username is asked "Login as" when a terminal
@@ -1146,7 +1190,10 @@ async fn connect_for_monitor(
         port: auth.port,
     };
 
-    let transport = open_transport(auth, connect_timeout).await?;
+    let transport = match via {
+        Some(channel) => channel,
+        None => open_transport(auth, connect_timeout).await?,
+    };
     // Handshake budget mirrors the interactive path. We don't expose it
     // separately in settings; it's bounded by `connect_timeout` * 2 so very
     // chatty hosts (algorithm negotiation through a slow proxy) still get
@@ -2070,6 +2117,8 @@ mod login_tests {
             proxy_port: None,
             via_agent: false,
             card: None,
+            jump: None,
+            name: None,
         }
     }
 
