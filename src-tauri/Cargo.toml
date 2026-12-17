@@ -212,6 +212,17 @@ fontdb = "0.24"
 # three systems, macOS included. Without its libudev feature, so Linux needs
 # no libudev: ports are listed from /sys/class/tty.
 serialport = { version = "4.10", default-features = false }
+# RD Gateway (#475, rdp_gateway.rs): the built-in RDP client reaches a server
+# through Microsoft's Remote Desktop Gateway, over HTTPS. IronRDP's MS-TSGU
+# client from the pinned commit, vendored with two changes (its VENDORED.md):
+# the gateway's certificate is checked while its consent message is asked
+# about, and its login is NTLM only, on ring like the rest of the app. Not on
+# phones: its check of the certificate reads the system's trust store, which
+# it can't on Android and iOS.
+ironrdp-mstsgu = { path = "vendor/ironrdp-mstsgu", features = ["rustls-ring"] }
+# Its TLS (already in the build through it): the gateway's certificate is
+# fetched with it before the connection, to be asked about.
+ironrdp-tls = { git = "https://github.com/Devolutions/IronRDP", rev = "62246b364a0282bab85087f658a81fe4207b6b31", features = ["rustls-ring"] }
 
 # ---------------------------------------------------------------------------
 # Linux-only. GTK's own crates, already in the build through Tauri (same

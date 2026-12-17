@@ -1,0 +1,19 @@
+# ironrdp-mstsgu, vendored
+
+A copy of [IronRDP](https://github.com/Devolutions/IronRDP)'s `crates/ironrdp-mstsgu` at commit
+`62246b364a0282bab85087f658a81fe4207b6b31`, the one Submarine pins for its built-in RDP client: the client of
+Microsoft's RD Gateway (MS-TSGU). MIT OR Apache-2.0, like the rest of IronRDP (`LICENSE-MIT`, `LICENSE-APACHE`).
+Its tests are left out.
+
+## The changes
+
+1. `src/lib.rs`, `GwClient::connect_with_port_certificate_validation_and_consent`: a new entry point that checks
+   the gateway's certificate (strict, with a callback for one the system doesn't trust) and asks about the
+   gateway's consent message, both. Upstream offers one or the other; the one with the consent callback
+   accepts any certificate, so the gateway login could go to whoever answered.
+2. `src/http_auth.rs`, `NoKdc`: HTTP Negotiate gets a network client that refuses, so Kerberos falls back to
+   NTLM, as Submarine's RDP login does (`rdp_client::NoNetwork`). Upstream used sspi's `network_client`
+   feature, which brings sspi's own reqwest and rustls on aws-lc-rs and installs that as the process's crypto
+   provider; the rest of the app uses ring.
+3. `Cargo.toml`: a `rustls-ring` feature (ironrdp-tls on ring), sspi without `network_client`, the workspace
+   values written out.
