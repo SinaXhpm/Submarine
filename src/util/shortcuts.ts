@@ -286,7 +286,7 @@ export function usableCombo(c: Combo): boolean {
 }
 
 /** Whether a terminal would send these keys on to the program running in it
- *  (as xterm 5.3 does): a shortcut on them takes them from it. Ctrl+Shift and
+ *  (as xterm does): a shortcut on them takes them from it. Ctrl+Shift and
  *  a letter, ⌘ (or the Windows key) and anything give the program nothing. */
 export function reachesTerminal(c: Combo): boolean {
   // A program that takes the mouse (htop, vim) gets every click.

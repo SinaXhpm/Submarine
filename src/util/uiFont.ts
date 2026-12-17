@@ -6,7 +6,7 @@
 //              face picked for the terminal, then the interface font for the
 //              characters a monospace font has none of (Chinese, Japanese,
 //              Korean in a translated label), then the system's monospace.
-import { bundledAlias, fontFamilyCss, sanitizeFontFamily } from "./terminalFont";
+import { MONO_FONTS, bundledAlias, fontFamilyCss, sanitizeFontFamily } from "./terminalFont";
 
 export const UI_FONT_FAMILY_KEY = "submarine-ui-font-family";
 
@@ -47,7 +47,7 @@ export function uiFontCss(custom: string): string {
  * the characters the terminal font lacks come from the system, as before.
  */
 export function uiMonoCss(terminal: string, ui: string): string {
-  const mono = fontFamilyCss(terminal).replace(/,\s*monospace\s*$/, "");
+  const mono = fontFamilyCss(terminal, MONO_FONTS);
   const own = parts(ui, false);
   return `${mono}${own.length ? `, ${own.join(", ")}` : ""}, monospace`;
 }

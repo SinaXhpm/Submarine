@@ -15,9 +15,20 @@ export const DEFAULT_FONT_SIZE = 14;
 // first so Windows looks exactly as before; ui-monospace (SF Mono) / Menlo
 // cover macOS, DejaVu/Ubuntu/Liberation/Noto cover Linux and Droid/Noto Sans
 // Mono cover Android — instead of everything but Windows landing on Courier New.
-export const DEFAULT_FONT_STACK =
+export const MONO_FONTS =
   'Consolas, ui-monospace, Menlo, Monaco, "Cascadia Mono", "DejaVu Sans Mono", ' +
-  '"Ubuntu Mono", "Liberation Mono", "Noto Sans Mono", "Droid Sans Mono", "Courier New", monospace';
+  '"Ubuntu Mono", "Liberation Mono", "Noto Sans Mono", "Droid Sans Mono", "Courier New"';
+
+const NERD_FONTS = [
+  "JetBrainsMono", "MesloLGS", "FiraCode", "Hack", "CaskaydiaMono", "CaskaydiaCove",
+  "SauceCodePro", "UbuntuMono", "BlexMono", "Iosevka", "DejaVuSansM",
+];
+const nerdFallback = ["Nerd Font Mono", "NFM", "Nerd Font", "NF"]
+  .flatMap((suffix) => NERD_FONTS.map((name) => `"${name} ${suffix}"`)).join(", ");
+
+// Prefer symbol-only faces before trying patched text fonts.
+export const DEFAULT_FONT_STACK =
+  `${MONO_FONTS}, "Symbols Nerd Font Mono", "Symbols Nerd Font", ${nerdFallback}, monospace`;
 
 // Fonts shipped with the app (always available, on every device). The picker
 // lists these first, then every font installed on this device.
@@ -60,7 +71,7 @@ const GENERIC_FAMILIES = new Set([
 // installed copy of it wins (often the fuller one, with box drawing and
 // Powerline glyphs) and the bundled one fills in when it isn't installed. The
 // default stack always follows as the fallback.
-export function fontFamilyCss(custom: string): string {
+export function fontFamilyCss(custom: string, fallback = DEFAULT_FONT_STACK): string {
   const v = sanitizeFontFamily(custom);
   const parts: string[] = [];
   for (const token of v.split(",")) {
@@ -74,7 +85,7 @@ export function fontFamilyCss(custom: string): string {
     const alias = bundledAlias(name);
     if (alias) parts.push(`"${alias}"`);
   }
-  return parts.length ? `${parts.join(", ")}, ${DEFAULT_FONT_STACK}` : DEFAULT_FONT_STACK;
+  return parts.length ? `${parts.join(", ")}, ${fallback}` : fallback;
 }
 
 export function readFontSize(): number {

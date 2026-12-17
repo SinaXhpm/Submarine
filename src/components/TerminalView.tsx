@@ -1,11 +1,13 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { Terminal } from 'xterm';
+import { Terminal } from '@xterm/xterm';
 import { disposeTerminal } from '../util/xtermDispose';
-import { FitAddon } from 'xterm-addon-fit';
-import { SearchAddon, ISearchOptions } from 'xterm-addon-search';
+import { terminalRenderer } from '../util/terminalRenderer';
+import { FitAddon } from '@xterm/addon-fit';
+import { SearchAddon, ISearchOptions } from '@xterm/addon-search';
+import { Unicode11Addon } from '@xterm/addon-unicode11';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import 'xterm/css/xterm.css';
+import '@xterm/xterm/css/xterm.css';
 import { ClipboardPaste, Copy, KeyRound, TextSelect } from 'lucide-react';
 import { useIsNarrow } from '../hooks/useViewport';
 import { MobileKeyBar, ModifiersState, ModKey, SpecialKey } from './MobileKeyBar';
@@ -19,6 +21,7 @@ import { READABLE_CONTRAST, readBoldBright, readMinContrast, readScheme } from '
 import { readUseLocalShell } from '../util/terminalShell';
 import { sessionLogRequest } from '../util/sessionLog';
 import { holdTerminalInput, writeTerminal } from '../util/terminalWrite';
+import { attachMacImeGuard } from '../util/xtermInput';
 import { readUseSshAgent } from '../util/sshAgent';
 import { readSendKeepalives } from '../util/sessionKeep';
 import { IS_MOBILE, IS_ANDROID, IS_IOS, IS_MAC } from '../util/platform';
@@ -85,7 +88,7 @@ const FIND: readonly ShortcutAction[] = ['find'];
 // match in orange. `decorations` uses the marker overlay so the highlight
 // survives scrollback and repaints (the addon's built-in selection-based
 // mode would clobber the user's own selection every keystroke). The
-// overview-ruler fields are typed as required in xterm-addon-search 0.13
+// overview-ruler fields are required by @xterm/addon-search
 // but we don't render an overview ruler (no `overviewRulerLane` on the
 // terminal), so their values are cosmetic — mirror the match colors so
 // they'd still read sensibly if a ruler were ever enabled.
@@ -134,7 +137,7 @@ const WALL_TILE_CLOSED = 'submarine-wall-tile-closed';
 // would keep the connection up. Not when a newer view has the terminal by then:
 // a server tab closed and opened again has the same first terminal.
 const shellViews = new Map<string, object>();
-// What xterm-addon-serialize leaves out of a terminal's state, for a move to
+// What @xterm/addon-serialize leaves out of a terminal's state, for a move to
 // another window: the scroll region, the mouse report format and a hidden
 // cursor, which full-screen programs set. From xterm's private fields; when
 // they aren't there, the program puts things right at its next full redraw.
@@ -461,6 +464,7 @@ const TerminalView = ({
   onNewTerminalRef.current = onNewTerminal;
 
   const fitAddonRef = useRef<FitAddon | null>(null);
+  const rendererRef = useRef<ReturnType<typeof terminalRenderer> | null>(null);
   const searchAddonRef = useRef<SearchAddon | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const openedRef = useRef(false);
@@ -953,6 +957,7 @@ const TerminalView = ({
   }, [isActive]);
   // A pane of a split comes on screen without becoming the active terminal.
   useEffect(() => {
+    rendererRef.current?.setVisible(shown);
     if (!shown) return;
     const id = requestAnimationFrame(refit);
     return () => cancelAnimationFrame(id);
@@ -981,10 +986,7 @@ const TerminalView = ({
   // Close + clear search decorations. Refocuses xterm so the user's next
   // keystroke goes to the shell, not to nowhere.
   const closeSearch = () => {
-    const addon = searchAddonRef.current;
-    // clearDecorations arrived in xterm-addon-search 0.13; guard for older
-    // typings even though our lockfile pins 0.13.0.
-    addon?.clearDecorations?.();
+    searchAddonRef.current?.clearDecorations();
     setShowSearch(false);
     // Return focus to xterm so keystrokes resume typing at the prompt.
     xtermRef.current?.focus();
@@ -1146,6 +1148,7 @@ const TerminalView = ({
       drawBoldTextInBrightColors: readBoldBright(),
       minimumContrastRatio: readMinContrast() ? READABLE_CONTRAST : 1,
       allowProposedApi: true,
+      rescaleOverlappingGlyphs: true,
       // Inside a program that takes the mouse (vi with mouse=a, mc, htop) a
       // plain drag goes to the program, and xterm selects on Shift+drag
       // instead, as PuTTY does. A Mac has no such key by default: this turns
@@ -1191,6 +1194,8 @@ const TerminalView = ({
     const searchAddon = new SearchAddon();
     searchAddonRef.current = searchAddon;
     term.loadAddon(searchAddon);
+    term.loadAddon(new Unicode11Addon());
+    term.unicode.activeVersion = '11';
     // The folder the shell says it is in (#245); xterm has no use of its own
     // for these. OSC 1337 carries other iTerm2 commands too, which stay ignored.
     const folder = (f: ShellFolder | null) => {
@@ -1252,6 +1257,10 @@ const TerminalView = ({
         if (!viewport._ignoreNextScrollEvent && box.scrollTop !== before) viewport._ignoreNextScrollEvent = true;
       };
     }
+
+    const renderer = terminalRenderer(term, () => { if (shownRef.current) refit(); });
+    rendererRef.current = renderer;
+    renderer.setVisible(shownRef.current);
 
     // The cursor blinks while the terminal is in use and holds still
     // CURSOR_BLINK_IDLE_MS after the last key, click or focus, the way Windows
@@ -1630,9 +1639,12 @@ const TerminalView = ({
       if (e.inputType.startsWith("delete")) inputRef.current?.("\x7f");
       else if (e.inputType === "insertLineBreak" || e.inputType === "insertParagraph") inputRef.current?.("\r");
     };
+    let detachImeGuard: (() => void) | undefined;
     if (IS_ANDROID) {
       term.element?.addEventListener("keydown", onAndroidKeyDown, true);
       term.textarea?.addEventListener("input", onAndroidInput);
+    } else if (IS_MAC && !IS_IOS && term.element) {
+      detachImeGuard = attachMacImeGuard(term.element, () => Boolean(composingRef.current));
     }
 
     // ---- Copy on select / paste on right-click --------------------------------
@@ -2626,7 +2638,7 @@ const TerminalView = ({
           drawnTimer = 0;
           if (drawnBytes) invoke('terminal_drawn', { terminalId, bytes: drawnBytes }).catch(() => {});
           drawnBytes = 0;
-          const { SerializeAddon } = await import('xterm-addon-serialize');
+          const { SerializeAddon } = await import('@xterm/addon-serialize');
           const serializer = new SerializeAddon();
           term.loadAddon(serializer);
           let data: string;
@@ -2724,7 +2736,7 @@ const TerminalView = ({
       // Wait until the face is ready so xterm measures the real glyph width,
       // not the fallback's (a mis-measured cell leaves gaps or overlaps).
       const fonts = (document as any).fonts;
-      if (fonts?.load) fonts.load(`${size}px ${family}`).then(apply, apply);
+      if (fonts?.load) Promise.all([fonts.load(`${size}px ${family}`), fonts.load(`bold ${size}px ${family}`)]).then(apply, apply);
       else apply();
     };
     window.addEventListener('submarine-settings-changed', handleSettingsChange);
@@ -2795,6 +2807,7 @@ const TerminalView = ({
       term.textarea?.removeEventListener("compositionend", onCompositionEnd);
       term.element?.removeEventListener("keydown", onAndroidKeyDown, true);
       term.textarea?.removeEventListener("input", onAndroidInput);
+      detachImeGuard?.();
       term.textarea?.removeEventListener('focus', onTextareaFocus);
       if (inputRef.current === handleData) inputRef.current = null;
       onResizeDisposable.dispose();
@@ -2839,6 +2852,8 @@ const TerminalView = ({
       unlistenPromise.then(unlisten => unlisten());
       searchAddon.dispose();
       searchAddonRef.current = null;
+      rendererRef.current = null;
+      renderer.dispose();
       disposeTerminal(term);
       // Only the PTY owner tears the backend PTY down on unmount.
       // Attach-only viewers unmount without closing so the primary

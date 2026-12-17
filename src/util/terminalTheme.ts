@@ -4,7 +4,7 @@
 // existed. A scheme of the user's own comes in as a Windows Terminal colour
 // scheme (the JSON most scheme sites offer) and is checked key by key: only
 // colours in #rgb / #rrggbb / #rrggbbaa form are taken.
-import type { ITheme } from "xterm";
+import type { ITheme } from "@xterm/xterm";
 import { t } from "../i18n";
 
 export const THEME_KEY = "submarine-terminal-theme";
