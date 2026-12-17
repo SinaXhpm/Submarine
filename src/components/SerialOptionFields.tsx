@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { RotateCw } from "lucide-react";
-import { ChoiceRow } from "./FormRows";
-import { BAUD_RATES, type SerialFlow, type SerialParity, type SerialPortInfo, type SerialSettings } from "../util/serialSettings";
+import { ChoiceRow, SwitchRow } from "./FormRows";
+import { BAUD_RATES, type SerialEnter, type SerialFlow, type SerialParity, type SerialPortInfo, type SerialSettings } from "../util/serialSettings";
 import { IS_MAC, IS_MOBILE, IS_WINDOWS } from "../util/platform";
 import { tk, useT } from "../i18n";
 
@@ -21,11 +21,25 @@ const FLOW_CHOICES: { value: SerialFlow; label: string }[] = [
   { value: "hardware", label: tk("RTS/CTS (hardware)") },
 ];
 
+// What Enter sends (#479): the bytes' own names, the same in every language.
+const ENTER_CHOICES: { value: SerialEnter; label: string }[] = [
+  { value: "cr", label: "CR" },
+  { value: "lf", label: "LF" },
+  { value: "crlf", label: "CR LF" },
+];
+
 const EXAMPLE_PORT = IS_WINDOWS ? "COM3" : IS_MAC ? "/dev/cu.usbserial-1410" : "/dev/ttyUSB0";
 
 /** The port's name: typed, or picked from the ports this computer has. */
-export function SerialPortField({ open, port, onPort }: { open: boolean; port: string; onPort: (name: string) => void }) {
+export function SerialPortField({ open, port, onPort, here = false }: {
+  open: boolean;
+  port: string;
+  onPort: (name: string) => void;
+  /** This computer's own port (#479): kept on this device only, no list of ports (the field above has it). */
+  here?: boolean;
+}) {
   const t = useT();
+  const id = here ? "serial-port-here" : "serial-port";
   // null until the first answer.
   const [ports, setPorts] = useState<SerialPortInfo[] | null>(null);
   const [looking, setLooking] = useState(false);
@@ -37,14 +51,14 @@ export function SerialPortField({ open, port, onPort }: { open: boolean; port: s
       .finally(() => setLooking(false));
   }, []);
   useEffect(() => {
-    if (open) look();
-  }, [open, look]);
+    if (open && !here) look();
+  }, [open, look, here]);
 
   return (
     <div className="space-y-1.5">
       <div className="flex items-center justify-between gap-3">
-        <label htmlFor="serial-port" className="text-[11px] font-bold text-zinc-400 ml-1">{t("Serial port")}</label>
-        {!IS_MOBILE && (
+        <label htmlFor={id} className="text-[11px] font-bold text-zinc-400 ml-1">{here ? t("Port on this computer") : t("Serial port")}</label>
+        {!IS_MOBILE && !here && (
           <button
             type="button"
             onClick={look}
@@ -58,20 +72,23 @@ export function SerialPortField({ open, port, onPort }: { open: boolean; port: s
         )}
       </div>
       <input
-        id="serial-port"
+        id={id}
         type="text"
         value={port}
         onChange={(e) => onPort(e.target.value)}
-        placeholder={EXAMPLE_PORT}
+        placeholder={here ? t("The port above") : EXAMPLE_PORT}
         autoCapitalize="none"
         autoCorrect="off"
         spellCheck={false}
         className="w-full h-9 bg-shade-1a1a1e rounded-lg px-3 text-[12px] text-white font-mono border border-white/10 outline-none focus:border-primary/50 focus:bg-shade-232328 transition-all shadow-inner"
       />
-      {ports !== null && ports.length === 0 && (
+      {here && (
+        <p className="text-[10.5px] text-zinc-500 leading-snug ml-1">{t("Kept on this computer only, as a port's name differs from one computer to another. Empty: the port above.")}</p>
+      )}
+      {!here && ports !== null && ports.length === 0 && (
         <p className="text-[10.5px] text-zinc-500 leading-snug ml-1">{t("No serial ports found on this computer. Plug the adapter in, then Refresh.")}</p>
       )}
-      {ports !== null && ports.length > 0 && (
+      {!here && ports !== null && ports.length > 0 && (
         <div className="flex flex-wrap gap-1.5" aria-label={t("Ports on this computer")} data-serial-ports>
           {ports.map((p) => (
             <button
@@ -94,7 +111,7 @@ export function SerialPortField({ open, port, onPort }: { open: boolean; port: s
   );
 }
 
-/** Speed, data bits, parity, stop bits and flow control. */
+/** Speed, data bits, parity, stop bits, flow control, what Enter sends and local echo. */
 export function SerialLineFields({ s, set }: { s: SerialSettings; set: (patch: Partial<SerialSettings>) => void }) {
   const t = useT();
   // A speed set elsewhere that the list doesn't have stays choosable.
@@ -122,6 +139,13 @@ export function SerialLineFields({ s, set }: { s: SerialSettings; set: (patch: P
         choices={[1, 2].map((b) => ({ value: b, label: String(b) }))}
       />
       <ChoiceRow label={t("Flow control")} value={s.flow} onChange={(v) => set({ flow: v as SerialFlow })} choices={FLOW_CHOICES} />
+      <ChoiceRow label={t("Enter sends")} value={s.enter} onChange={(v) => set({ enter: v as SerialEnter })} choices={ENTER_CHOICES} />
+      <SwitchRow
+        label={t("Local echo")}
+        hint={t("Shows what you type, for a device that doesn't send it back.")}
+        checked={s.localEcho}
+        onChange={(localEcho) => set({ localEcho })}
+      />
     </div>
   );
 }

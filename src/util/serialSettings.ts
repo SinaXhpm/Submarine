@@ -5,6 +5,8 @@
 
 export type SerialParity = "none" | "odd" | "even";
 export type SerialFlow = "none" | "software" | "hardware";
+/** What Enter sends (#479). */
+export type SerialEnter = "cr" | "lf" | "crlf";
 
 export interface SerialSettings {
   baud: number;
@@ -12,10 +14,13 @@ export interface SerialSettings {
   parity: SerialParity;
   stopBits: number;
   flow: SerialFlow;
+  /** Show what is typed, for a device that doesn't send it back (#479). */
+  localEcho: boolean;
+  enter: SerialEnter;
 }
 
 /** The usual console setting: 9600 8N1, no flow control. */
-export const DEFAULT_SERIAL: SerialSettings = { baud: 9600, dataBits: 8, parity: "none", stopBits: 1, flow: "none" };
+export const DEFAULT_SERIAL: SerialSettings = { baud: 9600, dataBits: 8, parity: "none", stopBits: 1, flow: "none", localEcho: false, enter: "cr" };
 
 /** The speeds the form offers; another can be typed. */
 export const BAUD_RATES = [1200, 2400, 4800, 9600, 19200, 38400, 57600, 74880, 115200, 230400, 460800, 921600];
@@ -35,6 +40,8 @@ export function serialOf(value: unknown): SerialSettings {
     parity: v.parity === "odd" || v.parity === "even" ? v.parity : "none",
     stopBits: stopBits === 2 ? 2 : 1,
     flow: v.flow === "software" || v.flow === "hardware" ? v.flow : "none",
+    localEcho: v.localEcho === true,
+    enter: v.enter === "lf" || v.enter === "crlf" ? v.enter : "cr",
   };
 }
 

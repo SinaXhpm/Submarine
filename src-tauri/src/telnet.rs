@@ -342,9 +342,10 @@ pub enum Kind {
     /// Telnet; `ask_first` on the telnet port: then the options are asked
     /// first.
     Telnet { ask_first: bool },
-    /// A serial port (serial.rs): the bytes as they are, both ways. No
-    /// options, no window size, the far end echoes (or doesn't) itself.
-    Serial,
+    /// A serial port (serial.rs): the bytes as they are, both ways, but for
+    /// Enter and a local echo as its settings say (#479). No options, no
+    /// window size.
+    Serial(crate::serial::Typing),
 }
 
 /// Connections waiting for their tab's terminal, by session id.
@@ -423,7 +424,7 @@ pub async fn run_pump(
     mut resize_rx: watch::Receiver<PtySize>,
 ) {
     let Conn { stream, route, kind } = conn;
-    let raw = kind == Kind::Serial;
+    let raw = matches!(kind, Kind::Serial(_));
     let size = *resize_rx.borrow();
     // The terminal's size, for the output filter below.
     let sizes = resize_rx.clone();
@@ -449,8 +450,8 @@ pub async fn run_pump(
                     Some(TerminalCommand::Data(keys)) => {
                         writer_page.keys(&keys);
                         let (mut net, mut echo) = (Vec::new(), Vec::new());
-                        if raw {
-                            net = keys;
+                        if let Kind::Serial(typing) = kind {
+                            (net, echo) = crate::serial::typed(&keys, typing);
                         } else if let Ok(t) = writer_telnet.lock() {
                             t.send(&keys, &mut net, &mut echo);
                         }
