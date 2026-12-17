@@ -18490,13 +18490,14 @@ async fn initiate_rdp(
     };
     let attempt = ssh_manager::ConnectAttempt::new(Arc::clone(&state.session_generation), session_id.clone(), generation);
 
-    let ((name, host, port, user, node_key, protocol, jump_id, jump_name), password, login_key, shared_profile, card_choice) = {
+    let ((name, host, port, user, node_key, protocol, jump_id, jump_name, gw_address, gw_login), password, login_key, shared_profile, card_choice) = {
         let guard = db_state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
         let conn = guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
         let row = conn.query_row(
             "SELECT s.name, s.host, s.port,
                     CASE WHEN COALESCE(s.auth_type, 'vault') = 'vault' THEN c.username ELSE s.username END,
-                    COALESCE(s.uuid, CAST(s.id AS TEXT)), s.protocol, s.jump_host_id, j.name
+                    COALESCE(s.uuid, CAST(s.id AS TEXT)), s.protocol, s.jump_host_id, j.name,
+                    s.rdp_gateway, s.rdp_gateway_credential_id
              FROM servers s
              LEFT JOIN credentials c ON s.credential_id = c.id
              LEFT JOIN servers j ON j.id = s.jump_host_id
@@ -18512,6 +18513,8 @@ async fn initiate_rdp(
                     r.get::<_, Option<String>>(5)?,
                     r.get::<_, Option<i32>>(6)?,
                     r.get::<_, Option<String>>(7)?,
+                    r.get::<_, Option<String>>(8)?,
+                    r.get::<_, Option<i64>>(9)?,
                 ))
             },
         )
@@ -18545,7 +18548,15 @@ async fn initiate_rdp(
     };
     let shared_for = options.shared_for.clone();
     let pin = rdp::pins_address(shared_profile, &shared_for);
-    let (options, moved) = options.for_target(&target, shared_profile);
+    let (mut options, moved) = options.for_target(&target, shared_profile);
+    // Its RD Gateway (#475), from its saved settings: named in the RDP app's
+    // file, as the built-in client goes through it (not with an SSH server).
+    if let Some(address) = rdp_gateway::normalize(gw_address.as_deref())? {
+        if jump_id.is_some() {
+            return Err(format!("{name} is set to go through an SSH server and an RD Gateway: one of them, in its settings."));
+        }
+        options.gateway = Some(rdp::FileGateway { address, same_login: gw_login.is_none() });
+    }
 
     let fp_txs = Arc::clone(&state.fp_txs);
     let kbi_txs = Arc::clone(&state.kbi_txs);
@@ -19947,7 +19958,9 @@ async fn rdp_open_again(
             (password, approvals::profile_is_shared(conn))
         };
         if let Some(options) = options {
+            let gateway = session.options.gateway.take();
             session.options = options.checked().for_target(&session.target, shared_profile).0;
+            session.options.gateway = gateway;
         }
         let saved = password.as_deref().map(String::as_str);
         // Written again: another copy of the app may have cleared old files.

@@ -1153,6 +1153,9 @@ fn build_rdg_request(
         .uri("/remoteDesktopGateway/")
         .header(hyper::header::HOST, context.gw_host)
         .header("Rdg-Connection-Id", context.connection_id)
+        // As Windows' own client names itself (FreeRDP does the same): a proxy
+        // or firewall in front of a gateway may drop requests without it.
+        .header(hyper::header::USER_AGENT, "MS-RDGateway/1.0")
         .header(hyper::header::ACCEPT, "*/*")
         .header(hyper::header::CACHE_CONTROL, "no-cache")
         .header(hyper::header::PRAGMA, "no-cache");

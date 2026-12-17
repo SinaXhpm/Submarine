@@ -186,6 +186,11 @@ mod connect_part {
                 "The RD Gateway asks for a smart card or another sign-in this client doesn't support.".into()
             }
             GwErrorKind::Connect | GwErrorKind::PacketEof => format!("The connection to the RD Gateway failed: {detail}"),
+            // The gateway (or something in front of it) dropped the sign-in
+            // request itself (#475): where to look, on the gateway.
+            _ if detail.contains("send rdg authentication request") => format!(
+                "The RD Gateway closed the connection when asked to sign in. A proxy or firewall in front of it may drop such requests. On the gateway, the HTTPERR log (C:\\Windows\\System32\\LogFiles\\HTTPERR) and the TerminalServices-Gateway log in Event Viewer say why. ({detail})"
+            ),
             _ => format!("RD Gateway: {detail}"),
         }
     }
@@ -224,5 +229,10 @@ mod tests {
         assert!(said(GwErrorKind::ConsentDeclined).contains("wasn't accepted"));
         assert!(said(GwErrorKind::GatewayCode(0x8007_59DA)).contains("0x800759da"));
         assert!(said(GwErrorKind::Connect).contains("failed: detail"));
+        // #475: the gateway closed the connection at the sign-in request.
+        let reset = error_text(&GwErrorKind::Custom, "[send rdg authentication request] custom, caused by: connection error, caused by: connection reset (os error 10054)");
+        assert!(reset.starts_with("The RD Gateway closed the connection when asked to sign in."), "{reset}");
+        assert!(reset.contains("HTTPERR") && reset.contains("os error 10054"), "{reset}");
+        assert_eq!(error_text(&GwErrorKind::Custom, "something else"), "RD Gateway: something else");
     }
 }

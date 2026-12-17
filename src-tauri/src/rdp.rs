@@ -135,12 +135,26 @@ pub struct RdpOptions {
     pub drives: bool,
     /// The server's `host:port` these options are for (see `moved`).
     pub shared_for: String,
+    /// The server's RD Gateway (#475): from its saved settings, never from
+    /// the page. An `.rdp` file names it (Remote Desktop Connection, and the
+    /// app that opens `.rdp` files on a Mac); Remmina and FreeRDP refuse.
+    #[serde(skip)]
+    pub gateway: Option<FileGateway>,
+}
+
+/// An RD Gateway as an RDP app is given it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FileGateway {
+    /// `host` or `host:port`, as `rdp_gateway::normalize` keeps it.
+    pub address: String,
+    /// The gateway takes the server's own login (asked for once).
+    pub same_login: bool,
 }
 
 impl Default for RdpOptions {
     /// What Remote Desktop Connection does on its own, files kept private.
     fn default() -> Self {
-        Self { full_screen: true, width: 1600, height: 900, clipboard: true, drives: false, shared_for: String::new() }
+        Self { full_screen: true, width: 1600, height: 900, clipboard: true, drives: false, shared_for: String::new(), gateway: None }
     }
 }
 
@@ -218,6 +232,16 @@ pub fn rdp_file(address: &str, user: &str, options: &RdpOptions, password: Optio
     }
     out.push_str(&format!("redirectclipboard:i:{}\r\n", u8::from(options.clipboard)));
     out.push_str(if options.drives { "drivestoredirect:s:*\r\n" } else { "drivestoredirect:s:\r\n" });
+    // Through the RD Gateway, always, with a password (NTLM, as the built-in
+    // client signs in); the server's login once for both when they're the
+    // same. Only an address of the plain kind goes into the file.
+    if let Some(g) = options.gateway.as_ref().filter(|g| !g.address.is_empty() && g.address.chars().all(|c| c.is_ascii_alphanumeric() || ".-:[]".contains(c))) {
+        out.push_str(&format!(
+            "gatewayhostname:s:{}\r\ngatewayusagemethod:i:1\r\ngatewayprofileusagemethod:i:1\r\ngatewaycredentialssource:i:0\r\npromptcredentialonce:i:{}\r\ngatewaybrokeringtype:i:0\r\n",
+            g.address,
+            u8::from(g.same_login)
+        ));
+    }
     out
 }
 
@@ -654,11 +678,20 @@ pub struct Launcher {
     pub secret: bool,
 }
 
+/// Said when the server has an RD Gateway and the RDP app here is Remmina or
+/// FreeRDP, which Submarine doesn't give a gateway to yet.
+pub const GATEWAY_NOT_HERE: &str =
+    "This server goes through an RD Gateway, which Submarine gives to Remote Desktop Connection and to a Mac's RDP app, not to Remmina or FreeRDP yet. Open it with the built-in client.";
+
 /// Writes what `app` needs for `address` (checked), as `user`, with
 /// `options` (a `.rdp` file, a Remmina profile, or nothing for FreeRDP),
 /// and says how to start it. Remote Desktop Connection also gets `password`
 /// (the saved one, if any); the other apps ask for it.
 pub fn prepare(app: App, session_id: &str, address: &str, user: &str, options: &RdpOptions, password: Option<&str>) -> Result<Launcher, String> {
+    // Going around the gateway isn't an option: refused where it can't be named.
+    if options.gateway.is_some() && !matches!(app, App::Mstsc(_) | App::MacOpen) {
+        return Err(GATEWAY_NOT_HERE.into());
+    }
     let path_arg = |p: &PathBuf| p.to_string_lossy().into_owned();
     let flatpak = matches!(app, App::RemminaFlatpak(_));
     let snap = matches!(app, App::RemminaSnap(_));
@@ -862,6 +895,33 @@ mod tests {
         let partial: RdpOptions = serde_json::from_str(r#"{"drives":true}"#).unwrap();
         assert_eq!(partial, RdpOptions { drives: true, ..RdpOptions::default() }, "missing fields take the defaults");
         assert!(!RdpOptions::default().drives, "files are never shared unless asked");
+    }
+
+    #[test]
+    fn an_rd_gateway_goes_into_the_rdp_file_and_nowhere_else() {
+        let with = |address: &str, same_login: bool| RdpOptions { gateway: Some(FileGateway { address: address.into(), same_login }), ..RdpOptions::default() };
+        let file = rdp_file("srv:3389", "alice", &with("gw.example.com:8443", true), None);
+        for line in [
+            "gatewayhostname:s:gw.example.com:8443\r\n",
+            "gatewayusagemethod:i:1\r\n",
+            "gatewayprofileusagemethod:i:1\r\n",
+            "gatewaycredentialssource:i:0\r\n",
+            "promptcredentialonce:i:1\r\n",
+            "gatewaybrokeringtype:i:0\r\n",
+        ] {
+            assert!(file.contains(line), "{line:?} in {file:?}");
+        }
+        assert!(rdp_file("srv", "", &with("gw.example.com", false), None).contains("promptcredentialonce:i:0\r\n"));
+        // No gateway, or one that isn't a plain address: no gateway lines.
+        assert!(!rdp_file("srv", "", &RdpOptions::default(), None).contains("gateway"));
+        assert!(!rdp_file("srv", "", &with("gw\r\nfull address:s:evil", true), None).contains("gateway"));
+        // The page can't set one: it comes from the server's saved settings.
+        let o: RdpOptions = serde_json::from_str(r#"{"gateway":{"address":"gw.evil","sameLogin":true}}"#).unwrap();
+        assert_eq!(o.gateway, None);
+        // Remmina and FreeRDP aren't given it, so they refuse rather than go around it.
+        for app in [App::FreeRdp(PathBuf::from("xfreerdp")), App::Remmina(PathBuf::from("remmina"))] {
+            assert_eq!(prepare(app, "s", "srv:3389", "", &with("gw.example.com", true), None).err().as_deref(), Some(GATEWAY_NOT_HERE));
+        }
     }
 
     #[test]

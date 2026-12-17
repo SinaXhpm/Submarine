@@ -17,3 +17,6 @@ Its tests are left out.
    provider; the rest of the app uses ring.
 3. `Cargo.toml`: a `rustls-ring` feature (ironrdp-tls on ring), sspi without `network_client`, the workspace
    values written out.
+4. `src/packet_io.rs`, `build_rdg_request`: a `User-Agent: MS-RDGateway/1.0` header, as Windows' Remote Desktop
+   Connection and FreeRDP send; a gateway (or a proxy in front of it) may drop requests without it (#475: a
+   gateway reset the connection at the first request).
