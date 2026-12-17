@@ -8,7 +8,7 @@ This file follows the llmstxt.org convention to help large language model crawle
 
 - **Name**: Submarine
 - **Category**: SSH client, SFTP client, FTP and FTPS client, Telnet client, VNC viewer, RDP client launcher, terminal emulator, port-forwarder, folder sync tool, AI assistant for servers, MCP server for local AI agents
-- **Platforms**: Windows 10/11, macOS (Apple Silicon and Intel, one universal app), Linux (.deb, .rpm, Arch, AppImage), Android 7.0+; iPhone and iPad (iOS/iPadOS 15+) builds for the App Store
+- **Platforms**: Windows 10/11, macOS (Apple Silicon and Intel, one universal app), Linux (.deb, .rpm, Arch, AppImage; .deb, .rpm and AppImage for arm64 too), Android 7.0+; iPhone and iPad (iOS/iPadOS 15+) builds for the App Store
 - **License**: MIT (free for personal and commercial use)
 - **Author**: Sina — <https://sinaxhpm.com>
 - **Source**: <https://github.com/sinaxhpm/submarine>
@@ -140,6 +140,7 @@ Pick a binary from <https://github.com/sinaxhpm/submarine/releases>.
 | Fedora/RHEL/openSUSE | `.rpm` |
 | Arch/Manjaro/EndeavourOS | `.pkg.tar.zst` |
 | Any Linux | `.AppImage` |
+| Linux on arm64 | `_arm64.deb`, `aarch64.rpm`, `aarch64.AppImage` |
 | Android 7.0+ | `.apk` (sideload) |
 
 The Windows build is not code-signed: Windows SmartScreen prompts on first run. A macOS download that isn't notarized needs `xattr -d com.apple.quarantine`. The Android APK is signed with the author's key; allow "Install unknown apps" for the installer source. Releases from 0.4.0 on carry a SHA256SUMS file.

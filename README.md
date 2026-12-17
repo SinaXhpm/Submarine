@@ -311,6 +311,7 @@ Pick a binary from the [latest release](https://github.com/sinaxhpm/submarine/re
 | Fedora / RHEL / openSUSE | `.rpm` — `sudo dnf install ./submarine-*.rpm` |
 | Arch / Manjaro / EndeavourOS | `.pkg.tar.zst` — `sudo pacman -U submarine-*.pkg.tar.zst` |
 | Any Linux | `.AppImage` — `chmod +x` and double-click; a Flatpak can be built from `packaging/flatpak` |
+| Linux on arm64 (Asahi, Raspberry Pi, ARM laptops) | the `_arm64.deb`, the `aarch64.rpm` or the `aarch64.AppImage` |
 | Android 7.0+ | `.apk` — sideload, no Play Store required |
 | iPhone / iPad (iOS 15+) | the [App Store](https://apps.apple.com/app/id6825098521) (free) |
 | macOS, signed by Apple | the [Mac App Store](https://apps.apple.com/app/id6825098521?platform=mac) (free) |
