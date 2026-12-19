@@ -124,7 +124,10 @@ export function AuthPrompts({
           <KeyRound className="text-primary mt-1 shrink-0" size={20} />
           <div className="flex-1 min-w-0">
             <h3 className="text-sm font-bold text-primary">
-              {kbiPrompt.name && String(kbiPrompt.name).trim() ? kbiPrompt.name : t("Verification required")}
+              {/* An RD Gateway's consent message (#475): a notice to accept or decline. */}
+              {kbiPrompt.kind === "consent"
+                ? t("Message from the RD Gateway")
+                : kbiPrompt.name && String(kbiPrompt.name).trim() ? kbiPrompt.name : t("Verification required")}
             </h3>
             {/* Which server is asking — the server's own wording rarely
                 says, and several tabs can be connecting at once. */}
@@ -186,13 +189,13 @@ export function AuthPrompts({
                 onClick={() => void submit()}
                 className="flex-1 sm:flex-none px-4 sm:px-6 py-2 bg-primary text-black font-semibold text-xs whitespace-nowrap rounded-lg hover:bg-primary/80 transition-colors flex items-center justify-center gap-2"
               >
-                <Check size={14} /> {t("Submit")}
+                <Check size={14} /> {kbiPrompt.kind === "consent" ? t("Accept") : t("Submit")}
               </button>
               <button
                 onClick={handleKbiCancel}
                 className="flex-1 sm:flex-none px-4 sm:px-6 py-2 bg-white/5 text-zinc-300 font-semibold text-xs whitespace-nowrap rounded-lg hover:bg-white/10 transition-colors flex items-center justify-center gap-2"
               >
-                <X size={14} /> {t("Cancel")}
+                <X size={14} /> {kbiPrompt.kind === "consent" ? t("Decline") : t("Cancel")}
               </button>
             </div>
           </div>

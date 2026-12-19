@@ -27,6 +27,7 @@ import { RenameInput } from "./ui/renameInput";
 import { forgetServerBookmarks } from "./util/sftpBookmarks";
 import { forgetStartFolderHere, readStartFolderHere, writeStartFolderHere } from "./util/startFolders";
 import { forgetSerialPortHere, readSerialPortHere, writeSerialPortHere } from "./util/serialPortHere";
+import { rdpGatewayProblem } from "./util/rdpGateway";
 import { SHOW_RECENT_KEY, forgetAllRecent, readPinned, readRecent, readShowRecent, withPin, withRecent, writePinned, writeRecent, type RecentServer } from "./util/recentServers";
 import { SHOW_THIS_PC_KEY, listLocalShells, localShellLabel, readShowThisPc, type LocalShell } from "./util/localShells";
 import { useIsNarrow } from "./hooks/useViewport";
@@ -511,6 +512,10 @@ function DesktopApp() {
     startDirHere: "" as string,
     // A serial port's name on this computer (#479), this device's own.
     serialPortHere: "" as string,
+    // An RDP server's RD Gateway (#475): its address ("" for none) and the
+    // saved login it takes ("" for the server's own). Synced with the server.
+    rdpGateway: "" as string,
+    rdpGatewayLogin: "" as string,
     color: null as string | null,
     // Free-form per-node description / runbook text. Lives on the server row
     // in the encrypted vault. Empty string by default — the textarea in the
@@ -1781,6 +1786,8 @@ function DesktopApp() {
       startDir: server.start_dir || "",
       startDirHere: readStartFolderHere(server.uuid),
       serialPortHere: readSerialPortHere(server.uuid),
+      rdpGateway: server.rdp_gateway || "",
+      rdpGatewayLogin: server.rdp_gateway_credential_id != null ? String(server.rdp_gateway_credential_id) : "",
       color: server.color ?? null,
       notes: server.notes || "",
       runOnConnect: server.run_on_connect || "",
@@ -4229,6 +4236,18 @@ function DesktopApp() {
             addLog(t("Please pick an SSH key."), "error");
             return;
           }
+          // An RDP server's RD Gateway (#475): an address the backend takes, and
+          // not together with an SSH server to go through.
+          if (newNode.protocol === "rdp" && (newNode.rdpGateway || "").trim()) {
+            const problem = rdpGatewayProblem(newNode.rdpGateway)
+              ? t("The RD Gateway's address should be a host name or address, and a port if it isn't 443.")
+              : newNode.jumpHostId ? t("Go through an SSH server or an RD Gateway, not both.") : null;
+            if (problem) {
+              setFormError(problem);
+              addLog(problem, "error");
+              return;
+            }
+          }
           try {
             // Identity fields are only meaningful for inline (custom_*) modes;
             // in vault mode the credential owns username/password/key and we
@@ -4364,6 +4383,18 @@ function DesktopApp() {
               await invoke("set_server_start_dir", { id: savedId, value: hasFiles ? newNode.startDir || null : null, persist: false });
             } catch (e) {
               addLog(`SAVE_START_FOLDER_FAILED: ${e}`, "error");
+            }
+            // An RDP server's RD Gateway (#475); none for anything else.
+            const gateway = isRdp ? (newNode.rdpGateway || "").trim() : "";
+            try {
+              await invoke("set_server_rdp_gateway", {
+                id: savedId,
+                address: gateway || null,
+                credentialId: gateway && newNode.rdpGatewayLogin ? Number(newNode.rdpGatewayLogin) : null,
+                persist: false,
+              });
+            } catch (e) {
+              addLog(`SAVE_RDP_GATEWAY_FAILED: ${e}`, "error");
             }
             await invoke("persist_vault");
             // An RDP server's options are this device's own, kept by its sync
