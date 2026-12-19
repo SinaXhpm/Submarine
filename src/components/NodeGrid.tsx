@@ -1,4 +1,4 @@
-import { Search, Plus, Server, Folder, FolderPlus, ChevronLeft, ChevronRight, Trash2, Edit2, Zap, Check, X, Copy, GripVertical, ShieldAlert, KeyRound, Sparkles, LayoutGrid, List, History, Monitor, Terminal, TerminalSquare, Pin, PinOff } from "lucide-react";
+import { Search, Plus, Server, Folder, FolderPlus, ChevronLeft, ChevronRight, Trash2, Edit2, Zap, Check, X, Copy, GripVertical, ShieldAlert, KeyRound, Sparkles, LayoutGrid, List, History, Monitor, Terminal, TerminalSquare, Pin, PinOff, Palette } from "lucide-react";
 import { useState, useEffect, useLayoutEffect, useMemo, useRef, useCallback } from "react";
 import { createPortal } from "react-dom";
 import { useConfirm } from "../ui/confirm";
@@ -14,13 +14,15 @@ import { IS_ANDROID, IS_IOS } from "../util/platform";
 import { localShellLabel, type LocalShell } from "../util/localShells";
 import { RowMenu, type MenuPlace } from "../ui/rowMenu";
 import { RECENT_MAX } from "../util/recentServers";
+import { nodeIcon } from "../util/nodeIcons";
+import { LookPopover } from "./LookPicker";
 
 // The servers as a grid of cards or as a list, kept on this device.
 const VIEW_KEY = "submarine-servers-view";
 // The list's columns: name, address, type, the open tab, the buttons.
 const LIST_COLS = "grid grid-cols-[minmax(0,1.3fr)_minmax(0,1.6fr)_4.5rem_minmax(0,9rem)_8.5rem] items-center gap-3";
 
-export const NodeGrid = ({ servers, folders, credentials, serverTabs, recentServers, onForgetRecent, pinnedServers, onPinServer, localShells, onOpenLocal, activeFolderId: activeFolderIdProp, onActiveFolderChange, onOpenServer, onEditServer, onAddClick, onQuickConnect, onRemoveServer, onRemoveFolder, onRenameFolder, onCreateFolder, onMoveServer, onMoveFolder, onCloneServer, onReorderServers, onAllowHeld, keyChange, onAcceptKey, shareGrant, onUnlockSharing, heldDeletions, onResolveDeletions, isMobile }: any) => {
+export const NodeGrid = ({ servers, folders, credentials, serverTabs, recentServers, onForgetRecent, pinnedServers, onPinServer, localShells, onOpenLocal, activeFolderId: activeFolderIdProp, onActiveFolderChange, onOpenServer, onEditServer, onAddClick, onQuickConnect, onRemoveServer, onRemoveFolder, onRenameFolder, onFolderLook, onCreateFolder, onMoveServer, onMoveFolder, onCloneServer, onReorderServers, onAllowHeld, keyChange, onAcceptKey, shareGrant, onUnlockSharing, heldDeletions, onResolveDeletions, isMobile }: any) => {
   const t = useT();
   const [search, setSearch] = useState("");
   const searchRef = useRef<HTMLInputElement>(null);
@@ -163,6 +165,26 @@ export const NodeGrid = ({ servers, folders, credentials, serverTabs, recentServ
   // Per-folder inline rename state. Only one folder can be in edit mode at
   // a time, so a single { id, draft } slot is enough.
   const [renaming, setRenaming] = useState<{ id: number; draft: string } | null>(null);
+  // The open colour-and-icon popover: the folder it belongs to and where it
+  // sits on screen (the card it hangs off can scroll away, so it closes on an
+  // outside click, see LookPopover).
+  const [look, setLook] = useState<{ id: number; x: number; y: number } | null>(null);
+  const openLook = (e: { currentTarget: Element }, f: any) => {
+    if (look?.id === f.id) { setLook(null); return; }
+    const box = e.currentTarget.getBoundingClientRect();
+    // Its own size, near enough: keep the whole panel in the window.
+    const w = 280, h = 264;
+    setLook({
+      id: f.id,
+      x: Math.max(8, Math.min(box.left, window.innerWidth - w - 8)),
+      y: Math.max(8, Math.min(box.bottom + 6, window.innerHeight - h - 8)),
+    });
+  };
+  // A folder opened, deleted or renamed away closes the popover.
+  useEffect(() => { setLook(null); }, [activeFolderId]);
+  useEffect(() => {
+    if (look && folders && !folders.some((f: any) => f.id === look.id)) setLook(null);
+  }, [folders, look]);
   const commitRename = async () => {
     if (!renaming || !onRenameFolder) return;
     const next = renaming.draft.trim();
@@ -639,7 +661,7 @@ export const NodeGrid = ({ servers, folders, credentials, serverTabs, recentServ
     // the item, so the level can still be changed back.
     const aiOffered = !!s.uuid && (!['rdp', 'telnet', 'vnc', 'serial'].includes(s.protocol) || aiLevel !== undefined);
     const aiMenuOpen = !!aiMenu && aiMenu.uuid === s.uuid;
-    const Icon = PROTOCOL_ICON[protocolOf(s)];
+    const Icon = nodeIcon(s.icon) ?? PROTOCOL_ICON[protocolOf(s)];
     const tab: string | undefined = serverTabs?.[s.id];
     if (dragId === s.id) {
       return (
@@ -868,9 +890,10 @@ export const NodeGrid = ({ servers, folders, credentials, serverTabs, recentServ
         <GripVertical size={14} />
       </button>
     );
+    const Glyph = nodeIcon(f.icon) ?? Folder;
     const avatar = (
       <div className={`${wideRow ? 'w-6 h-6 rounded-md' : listView ? 'w-8 h-8 rounded-lg' : 'w-9 h-9 rounded-lg'} border flex items-center justify-center shrink-0`} style={avatarStyle(f.color)}>
-        <Folder size={wideRow ? 12 : listView ? 14 : 16} />
+        <Glyph size={wideRow ? 12 : listView ? 14 : 16} />
       </div>
     );
     const field = isRenaming && (
@@ -912,6 +935,18 @@ export const NodeGrid = ({ servers, folders, credentials, serverTabs, recentServ
     );
     const buttons = (
       <>
+        {onFolderLook && (
+          <button
+            onClick={(e) => { e.stopPropagation(); openLook(e, f); }}
+            title={t("Colour and icon")}
+            aria-label={t("Colour and icon for {name}", { name: f.name })}
+            aria-haspopup="dialog"
+            aria-expanded={look?.id === f.id}
+            className="p-1.5 rounded-lg text-zinc-500 hover:text-primary hover:bg-white/5 transition-all"
+          >
+            <Palette size={13} />
+          </button>
+        )}
         <button
           onClick={(e) => { e.stopPropagation(); setRenaming({ id: f.id, draft: f.name || "" }); }}
           title={t("Rename folder")}
@@ -1376,7 +1411,7 @@ export const NodeGrid = ({ servers, folders, credentials, serverTabs, recentServ
             }}
           >
             {recent.map(({ server: s, at, pinned }, i) => {
-              const Icon = PROTOCOL_ICON[protocolOf(s)];
+              const Icon = nodeIcon(s.icon) ?? PROTOCOL_ICON[protocolOf(s)];
               const tab: string | undefined = serverTabs?.[s.id];
               const when = at === undefined ? "" : new Date(at).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
               const remove = t("Remove {name} from recent servers", { name: s.name });
@@ -1503,7 +1538,7 @@ export const NodeGrid = ({ servers, folders, credentials, serverTabs, recentServ
           }}
         >
           {(() => {
-            const Icon = PROTOCOL_ICON[protocolOf(draggedServer)];
+            const Icon = nodeIcon(draggedServer.icon) ?? PROTOCOL_ICON[protocolOf(draggedServer)];
             return (
               <div className={`relative flex items-center gap-3 ${listView ? 'h-11 pl-7 rounded-lg bg-shade-1b1b20' : 'h-16 pl-6 rounded-xl bg-gradient-to-br from-shade-1b1b20 to-shade-141418'} pr-2 border border-primary/50 ring-1 ring-primary/40 shadow-2xl shadow-black/60 overflow-hidden`}>
                 <div className={`${listView ? 'w-6 h-6 rounded-md' : 'w-9 h-9 rounded-lg'} border flex items-center justify-center shrink-0`} style={avatarStyle(draggedServer.color)}>
@@ -1534,9 +1569,14 @@ export const NodeGrid = ({ servers, folders, credentials, serverTabs, recentServ
           }}
         >
           <div className={`relative flex items-center gap-3 ${listView ? 'h-11 pl-7 rounded-lg bg-shade-1f1f26' : 'h-16 pl-6 rounded-xl bg-gradient-to-br from-shade-1f1f26 to-shade-16161b'} pr-2 border border-primary/50 ring-1 ring-primary/40 shadow-2xl shadow-black/60 overflow-hidden`}>
-            <div className={`${listView ? 'w-6 h-6 rounded-md' : 'w-9 h-9 rounded-lg'} border flex items-center justify-center shrink-0`} style={avatarStyle(draggedFolder.color)}>
-              <Folder size={listView ? 12 : 16} />
-            </div>
+            {(() => {
+              const Glyph = nodeIcon(draggedFolder.icon) ?? Folder;
+              return (
+                <div className={`${listView ? 'w-6 h-6 rounded-md' : 'w-9 h-9 rounded-lg'} border flex items-center justify-center shrink-0`} style={avatarStyle(draggedFolder.color)}>
+                  <Glyph size={listView ? 12 : 16} />
+                </div>
+              );
+            })()}
             <h3 className="font-bold text-zinc-100 text-[13px] truncate tracking-tight leading-tight">{draggedFolder.name}</h3>
           </div>
         </div>,
@@ -1556,6 +1596,27 @@ export const NodeGrid = ({ servers, folders, credentials, serverTabs, recentServ
           onClose={closeAiMenu}
         />
       )}
+
+      {/* A folder's colour and icon, in a panel beside its button. Out here for
+          the same reason as the level menu: a click in it must not reach the
+          card underneath. */}
+      {look && (() => {
+        const f = folders?.find((x: any) => x.id === look.id);
+        if (!f) return null;
+        return (
+          <LookPopover
+            key={f.id}
+            name={f.name}
+            at={look}
+            color={f.color ?? null}
+            icon={f.icon ?? null}
+            fallback={Folder}
+            onColor={(color) => onFolderLook?.(f.id, color, f.icon ?? null)}
+            onIcon={(icon) => onFolderLook?.(f.id, f.color ?? null, icon)}
+            onClose={() => setLook(null)}
+          />
+        );
+      })()}
     </div>
   );
 };

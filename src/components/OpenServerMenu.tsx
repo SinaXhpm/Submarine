@@ -8,6 +8,7 @@ import { Search, Zap } from "lucide-react";
 import { useT } from "../i18n";
 import { folderTree } from "../util/folderTree";
 import { PROTOCOL_ICON, TAB_DOT, avatarStyle, protocolOf } from "../util/serverLook";
+import { nodeIcon } from "../util/nodeIcons";
 import { matchShortcut, type ShortcutAction } from "../util/shortcuts";
 
 const OPEN_SERVER: readonly ShortcutAction[] = ["openServer"];
@@ -112,7 +113,7 @@ export function OpenServerMenu({ servers, folders, serverTabs, anchor, onOpen, o
         <div ref={listRef} id="open-server-list" role="listbox" aria-label={t("Open a server")} className="max-h-72 overflow-y-auto custom-scrollbar">
           {matches.length === 0 && <div className="px-3 py-3 text-[12px] text-zinc-500">{t("No matches.")}</div>}
           {matches.map((s: any, i: number) => {
-            const Icon = PROTOCOL_ICON[protocolOf(s)];
+            const Icon = nodeIcon(s.icon) ?? PROTOCOL_ICON[protocolOf(s)];
             const tab = serverTabs[s.id];
             const folder = where(s);
             const picked = i === pick;

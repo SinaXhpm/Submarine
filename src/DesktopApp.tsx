@@ -28,6 +28,7 @@ import { forgetServerBookmarks } from "./util/sftpBookmarks";
 import { forgetStartFolderHere, readStartFolderHere, writeStartFolderHere } from "./util/startFolders";
 import { forgetSerialPortHere, readSerialPortHere, writeSerialPortHere } from "./util/serialPortHere";
 import { SHOW_RECENT_KEY, forgetAllRecent, readPinned, readRecent, readShowRecent, withPin, withRecent, writePinned, writeRecent, type RecentServer } from "./util/recentServers";
+import { setFolderLooksProfile } from "./util/commandFolderLooks";
 import { SHOW_THIS_PC_KEY, listLocalShells, localShellLabel, readShowThisPc, type LocalShell } from "./util/localShells";
 import { useIsNarrow } from "./hooks/useViewport";
 import { IS_IOS, IS_MOBILE } from "./util/platform";
@@ -512,6 +513,9 @@ function DesktopApp() {
     // A serial port's name on this computer (#479), this device's own.
     serialPortHere: "" as string,
     color: null as string | null,
+    // Its glyph in the lists, a key from util/nodeIcons. null = the one its
+    // kind of connection gives it.
+    icon: null as string | null,
     // Free-form per-node description / runbook text. Lives on the server row
     // in the encrypted vault. Empty string by default — the textarea in the
     // panel renders a placeholder when blank.
@@ -1117,6 +1121,9 @@ function DesktopApp() {
   useEffect(() => {
     setRecentServers(activeProfile ? readRecent(activeProfile) : []);
     setPinnedServers(activeProfile ? readPinned(activeProfile) : []);
+    // The looks of the Library's folders are this device's too, and read
+    // straight from their store wherever they are drawn.
+    setFolderLooksProfile(activeProfile);
   }, [activeProfile]);
   const showRecent = appSettings.showRecentServers !== false;
   const noteRecent = useCallback((uuid: string) => {
@@ -1245,6 +1252,16 @@ function DesktopApp() {
       addLog(`MOVE_ERROR: ${e}`, "error");
       throw e;
     }
+  };
+
+  // A folder's colour and icon, written as they are clicked (NodeGrid's
+  // palette popover). No log line: the card itself shows the answer.
+  const setFolderLook = async (id: number, color: string | null, icon: string | null) => {
+    try {
+      await invoke("set_folder_look", { id, color, icon });
+      await refreshFolders();
+      bumpSync();
+    } catch (e) { addLog(`FOLDER_LOOK_ERROR: ${e}`, "error"); }
   };
 
   const renameFolder = async (id: number, name: string) => {
@@ -1782,6 +1799,7 @@ function DesktopApp() {
       startDirHere: readStartFolderHere(server.uuid),
       serialPortHere: readSerialPortHere(server.uuid),
       color: server.color ?? null,
+      icon: server.icon ?? null,
       notes: server.notes || "",
       runOnConnect: server.run_on_connect || "",
       runOnConnectEvery: !!server.run_on_connect_every,
@@ -3248,6 +3266,7 @@ function DesktopApp() {
                 onRemoveServer={removeServer}
                 onRemoveFolder={removeFolder}
                 onRenameFolder={renameFolder}
+                onFolderLook={setFolderLook}
                 onCreateFolder={createFolder}
                 onMoveServer={moveServerToFolder}
                 onMoveFolder={moveFolder}
@@ -4357,6 +4376,13 @@ function DesktopApp() {
               await invoke("set_server_serial", { id: savedId, value: isSerial ? (newNode.serial || DEFAULT_SERIAL) : DEFAULT_SERIAL, persist: false });
             } catch (e) {
               addLog(`SAVE_SERIAL_FAILED: ${e}`, "error");
+            }
+            // Its glyph in the lists (util/nodeIcons): the same separate
+            // write. NULL means the one its kind of connection gives it.
+            try {
+              await invoke("set_server_icon", { id: savedId, value: newNode.icon || null, persist: false });
+            } catch (e) {
+              addLog(`SAVE_ICON_FAILED: ${e}`, "error");
             }
             // Where its files open (#463): an SSH or FTP server's.
             const hasFiles = !isRdp && !isTelnet && !isVnc && !isSerial;
