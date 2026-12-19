@@ -9967,14 +9967,33 @@ async fn add_credential(state: tauri::State<'_, DbState>, name: String, auth_typ
     Ok(())
 }
 
+/// Save an edited login. As for a server's own password, a `None` password
+/// keeps the one that is saved (`COALESCE`): the form sends it when it could
+/// not read that password to begin with, so saving a new name or user name
+/// doesn't wipe it. An empty one clears it, for "ask when connecting".
+fn update_credential_row(
+    conn: &rusqlite::Connection,
+    id: i32,
+    name: &str,
+    auth_type: &str,
+    username: &str,
+    password: Option<&str>,
+    key_id: Option<i32>,
+) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE credentials SET name=?1, auth_type=?2, username=?3, password=COALESCE(?4, password), key_id=?5 WHERE id=?6",
+        rusqlite::params![name, auth_type, username, password, key_id, id],
+    )
+}
+
 #[tauri::command]
 async fn edit_credential(state: tauri::State<'_, DbState>, id: i32, name: String, auth_type: String, username: String, password: Option<String>, key_id: Option<i32>) -> Result<(), String> {
     let conn_guard = state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
     let conn = conn_guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
-    
-    conn.execute("UPDATE credentials SET name=?1, auth_type=?2, username=?3, password=?4, key_id=?5 WHERE id=?6", rusqlite::params![name, auth_type, username, password, key_id, id])
+
+    update_credential_row(conn, id, &name, &auth_type, &username, password.as_deref(), key_id)
         .map_err(|e| format!("[DATABASE] CREDENTIAL_UPDATE_FAILED: {}", e))?;
-    
+
     drop(conn_guard);
     save_vault_internal(&state)?;
     Ok(())
@@ -29418,6 +29437,34 @@ mod tests {
         state.bump_generation();
         assert!(state.has_unsaved_changes().unwrap());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Reading a saved password can fail (the login was deleted on another
+    /// device, the database is busy), and the form then opens with an empty
+    /// password box. Saving it must not take the password away.
+    #[test]
+    fn an_edited_login_keeps_a_password_the_form_could_not_read() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute(
+            "CREATE TABLE credentials (id INTEGER PRIMARY KEY, name TEXT, auth_type TEXT, username TEXT, password TEXT, key_id INTEGER)",
+            [],
+        ).unwrap();
+        conn.execute("INSERT INTO credentials (id, name, auth_type, username, password) VALUES (1, 'web', 'password', 'root', 'kept')", []).unwrap();
+        let saved = |c: &Connection| {
+            c.query_row("SELECT name, COALESCE(password, '') FROM credentials WHERE id = 1", [], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            }).unwrap()
+        };
+
+        // No password sent: the name changes, the saved password stays.
+        update_credential_row(&conn, 1, "web 1", "password", "root", None, None).unwrap();
+        assert_eq!(saved(&conn), ("web 1".into(), "kept".into()));
+        // Emptied in the form: cleared, so it is asked for when connecting.
+        update_credential_row(&conn, 1, "web 1", "password", "root", Some(""), None).unwrap();
+        assert_eq!(saved(&conn), ("web 1".into(), String::new()));
+        // Typed: saved.
+        update_credential_row(&conn, 1, "web 1", "password", "root", Some("new"), None).unwrap();
+        assert_eq!(saved(&conn), ("web 1".into(), "new".into()));
     }
 
     /// A profile that has moved the generation on stays. And the name stays

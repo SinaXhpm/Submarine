@@ -1900,12 +1900,21 @@ function DesktopApp() {
       return;
     }
     try {
+      // What the box holds, and whether to send it at all. An edit sends null
+      // only when the form never got to read the saved password (the reveal
+      // below failed) and nothing was typed in its place: null keeps the saved
+      // one, so renaming a login can't wipe its password. An empty one clears
+      // it, which is "ask when connecting" again — as a key login always does,
+      // since it has no password of its own.
+      const isKey = editCredData.auth_type === "key";
+      const typed = isKey ? "" : (editCredData.password || "");
+      const keepSaved = !isKey && !typed && !!editCredData.password_unread;
       const payload = {
         name: editCredData.name,
         authType: editCredData.auth_type || "password",
         // Blank = asked when connecting (issue #54).
         username: editCredData.username?.trim() ?? "",
-        password: editCredData.auth_type === "key" ? null : (editCredData.password || null),
+        password: keepSaved ? null : (editCredData.id ? typed : (typed || null)),
         keyId: editCredData.auth_type === "key" ? (editCredData.key_id ? parseInt(editCredData.key_id.toString()) : null) : null
       };
       const action = editCredData.id
@@ -3356,11 +3365,15 @@ function DesktopApp() {
                                   // Credentials list now ships `has_password` instead of plaintext;
                                   // pull the secret on demand for the edit sheet.
                                   let pw = "";
+                                  // A password the form couldn't read is left
+                                  // as it is when the login is saved, rather
+                                  // than wiped by the blank box (saveCred).
+                                  let unread = false;
                                   if (c.has_password) {
                                     try { pw = (await invoke<string | null>("reveal_credential_password", { id: c.id })) || ""; }
-                                    catch (e) { addLog(`REVEAL_CRED_FAILED: ${e}`, "error"); }
+                                    catch (e) { unread = true; addLog(`REVEAL_CRED_FAILED: ${e}`, "error"); }
                                   }
-                                  setEditCredData({ ...c, password: pw });
+                                  setEditCredData({ ...c, password: pw, password_unread: unread });
                                   setIsCredPanelOpen(true);
                                 }} className="text-zinc-500 hover:text-white"><Edit2 size={14} /></button>
                                 <button aria-label={t("Delete {name}", { name: c.name })} onClick={async () => {
