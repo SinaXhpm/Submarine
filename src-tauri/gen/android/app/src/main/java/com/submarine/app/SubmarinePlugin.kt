@@ -77,6 +77,30 @@ class QuickUnlockAliasArgs {
   lateinit var alias: String
 }
 
+// USB serial adapters (#479, UsbSerial.kt): what serial.rs sends.
+@InvokeArg
+class UsbSerialOpenArgs {
+  lateinit var port: String
+  var baud: Int = 9600
+  var dataBits: Int = 8
+  var stopBits: Int = 1
+  var parity: String = "none"
+  var flow: String = "none"
+}
+
+@InvokeArg
+class UsbSerialIdArgs {
+  var id: Int = 0
+  var ms: Int = 200
+}
+
+@InvokeArg
+class UsbSerialWriteArgs {
+  var id: Int = 0
+  lateinit var data: String
+  var ms: Int = 500
+}
+
 // The Android pieces the Rust side calls. The page can't call them itself:
 // the plugin has no permissions in the app's capabilities, and Tauri refuses
 // plugin commands without one.
@@ -420,6 +444,104 @@ class SubmarinePlugin(private val activity: Activity) : Plugin(activity) {
 
   private fun deleteQuickUnlockKey(alias: String) {
     try { keyStore().deleteEntry(alias) } catch (_: Exception) {}
+  }
+
+  // ---- USB serial adapters (#479, UsbSerial.kt). Only serial.rs calls these. ----
+
+  @Command
+  fun usbSerialPorts(invoke: Invoke) {
+    UsbSerial.io.execute {
+      try {
+        val ports = JSArray()
+        for (f in UsbSerial.list(activity)) ports.put(JSObject().apply { put("name", f.name); put("label", f.label) })
+        invoke.resolve(JSObject().apply { put("ports", ports) })
+      } catch (e: Exception) {
+        invoke.reject(e.message ?: "The USB adapters couldn't be listed")
+      }
+    }
+  }
+
+  @Command
+  fun usbSerialOpen(invoke: Invoke) {
+    val a = invoke.parseArgs(UsbSerialOpenArgs::class.java)
+    UsbSerial.io.execute {
+      val found = try { UsbSerial.list(activity).firstOrNull { it.name == a.port } } catch (e: Exception) { null }
+      if (found == null) {
+        invoke.reject("${a.port} isn't plugged in (or Android doesn't know its chip)")
+        return@execute
+      }
+      // Android asks the user once per adapter; the answer comes back on the main thread.
+      activity.runOnUiThread {
+        try {
+          UsbSerial.withPermission(activity, found.driver.device) { granted ->
+            if (!granted) {
+              invoke.reject("Android's permission to use ${a.port} wasn't given")
+              return@withPermission
+            }
+            UsbSerial.io.execute {
+              try {
+                val id = UsbSerial.open(activity, found, a.baud, a.dataBits, a.stopBits, a.parity, a.flow)
+                invoke.resolve(JSObject().apply { put("id", id) })
+              } catch (e: Exception) {
+                invoke.reject("Couldn't open ${a.port}: ${e.message}")
+              }
+            }
+          }
+        } catch (e: Exception) {
+          // Pulled out meanwhile, say: an exception here would end the app.
+          invoke.reject("Couldn't open ${a.port}: ${e.message}")
+        }
+      }
+    }
+  }
+
+  @Command
+  fun usbSerialRead(invoke: Invoke) {
+    val a = invoke.parseArgs(UsbSerialIdArgs::class.java)
+    UsbSerial.io.execute {
+      try {
+        val data = UsbSerial.read(a.id, a.ms.coerceIn(10, 2000))
+        invoke.resolve(JSObject().apply { put("data", Base64.encodeToString(data, Base64.NO_WRAP)) })
+      } catch (e: Exception) {
+        invoke.reject(e.message ?: "The adapter is gone")
+      }
+    }
+  }
+
+  @Command
+  fun usbSerialWrite(invoke: Invoke) {
+    val a = invoke.parseArgs(UsbSerialWriteArgs::class.java)
+    UsbSerial.io.execute {
+      try {
+        // Less than all of it while flow control holds the line: serial.rs sends the rest.
+        val written = UsbSerial.write(a.id, Base64.decode(a.data, Base64.NO_WRAP), a.ms.coerceIn(50, 2000))
+        invoke.resolve(JSObject().apply { put("written", written) })
+      } catch (e: Exception) {
+        invoke.reject(e.message ?: "The adapter is gone")
+      }
+    }
+  }
+
+  @Command
+  fun usbSerialBreak(invoke: Invoke) {
+    val a = invoke.parseArgs(UsbSerialIdArgs::class.java)
+    UsbSerial.io.execute {
+      try {
+        UsbSerial.sendBreak(a.id, a.ms.coerceIn(50, 2000).toLong())
+        invoke.resolve(JSObject())
+      } catch (e: Exception) {
+        invoke.reject("The port couldn't send a break: ${e.message}")
+      }
+    }
+  }
+
+  @Command
+  fun usbSerialClose(invoke: Invoke) {
+    val a = invoke.parseArgs(UsbSerialIdArgs::class.java)
+    UsbSerial.io.execute {
+      UsbSerial.close(a.id)
+      invoke.resolve(JSObject())
+    }
   }
 
   companion object {

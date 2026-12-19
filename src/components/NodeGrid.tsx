@@ -10,7 +10,7 @@ import { ai, AI_LEVEL_EVENT, type Level } from "../util/aiApi";
 import { LevelMenu } from "./ai/LevelPicker";
 import { PROTOCOL_ICON, USUAL_PORT, TAB_DOT, avatarStyle, protocolOf } from "../util/serverLook";
 import { serialOf, serialSummary } from "../util/serialSettings";
-import { IS_IOS } from "../util/platform";
+import { IS_ANDROID, IS_IOS } from "../util/platform";
 import { localShellLabel, type LocalShell } from "../util/localShells";
 import { RowMenu, type MenuPlace } from "../ui/rowMenu";
 import { RECENT_MAX } from "../util/recentServers";
@@ -94,7 +94,7 @@ export const NodeGrid = ({ servers, folders, credentials, serverTabs, recentServ
       p === "rdp" ? ["RDP", t("RDP server"), "text-sky-300 bg-sky-500/10 border-sky-500/20"] :
       p === "telnet" ? ["TELNET", t("Telnet server (not encrypted)"), "text-amber-300 bg-amber-500/10 border-amber-500/20"] :
       p === "vnc" ? ["VNC", t("VNC server"), "text-violet-300 bg-violet-500/10 border-violet-500/20"] :
-      p === "serial" ? ["SERIAL", t("Serial port of this computer"), "text-lime-300 bg-lime-500/10 border-lime-500/20"] :
+      p === "serial" ? ["SERIAL", IS_ANDROID ? t("Serial port (USB adapter)") : t("Serial port of this computer"), "text-lime-300 bg-lime-500/10 border-lime-500/20"] :
       p === "ftp" ? ["FTP", t("FTP server (not encrypted)"), "text-amber-300 bg-amber-500/10 border-amber-500/20"] :
       p === "ftps" || p === "ftps-implicit" ? ["FTPS", t("FTPS server (FTP over TLS)"), "text-teal-300 bg-teal-500/10 border-teal-500/20"] :
       ["SSH", t("SSH server"), "text-zinc-300 bg-white/[0.06] border-white/15"];

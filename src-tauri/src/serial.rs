@@ -183,7 +183,27 @@ impl Settings {
 /// opened: the name comes from a synced row, which someone else may have
 /// written in a shared profile. Returns the name to open.
 pub fn check_port_name(name: &str) -> Result<String, String> {
+    if cfg!(target_os = "android") {
+        return check_usb_name(name);
+    }
     check_port_name_for(name, cfg!(windows))
+}
+
+/// An Android USB adapter's name (#479, UsbSerial.kt): "usb:" and its vendor
+/// and product (4 hex digits each), then "#N" for the Nth of the same and
+/// "/N" for a port of a multi-port adapter. Returns it in lower case.
+pub fn check_usb_name(name: &str) -> Result<String, String> {
+    let name = name.trim().to_ascii_lowercase();
+    let bad = || format!("{name:?} isn't the name of a USB serial adapter (usb:VVVV:PPPP)");
+    let hex4 = |p: &str| p.len() == 4 && p.bytes().all(|b| b.is_ascii_hexdigit());
+    let number = |p: &str| (1..=3).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit());
+    let rest = name.strip_prefix("usb:").ok_or_else(bad)?;
+    let (rest, port) = rest.split_once('/').unwrap_or((rest, "0"));
+    let (ids, nth) = rest.split_once('#').unwrap_or((rest, "1"));
+    match ids.split_once(':') {
+        Some((vendor, product)) if hex4(vendor) && hex4(product) && number(nth) && number(port) => Ok(name),
+        _ => Err(bad()),
+    }
 }
 
 fn check_port_name_for(name: &str, windows: bool) -> Result<String, String> {
@@ -220,7 +240,7 @@ fn check_port_name_for(name: &str, windows: bool) -> Result<String, String> {
 }
 
 /// A port on this computer, for the server form's list.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PortInfo {
     pub name: String,
     /// What it is, when the system says: a USB adapter's product name.
@@ -252,8 +272,10 @@ pub type Open = std::sync::Arc<tokio::sync::Mutex<std::collections::HashMap<Stri
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub use desktop::*;
-#[cfg(any(target_os = "android", target_os = "ios"))]
+#[cfg(target_os = "ios")]
 pub use phone::*;
+#[cfg(target_os = "android")]
+pub use android::*;
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod desktop {
@@ -493,14 +515,181 @@ mod desktop {
     }
 }
 
-/// A phone has no serial ports: the same calls, none of them opens one.
-#[cfg(any(target_os = "android", target_os = "ios"))]
+/// Android (#479): USB serial adapters through UsbSerial.kt (usb-serial-for-
+/// android), reached over the app's plugin (android_bridge). The port is
+/// bridged into the same kind of byte stream as on a computer: a task takes
+/// what UsbSerial.kt's reader thread got from the adapter (a short wait at a
+/// time, so a close is noticed) into it, another writes what the terminal
+/// sends; when either side ends, the adapter is closed. An adapter pulled out
+/// ends the stream, as on a computer.
+#[cfg(target_os = "android")]
+mod android {
+    use super::*;
+    use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tauri::AppHandle;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::watch;
+
+    /// How long a break holds the line, as on a computer.
+    pub const BREAK: Duration = Duration::from_millis(500);
+    /// How long one read waits for something to come in before it is asked again.
+    const READ_WAIT_MS: u64 = 200;
+    /// How long one write may wait while flow control holds the line, before
+    /// the rest is sent again (or the port closes meanwhile).
+    const WRITE_WAIT_MS: u64 = 500;
+
+    #[derive(Deserialize)]
+    struct Listed {
+        ports: Vec<PortInfo>,
+    }
+    #[derive(Deserialize)]
+    struct Opened {
+        id: i64,
+    }
+    #[derive(Deserialize)]
+    struct Got {
+        data: String,
+    }
+    #[derive(Deserialize)]
+    struct Wrote {
+        written: usize,
+    }
+
+    async fn call<T: serde::de::DeserializeOwned>(app: &AppHandle, command: &str, args: Value) -> Result<T, String> {
+        crate::android_bridge::call::<T>(app, command, args).await
+    }
+
+    /// The adapters plugged in now (none when the phone can't host USB).
+    pub async fn list_ports(app: &AppHandle) -> Vec<PortInfo> {
+        call::<Listed>(app, "usbSerialPorts", serde_json::json!({})).await.map(|l| l.ports).unwrap_or_default()
+    }
+
+    /// An open adapter, for the tab: a break to send, and its closing.
+    #[derive(Clone)]
+    pub struct Control {
+        app: AppHandle,
+        id: i64,
+        stop: Arc<AtomicBool>,
+        released: watch::Receiver<bool>,
+    }
+
+    impl Control {
+        pub async fn send_break(&self) -> Result<(), String> {
+            if self.stop.load(Ordering::SeqCst) {
+                return Err("The port is closed".into());
+            }
+            call::<Value>(&self.app, "usbSerialBreak", serde_json::json!({ "id": self.id, "ms": BREAK.as_millis() as u64 }))
+                .await
+                .map(|_| ())
+        }
+
+        /// Wait (up to `limit`) until the adapter is closed; `force` closes it now.
+        pub async fn wait_closed(&mut self, limit: Duration, force: bool) -> bool {
+            if force {
+                self.stop.store(true, Ordering::SeqCst);
+            }
+            tokio::time::timeout(limit, self.released.wait_for(|done| *done)).await.is_ok_and(|r| r.is_ok())
+        }
+    }
+
+    /// Opens the adapter `name` (Android asks the user the first time) with
+    /// `settings`, as a byte stream for the tab's terminal.
+    pub async fn open(app: &AppHandle, name: &str, settings: &Settings) -> Result<(Box<dyn crate::telnet::Duplex>, Control), String> {
+        let parity = match settings.parity {
+            Parity::None => "none",
+            Parity::Odd => "odd",
+            Parity::Even => "even",
+        };
+        let flow = match settings.flow {
+            Flow::None => "none",
+            Flow::Software => "software",
+            Flow::Hardware => "hardware",
+        };
+        let args = serde_json::json!({
+            "port": name, "baud": settings.baud, "dataBits": settings.data_bits, "stopBits": settings.stop_bits, "parity": parity, "flow": flow,
+        });
+        let id = call::<Opened>(app, "usbSerialOpen", args).await?.id;
+        let (page_side, bridge_side) = tokio::io::duplex(64 * 1024);
+        let (mut from_page, mut to_page) = tokio::io::split(bridge_side);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (released_tx, released_rx) = watch::channel(false);
+
+        let (read_app, read_stop) = (app.clone(), Arc::clone(&stop));
+        let reader = tokio::spawn(async move {
+            while !read_stop.load(Ordering::SeqCst) {
+                match call::<Got>(&read_app, "usbSerialRead", serde_json::json!({ "id": id, "ms": READ_WAIT_MS })).await {
+                    Ok(got) if !got.data.is_empty() => match B64.decode(got.data.as_bytes()) {
+                        Ok(bytes) => {
+                            if to_page.write_all(&bytes).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    },
+                    Ok(_) => {}
+                    // Pulled out, or closed.
+                    Err(_) => break,
+                }
+            }
+            read_stop.store(true, Ordering::SeqCst);
+            let _ = to_page.shutdown().await;
+        });
+
+        let (write_app, write_stop) = (app.clone(), Arc::clone(&stop));
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            loop {
+                tokio::select! {
+                    n = from_page.read(&mut buf) => match n {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if write_all(&write_app, id, &buf[..n], &write_stop).await.is_err() {
+                                break;
+                            }
+                        }
+                    },
+                    // A reconnect, or the reader stopped.
+                    () = tokio::time::sleep(Duration::from_millis(100)) => {
+                        if write_stop.load(Ordering::SeqCst) {
+                            break;
+                        }
+                    }
+                }
+            }
+            write_stop.store(true, Ordering::SeqCst);
+            let _ = reader.await;
+            let _ = call::<Value>(&write_app, "usbSerialClose", serde_json::json!({ "id": id })).await;
+            let _ = released_tx.send(true);
+        });
+        Ok((Box::new(page_side), Control { app: app.clone(), id, stop, released: released_rx }))
+    }
+
+    /// All of `data` to the adapter, the rest again each time flow control
+    /// held it back, unless the port is to close meanwhile (as on a computer).
+    async fn write_all(app: &AppHandle, id: i64, mut data: &[u8], stop: &AtomicBool) -> Result<(), String> {
+        while !data.is_empty() {
+            if stop.load(Ordering::SeqCst) {
+                return Err("The port is closing".into());
+            }
+            let args = serde_json::json!({ "id": id, "data": B64.encode(data), "ms": WRITE_WAIT_MS });
+            let wrote = call::<Wrote>(app, "usbSerialWrite", args).await?;
+            data = &data[wrote.written.min(data.len())..];
+        }
+        Ok(())
+    }
+}
+
+/// iOS: no serial ports an app may open.
+#[cfg(target_os = "ios")]
 mod phone {
     use super::*;
     use std::time::Duration;
 
-    /// What a phone says: it has no serial ports to open.
-    const UNSUPPORTED: &str = "Serial ports work in the desktop app (Windows, macOS, Linux).";
+    /// What an iPhone or iPad says: it has no serial ports to open.
+    const UNSUPPORTED: &str = "Serial ports work in the desktop app (Windows, macOS, Linux) and on Android.";
 
     #[derive(Clone)]
     pub struct Control;
@@ -550,6 +739,16 @@ mod tests {
         assert_eq!(Settings::parse(Some(&e.to_json())), e);
         assert_eq!(Settings::parse(Some(r#"{"baud":115200,"dataBits":7,"parity":"even","stopBits":2,"flow":"hardware"}"#)), s);
         assert_eq!(Settings::parse(Some(r#"{"enter":"LF","localEcho":"yes"}"#)), Settings { enter: Enter::Lf, ..Settings::default() });
+    }
+
+    #[test]
+    fn android_adapter_names_are_checked() {
+        for ok in ["usb:0403:6001", "USB:10C4:EA60", "usb:1a86:7523#2", "usb:0403:6011/3", "usb:0403:6011#2/1"] {
+            assert_eq!(check_usb_name(ok), Ok(ok.to_ascii_lowercase()), "{ok}");
+        }
+        for bad in ["", "usb:", "COM3", "/dev/ttyUSB0", "usb:403:6001", "usb:0403:600g", "usb:0403:6001#", "usb:0403:6001/x", "usb:0403:6001#2#3", "usb:0403-6001", "usb:0403:6001/1234"] {
+            assert!(check_usb_name(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

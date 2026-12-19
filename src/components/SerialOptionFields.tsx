@@ -3,12 +3,13 @@ import { invoke } from "@tauri-apps/api/core";
 import { RotateCw } from "lucide-react";
 import { ChoiceRow, SwitchRow } from "./FormRows";
 import { BAUD_RATES, type SerialEnter, type SerialFlow, type SerialParity, type SerialPortInfo, type SerialSettings } from "../util/serialSettings";
-import { IS_MAC, IS_MOBILE, IS_WINDOWS } from "../util/platform";
+import { IS_ANDROID, IS_IOS, IS_MAC, IS_WINDOWS } from "../util/platform";
 import { tk, useT } from "../i18n";
 
 // A serial port node's port and line settings (#451), as the server form
 // shows them. The port's name is the node's host; the settings sync with it
-// (util/serialSettings). A phone has no ports to list.
+// (util/serialSettings). On Android the ports are USB serial adapters (#479,
+// "usb:VVVV:PPPP"); an iPhone has none to list.
 
 const PARITY_CHOICES: { value: SerialParity; label: string }[] = [
   { value: "none", label: tk("None|parity") },
@@ -28,7 +29,7 @@ const ENTER_CHOICES: { value: SerialEnter; label: string }[] = [
   { value: "crlf", label: "CR LF" },
 ];
 
-const EXAMPLE_PORT = IS_WINDOWS ? "COM3" : IS_MAC ? "/dev/cu.usbserial-1410" : "/dev/ttyUSB0";
+const EXAMPLE_PORT = IS_WINDOWS ? "COM3" : IS_MAC ? "/dev/cu.usbserial-1410" : IS_ANDROID ? "usb:0403:6001" : "/dev/ttyUSB0";
 
 /** The port's name: typed, or picked from the ports this computer has. */
 export function SerialPortField({ open, port, onPort, here = false }: {
@@ -44,7 +45,7 @@ export function SerialPortField({ open, port, onPort, here = false }: {
   const [ports, setPorts] = useState<SerialPortInfo[] | null>(null);
   const [looking, setLooking] = useState(false);
   const look = useCallback(() => {
-    if (IS_MOBILE) return;
+    if (IS_IOS) return;
     setLooking(true);
     invoke<SerialPortInfo[]>("serial_ports")
       .then((found) => setPorts(Array.isArray(found) ? found : []), () => setPorts([]))
@@ -57,8 +58,8 @@ export function SerialPortField({ open, port, onPort, here = false }: {
   return (
     <div className="space-y-1.5">
       <div className="flex items-center justify-between gap-3">
-        <label htmlFor={id} className="text-[11px] font-bold text-zinc-400 ml-1">{here ? t("Port on this computer") : t("Serial port")}</label>
-        {!IS_MOBILE && !here && (
+        <label htmlFor={id} className="text-[11px] font-bold text-zinc-400 ml-1">{here ? (IS_ANDROID ? t("Port on this device") : t("Port on this computer")) : t("Serial port")}</label>
+        {!IS_IOS && !here && (
           <button
             type="button"
             onClick={look}
@@ -83,13 +84,19 @@ export function SerialPortField({ open, port, onPort, here = false }: {
         className="w-full h-9 bg-shade-1a1a1e rounded-lg px-3 text-[12px] text-white font-mono border border-white/10 outline-none focus:border-primary/50 focus:bg-shade-232328 transition-all shadow-inner"
       />
       {here && (
-        <p className="text-[10.5px] text-zinc-500 leading-snug ml-1">{t("Kept on this computer only, as a port's name differs from one computer to another. Empty: the port above.")}</p>
+        <p className="text-[10.5px] text-zinc-500 leading-snug ml-1">
+          {IS_ANDROID
+            ? t("Kept on this device only, as a port's name differs from one device to another. Empty: the port above.")
+            : t("Kept on this computer only, as a port's name differs from one computer to another. Empty: the port above.")}
+        </p>
       )}
       {!here && ports !== null && ports.length === 0 && (
-        <p className="text-[10.5px] text-zinc-500 leading-snug ml-1">{t("No serial ports found on this computer. Plug the adapter in, then Refresh.")}</p>
+        <p className="text-[10.5px] text-zinc-500 leading-snug ml-1">
+          {IS_ANDROID ? t("No USB serial adapters found. Plug one in with an OTG cable, then Refresh.") : t("No serial ports found on this computer. Plug the adapter in, then Refresh.")}
+        </p>
       )}
       {!here && ports !== null && ports.length > 0 && (
-        <div className="flex flex-wrap gap-1.5" aria-label={t("Ports on this computer")} data-serial-ports>
+        <div className="flex flex-wrap gap-1.5" aria-label={IS_ANDROID ? t("USB adapters plugged in") : t("Ports on this computer")} data-serial-ports>
           {ports.map((p) => (
             <button
               key={p.name}

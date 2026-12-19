@@ -20358,10 +20358,17 @@ async fn local_wsl_home(name: String) -> Result<String, String> {
 }
 
 /// This computer's serial ports (#451), for the server form: each one's name
-/// and, for a USB adapter, what it is. None on a phone.
+/// and, for a USB adapter, what it is. On Android the USB serial adapters
+/// plugged in (#479); none on an iPhone.
 #[tauri::command]
-async fn serial_ports() -> Vec<serial::PortInfo> {
-    tauri::async_runtime::spawn_blocking(serial::list_ports).await.unwrap_or_default()
+async fn serial_ports(app: tauri::AppHandle) -> Vec<serial::PortInfo> {
+    #[cfg(target_os = "android")]
+    return serial::list_ports(&app).await;
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        tauri::async_runtime::spawn_blocking(serial::list_ports).await.unwrap_or_default()
+    }
 }
 
 /// Open a serial port node (#451) in its tab: the port of this computer by
@@ -20446,11 +20453,17 @@ async fn serial_connect(
                 return;
             }
         }
-        let rt = tokio::runtime::Handle::current();
-        let name_for_open = port.clone();
-        let opened = tauri::async_runtime::spawn_blocking(move || serial::open(&name_for_open, &settings, rt))
-            .await
-            .unwrap_or_else(|e| Err(format!("Couldn't open {port}: {e}")));
+        // Android asks the user the first time an adapter is opened (#479).
+        #[cfg(target_os = "android")]
+        let opened = serial::open(&app, &port, &settings).await;
+        #[cfg(not(target_os = "android"))]
+        let opened = {
+            let rt = tokio::runtime::Handle::current();
+            let name_for_open = port.clone();
+            tauri::async_runtime::spawn_blocking(move || serial::open(&name_for_open, &settings, rt))
+                .await
+                .unwrap_or_else(|e| Err(format!("Couldn't open {port}: {e}")))
+        };
         let (stream, control) = match opened {
             Ok(opened) => opened,
             Err(e) => {
