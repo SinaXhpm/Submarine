@@ -4,7 +4,6 @@ use core::convert::Infallible;
 use core::fmt;
 use core::net::IpAddr;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Context, Poll};
 use std::collections::BTreeMap;
 
@@ -16,7 +15,7 @@ use http_body_util::{BodyExt as _, Empty};
 use hyper::body::{Bytes, Incoming};
 use ironrdp_core::{Decode as _, ReadCursor};
 use ironrdp_tls::{CertificateValidation, CertificateValidationCallback};
-use log::{error, warn};
+use log::error;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
@@ -37,6 +36,14 @@ pub(crate) trait GatewayIo: AsyncRead + AsyncWrite + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Unpin + ?Sized> GatewayIo for T {}
 
 type GatewayStream = Box<dyn GatewayIo + Send>;
+
+/// (Submarine) A connection to the gateway, with the channel binding of its TLS
+/// session (`channel_binding`), which the login sent on it carries.
+pub(crate) struct BoundGatewayStream {
+    io: GatewayStream,
+    tls_server_end_point: Option<Vec<u8>>,
+}
+
 type RdgBody = BoxBody<Bytes, Infallible>;
 
 const MAX_AUTH_RESPONSE_SIZE: usize = 16 * 1024;
@@ -142,11 +149,8 @@ struct RdgRequestContext<'a> {
     connection_id: &'a str,
     target: &'a GwConnectTarget,
     websocket_upgrade: bool,
-    /// Whether the request that went out last was answered: cleared before each
-    /// request, set when its answer arrives. When the attempt ends it tells a
-    /// connection the gateway dropped mid-request from one it gave a verdict
-    /// on (see `open_gateway_transport`).
-    answered: &'a AtomicBool,
+    /// (Submarine) The channel binding of the TLS connection this request goes out on.
+    tls_server_end_point: Option<&'a [u8]>,
 }
 
 /// Session cookies returned by an RD Gateway or its load balancer.
@@ -181,19 +185,32 @@ impl GatewayCookies {
 }
 
 /// Backing transport for MS-TSGU protocol packets after HTTP setup.
-pub(crate) enum PacketIo {
-    WebSocket {
-        sink: SplitSink<WebSocketStream<GatewayStream>, Message>,
-        stream: SplitStream<WebSocketStream<GatewayStream>>,
-    },
-    /// Legacy dual channel: read from the OUT response body and write to the IN request body.
+///
+/// (Submarine) In two halves, so that each direction can wait without the other.
+pub(crate) struct PacketIo {
+    pub(crate) reader: PacketReader,
+    pub(crate) writer: PacketWriter,
+}
+
+/// What comes from the gateway.
+pub(crate) enum PacketReader {
+    WebSocket(SplitStream<WebSocketStream<GatewayStream>>),
+    /// Legacy dual channel: read from the OUT response body.
     DualHttp {
         out_body: Incoming,
         out_buf: Vec<u8>,
-        in_tx: Option<BodySender<Bytes>>,
-        in_response: Option<tokio::task::JoinHandle<Result<(), Error>>>,
         _out_stop_tx: oneshot::Sender<()>,
         _out_conn: tokio::task::JoinHandle<()>,
+    },
+}
+
+/// What goes to the gateway.
+pub(crate) enum PacketWriter {
+    WebSocket(SplitSink<WebSocketStream<GatewayStream>, Message>),
+    /// Legacy dual channel: write to the IN request body.
+    DualHttp {
+        in_tx: Option<BodySender<Bytes>>,
+        in_response: Option<tokio::task::JoinHandle<Result<(), Error>>>,
         _in_conn: tokio::task::JoinHandle<()>,
     },
 }
@@ -205,15 +222,35 @@ pub(crate) struct GatewayTransport {
 
 impl PacketIo {
     pub(crate) async fn send_bytes(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        self.writer.send_bytes(bytes).await
+    }
+
+    /// Finishes the WebSocket or dual HTTP IN stream so local write-side EOF can complete.
+    #[cfg(feature = "test-support")]
+    pub(crate) async fn close(&mut self) -> Result<(), Error> {
+        self.writer.close().await
+    }
+
+    /// Reads one complete MS-TSGU packet buffer.
+    ///
+    /// Returns `Ok(None)` on a clean close or an exhausted stream.
+    pub(crate) async fn read_packet_buf(&mut self) -> Result<Option<Bytes>, Error> {
+        self.writer.check_in_response()?;
+        self.reader.read_packet_buf().await
+    }
+}
+
+impl PacketWriter {
+    pub(crate) async fn send_bytes(&mut self, bytes: &[u8]) -> Result<(), Error> {
         self.check_in_response()?;
         match self {
-            PacketIo::WebSocket { sink, .. } => {
+            PacketWriter::WebSocket(sink) => {
                 sink.send(Message::Binary(Bytes::copy_from_slice(bytes)))
                     .await
                     .map_err(|e| custom_err!("websocket send", e))?;
                 Ok(())
             }
-            PacketIo::DualHttp { in_tx, .. } => {
+            PacketWriter::DualHttp { in_tx, .. } => {
                 let in_tx = in_tx
                     .as_mut()
                     .ok_or_else(|| Error::new("dual-http in stream closed", GwErrorKind::Connect))?;
@@ -230,7 +267,7 @@ impl PacketIo {
     pub(crate) async fn close(&mut self) -> Result<(), Error> {
         self.check_in_response()?;
         match self {
-            PacketIo::WebSocket { sink, .. } => {
+            PacketWriter::WebSocket(sink) => {
                 sink.send(Message::Close(None))
                     .await
                     .map_err(|e| custom_err!("websocket close", e))?;
@@ -239,7 +276,7 @@ impl PacketIo {
                     .map_err(|e| custom_err!("websocket close flush", e))?;
                 Ok(())
             }
-            PacketIo::DualHttp { in_tx, in_response, .. } => {
+            PacketWriter::DualHttp { in_tx, in_response, .. } => {
                 let _ = in_tx.take();
                 if let Some(response) = in_response.take() {
                     response
@@ -251,29 +288,8 @@ impl PacketIo {
         }
     }
 
-    /// Reads one complete MS-TSGU packet buffer.
-    ///
-    /// Returns `Ok(None)` on a clean close or an exhausted stream.
-    pub(crate) async fn read_packet_buf(&mut self) -> Result<Option<Bytes>, Error> {
-        self.check_in_response()?;
-        match self {
-            PacketIo::WebSocket { stream, .. } => {
-                let msg = match stream.next().await {
-                    None => return Ok(None),
-                    Some(Ok(msg)) => msg,
-                    Some(Err(e)) => return Err(custom_err!("websocket read", e)),
-                };
-                if matches!(msg, Message::Close(_)) {
-                    return Ok(None);
-                }
-                Ok(Some(msg.into_data()))
-            }
-            PacketIo::DualHttp { out_body, out_buf, .. } => read_complete_packet(out_body, out_buf).await,
-        }
-    }
-
     fn check_in_response(&mut self) -> Result<(), Error> {
-        let PacketIo::DualHttp { in_response, .. } = self else {
+        let PacketWriter::DualHttp { in_response, .. } = self else {
             return Ok(());
         };
         let Some(task) = in_response.as_ref() else {
@@ -292,69 +308,42 @@ impl PacketIo {
     }
 }
 
+impl PacketReader {
+    /// Reads one complete MS-TSGU packet buffer.
+    ///
+    /// Returns `Ok(None)` on a clean close or an exhausted stream.
+    pub(crate) async fn read_packet_buf(&mut self) -> Result<Option<Bytes>, Error> {
+        match self {
+            PacketReader::WebSocket(stream) => loop {
+                let msg = match stream.next().await {
+                    None => return Ok(None),
+                    Some(Ok(msg)) => msg,
+                    Some(Err(e)) => return Err(custom_err!("websocket read", e)),
+                };
+                match msg {
+                    Message::Close(_) => return Ok(None),
+                    // (Submarine) The WebSocket's own (tungstenite answers a ping), no packet of the
+                    // tunnel's: read as one, a keep-alive of the gateway's ended the session.
+                    Message::Ping(_) | Message::Pong(_) => {}
+                    msg => return Ok(Some(msg.into_data())),
+                }
+            },
+            PacketReader::DualHttp { out_body, out_buf, .. } => read_complete_packet(out_body, out_buf).await,
+        }
+    }
+}
+
 /// Open a TLS transport to the gateway, preferring a WebSocket upgrade and falling back to dual HTTP.
-///
-/// The WebSocket upgrade headers ride on every `RDG_OUT_DATA` request of the
-/// login, the first unauthenticated one included. Some gateways (or a filter in
-/// front of one) end the connection instead of answering such a request, which
-/// looks like a reset in the middle of the login (#475). When a request is left
-/// unanswered like that, the whole attempt is made again on fresh connections
-/// without those headers, so the gateway answers with the dual HTTP channels
-/// older clients use.
-///
-/// A request the gateway *does* answer settles the attempt, whatever the answer
-/// is: a refused login, a gateway error code, a declined consent notice are all
-/// returned as they are. Only an answer that never came is retried, so a login
-/// the gateway turns down is never offered to it twice.
 pub(crate) async fn open_gateway_transport(
     target: &GwConnectTarget,
     certificate_validation: CertificateValidation,
     certificate_validation_callback: Option<CertificateValidationCallback>,
 ) -> Result<(GatewayTransport, core::net::SocketAddr), Error> {
     let gateway = parse_gateway_endpoint(&target.gw_endpoint)?;
+    let gw_host = gateway.host.clone();
     let proxy = proxy_from_environment(&gateway)?;
 
-    let first = open_gateway_attempt(
-        &gateway,
-        proxy.as_ref(),
-        target,
-        certificate_validation,
-        certificate_validation_callback.clone(),
-        true,
-    )
-    .await;
-    let unanswered = match first {
-        Ok(transport) => return Ok(transport),
-        Err(attempt) if attempt.websocket_may_be_blocked() => attempt.error,
-        Err(attempt) => return Err(attempt.error),
-    };
-    warn!(
-        "RD Gateway left the WebSocket attempt unanswered ({}); trying the dual HTTP transport",
-        unanswered.report()
-    );
-    open_gateway_attempt(
-        &gateway,
-        proxy.as_ref(),
-        target,
-        certificate_validation,
-        certificate_validation_callback,
-        false,
-    )
-    .await
-    .map_err(|attempt| attempt.error)
-}
-
-/// One attempt at the gateway transport, with or without the WebSocket upgrade.
-async fn open_gateway_attempt(
-    gateway: &GatewayEndpoint,
-    proxy: Option<&ProxyConfig>,
-    target: &GwConnectTarget,
-    certificate_validation: CertificateValidation,
-    certificate_validation_callback: Option<CertificateValidationCallback>,
-    websocket_upgrade: bool,
-) -> Result<(GatewayTransport, core::net::SocketAddr), AttemptError> {
-    let gw_host = gateway.host.clone();
-    let (stream, client_addr) = open_gateway_tcp(gateway, proxy).await.map_err(AttemptError::reaching)?;
+    let (stream, client_addr) = open_gateway_tcp(&gateway, proxy.as_ref()).await?;
     let stream = upgrade_gateway_tls(
         stream,
         &gw_host,
@@ -362,66 +351,26 @@ async fn open_gateway_attempt(
         certificate_validation,
         certificate_validation_callback.clone(),
     )
-    .await
-    .map_err(AttemptError::reaching)?;
+    .await?;
 
     let in_gw_host = gw_host.clone();
     let in_gateway = GatewayEndpoint {
-        host: gateway.host.clone(),
+        host: gateway.host,
         port: gateway.port,
-        endpoint: gateway.endpoint.clone(),
+        endpoint: gateway.endpoint,
     };
-    let answered = AtomicBool::new(false);
-    open_transport_with_out_stream(
-        stream,
-        client_addr,
-        &gw_host,
-        target,
-        websocket_upgrade,
-        &answered,
-        move || async move {
-            let (stream, _) = open_gateway_tcp(&in_gateway, proxy).await?;
-            upgrade_gateway_tls(
-                stream,
-                &in_gw_host,
-                &target.gw_endpoint,
-                certificate_validation,
-                certificate_validation_callback,
-            )
-            .await
-        },
-    )
+    open_transport_with_out_stream(stream, client_addr, &gw_host, target, move || async move {
+        let (stream, _) = open_gateway_tcp(&in_gateway, proxy.as_ref()).await?;
+        upgrade_gateway_tls(
+            stream,
+            &in_gw_host,
+            &target.gw_endpoint,
+            certificate_validation,
+            certificate_validation_callback,
+        )
+        .await
+    })
     .await
-    .map_err(|error| AttemptError::talking(error, answered.load(Ordering::Relaxed)))
-}
-
-/// Why one attempt stopped, and how far it got.
-struct AttemptError {
-    error: Error,
-    /// TLS was up, so it was the gateway itself that the attempt stopped at.
-    after_tls: bool,
-    /// The request that went out last was answered.
-    answered: bool,
-}
-
-impl AttemptError {
-    /// The gateway wasn't reached at all (TCP, the proxy, or TLS).
-    fn reaching(error: Error) -> Self {
-        Self { error, after_tls: false, answered: false }
-    }
-
-    /// The HTTP exchange with the gateway failed.
-    fn talking(error: Error, answered: bool) -> Self {
-        Self { error, after_tls: true, answered }
-    }
-
-    /// Whether the WebSocket upgrade headers could be what ended it, which a
-    /// plain dual HTTP attempt would then get past: the gateway took the TLS
-    /// connection and then left a request of ours unanswered. An answer of any
-    /// kind means it read the request, so it is kept as the outcome.
-    fn websocket_may_be_blocked(&self) -> bool {
-        self.after_tls && !self.answered
-    }
 }
 
 async fn upgrade_gateway_tls(
@@ -430,8 +379,8 @@ async fn upgrade_gateway_tls(
     gw_endpoint: &str,
     certificate_validation: CertificateValidation,
     certificate_validation_callback: Option<CertificateValidationCallback>,
-) -> Result<GatewayStream, Error> {
-    let (stream, _) = match select_gateway_tls_upgrade(certificate_validation, certificate_validation_callback) {
+) -> Result<BoundGatewayStream, Error> {
+    let (stream, certificate) = match select_gateway_tls_upgrade(certificate_validation, certificate_validation_callback) {
         GatewayTlsUpgrade::CertificateValidation(certificate_validation) => {
             ironrdp_tls::upgrade_with_certificate_validation(stream, gw_host, certificate_validation).await
         }
@@ -447,7 +396,11 @@ async fn upgrade_gateway_tls(
     }
     .map_err(|e| custom_err!("tls connect", e))?;
 
-    Ok(Box::new(stream))
+    // (Submarine) The hash covers the certificate as it came, not the parsed one written out again.
+    let tls_server_end_point = stream.get_ref().1.peer_certificates().and_then(|sent| sent.first()).and_then(|der| {
+        crate::channel_binding::tls_server_end_point(der.as_ref(), &certificate.signature_algorithm().oid.to_string())
+    });
+    Ok(BoundGatewayStream { io: Box::new(stream), tls_server_end_point })
 }
 
 fn parse_gateway_endpoint(endpoint: &str) -> Result<GatewayEndpoint, Error> {
@@ -516,9 +469,7 @@ async fn open_gateway_tcp(
     match proxy {
         Some(proxy) => open_proxy_tunnel(proxy, gateway).await,
         None => {
-            let stream = TcpStream::connect(&gateway.endpoint)
-                .await
-                .map_err(|e| custom_err!("tcp connect", e))?;
+            let stream = connect_tcp("tcp connect", &gateway.endpoint).await?;
             let client_addr = stream
                 .local_addr()
                 .map_err(|e| custom_err!("get socket local address", e))?;
@@ -527,13 +478,19 @@ async fn open_gateway_tcp(
     }
 }
 
+/// (Submarine) As upstream's (#2302): without Nagle's algorithm, so a key or a
+/// mouse move doesn't wait for the answer to the one before it.
+async fn connect_tcp(context: &'static str, address: impl tokio::net::ToSocketAddrs) -> Result<TcpStream, Error> {
+    let stream = TcpStream::connect(address).await.map_err(|e| custom_err!(context, e))?;
+    stream.set_nodelay(true).map_err(|e| custom_err!("set TCP_NODELAY", e))?;
+    Ok(stream)
+}
+
 async fn open_proxy_tunnel(
     proxy: &ProxyConfig,
     gateway: &GatewayEndpoint,
 ) -> Result<(GatewayStream, core::net::SocketAddr), Error> {
-    let stream = TcpStream::connect((proxy.host.as_str(), proxy.port))
-        .await
-        .map_err(|e| custom_err!("proxy tcp connect", e))?;
+    let stream = connect_tcp("proxy tcp connect", (proxy.host.as_str(), proxy.port)).await?;
     let client_addr = stream
         .local_addr()
         .map_err(|e| custom_err!("get socket local address", e))?;
@@ -918,21 +875,19 @@ fn select_gateway_tls_upgrade(
 }
 
 async fn open_transport_with_out_stream<F, Fut>(
-    out_stream: GatewayStream,
+    out_stream: BoundGatewayStream,
     client_addr: core::net::SocketAddr,
     gw_host: &str,
     target: &GwConnectTarget,
-    websocket_upgrade: bool,
-    answered: &AtomicBool,
     open_in_stream: F,
 ) -> Result<(GatewayTransport, core::net::SocketAddr), Error>
 where
     F: FnOnce() -> Fut,
-    Fut: Future<Output = Result<GatewayStream, Error>>,
+    Fut: Future<Output = Result<BoundGatewayStream, Error>>,
 {
     let connection_id = format!("{{{}}}", uuid::Uuid::new_v4());
     let spn = format!("HTTP/{gw_host}");
-    let out_io = hyper_util::rt::tokio::TokioIo::new(out_stream);
+    let out_io = hyper_util::rt::tokio::TokioIo::new(out_stream.io);
     let (mut out_sender, out_conn) = hyper::client::conn::http1::handshake(out_io)
         .await
         .map_err(|e| custom_err!("http/1 out handshake", e))?;
@@ -959,8 +914,8 @@ where
         gw_host,
         connection_id: &connection_id,
         target,
-        websocket_upgrade,
-        answered,
+        websocket_upgrade: true,
+        tls_server_end_point: out_stream.tls_server_end_point.as_deref(),
     };
     let authenticated = authenticated_rdg_request(&mut out_sender, &context, &spn, &mut cookies, None).await?;
     let session_authentication = authenticated.session_authentication;
@@ -976,7 +931,7 @@ where
             let (sink, stream) = stream.split();
             Ok((
                 GatewayTransport {
-                    io: PacketIo::WebSocket { sink, stream },
+                    io: PacketIo { reader: PacketReader::WebSocket(stream), writer: PacketWriter::WebSocket(sink) },
                     session_authentication,
                 },
                 client_addr,
@@ -1033,18 +988,12 @@ pub(crate) async fn open_test_transport(
     let client_addr = "127.0.0.1:0"
         .parse()
         .map_err(|e| custom_err!("parse test client address", e))?;
-    let answered = AtomicBool::new(false);
     open_transport_with_out_stream(
-        Box::new(out_stream),
+        BoundGatewayStream { io: Box::new(out_stream), tls_server_end_point: None },
         client_addr,
         "gateway.test",
         &target,
-        true,
-        &answered,
-        move || async move {
-            let stream: GatewayStream = Box::new(in_stream);
-            Ok(stream)
-        },
+        move || async move { Ok(BoundGatewayStream { io: Box::new(in_stream), tls_server_end_point: None }) },
     )
     .await
     .map(|(transport, _)| transport)
@@ -1055,7 +1004,7 @@ pub(crate) async fn open_test_transport(
     reason = "carries both established dual HTTP channel states"
 )]
 async fn open_in_channel(
-    in_stream: GatewayStream,
+    in_stream: BoundGatewayStream,
     gw_host: &str,
     target: &GwConnectTarget,
     connection_id: &str,
@@ -1067,7 +1016,7 @@ async fn open_in_channel(
     out_conn: tokio::task::JoinHandle<()>,
     session_authentication: GwSessionAuthentication,
 ) -> Result<PacketIo, Error> {
-    let in_io = hyper_util::rt::tokio::TokioIo::new(in_stream);
+    let in_io = hyper_util::rt::tokio::TokioIo::new(in_stream.io);
     let (mut in_sender, in_conn) = hyper::client::conn::http1::handshake(in_io)
         .await
         .map_err(|e| custom_err!("http/1 in handshake", e))?;
@@ -1077,17 +1026,13 @@ async fn open_in_channel(
         }
     });
 
-    // The IN channel is only opened once the gateway has answered the OUT
-    // request with a plain 200, so nothing here can call for the fallback to
-    // the dual HTTP transport — this channel is that transport.
-    let answered = AtomicBool::new(true);
     let context = RdgRequestContext {
         method: "RDG_IN_DATA",
         gw_host,
         connection_id,
         target,
         websocket_upgrade: false,
-        answered: &answered,
+        tls_server_end_point: in_stream.tls_server_end_point.as_deref(),
     };
     let authenticated =
         authenticated_rdg_request(&mut in_sender, &context, spn, cookies, Some(session_authentication)).await?;
@@ -1103,6 +1048,7 @@ async fn open_in_channel(
     let write_req = build_rdg_request(&context, None, false, cookies, in_body.boxed(), true)?;
 
     let in_response = tokio::spawn(async move {
+        in_sender.ready().await.map_err(|e| custom_err!("send rdg in data request", e))?;
         let response = in_sender
             .send_request(write_req)
             .await
@@ -1115,14 +1061,18 @@ async fn open_in_channel(
         Ok(())
     });
 
-    Ok(PacketIo::DualHttp {
-        out_body,
-        out_buf,
-        in_tx: Some(in_tx),
-        in_response: Some(in_response),
-        _out_stop_tx: out_stop_tx,
-        _out_conn: out_conn,
-        _in_conn: in_conn,
+    Ok(PacketIo {
+        reader: PacketReader::DualHttp {
+            out_body,
+            out_buf,
+            _out_stop_tx: out_stop_tx,
+            _out_conn: out_conn,
+        },
+        writer: PacketWriter::DualHttp {
+            in_tx: Some(in_tx),
+            in_response: Some(in_response),
+            _in_conn: in_conn,
+        },
     })
 }
 
@@ -1139,6 +1089,8 @@ async fn authenticated_rdg_request(
         (session_authentication == GwSessionAuthentication::NtlmSspi).then(|| "SSPI_NTLM".to_owned());
     let mut use_basic = false;
     const MAX_AUTH_ROUNDS: usize = 8;
+    // (Submarine) How far the login was when a request of it got no answer, for the error.
+    let mut sending = crate::STEP_NO_LOGIN_YET;
 
     for _ in 0..MAX_AUTH_ROUNDS {
         let request = build_rdg_request(
@@ -1149,12 +1101,13 @@ async fn authenticated_rdg_request(
             empty_rdg_body(),
             false,
         )?;
-        context.answered.store(false, Ordering::Relaxed);
+        // (Submarine) Once the connection is through with the answer before this one: asked earlier
+        // it refuses the request ("connection was not ready"), and the login fails now and then.
+        sender.ready().await.map_err(|e| custom_err!(sending, e))?;
         let response = sender
             .send_request(request)
             .await
-            .map_err(|e| custom_err!("send rdg authentication request", e))?;
-        context.answered.store(true, Ordering::Relaxed);
+            .map_err(|e| custom_err!(sending, e))?;
         cookies.capture(response.headers());
 
         if response.status() != http::StatusCode::UNAUTHORIZED {
@@ -1180,6 +1133,13 @@ async fn authenticated_rdg_request(
             ));
         }
 
+        // (Submarine) A 401 in answer to the login itself is a refused login, whatever comes with it.
+        // Read as one more round it ended in an error of the login library's.
+        if sending == crate::STEP_LOGIN && !use_basic {
+            drain_response_body(response.into_body(), "drain rdg authentication body").await?;
+            return Err(Error::new("rdg authentication", GwErrorKind::HttpStatus(http::StatusCode::UNAUTHORIZED.as_u16())));
+        }
+
         if use_basic {
             let status = response.status();
             drain_response_body(response.into_body(), "drain rdg basic authentication body").await?;
@@ -1199,6 +1159,7 @@ async fn authenticated_rdg_request(
         let pass = context.target.gw_pass.clone();
         let smart_card = context.target.smart_card.clone();
         let target_name = spn.to_owned();
+        let tls_server_end_point = context.tls_server_end_point.map(<[u8]>::to_vec);
         let step = if requested_session_authentication.is_none()
             && http_auth.is_none()
             && smart_card.is_none()
@@ -1220,13 +1181,25 @@ async fn authenticated_rdg_request(
         } else {
             let (auth, step) = run_http_auth(move || {
                 let refs: Vec<&str> = challenges.iter().map(String::as_str).collect();
-                GatewayHttpAuth::from_challenges(&user, &pass, smart_card.as_deref(), Some(target_name), &refs)
+                GatewayHttpAuth::from_challenges(
+                    &user,
+                    &pass,
+                    smart_card.as_deref(),
+                    Some(target_name),
+                    tls_server_end_point.as_deref(),
+                    &refs,
+                )
             })
             .await?;
             http_auth = auth;
             step
         };
 
+        sending = if sending == crate::STEP_NO_LOGIN_YET && !matches!(step, AuthStep::TryBasic) {
+            crate::STEP_LOGIN_ASKED_FOR
+        } else {
+            crate::STEP_LOGIN
+        };
         match step {
             AuthStep::Continue(next) => authorization = Some(next),
             AuthStep::TryBasic => use_basic = true,
@@ -1264,8 +1237,7 @@ fn build_rdg_request(
         .uri("/remoteDesktopGateway/")
         .header(hyper::header::HOST, context.gw_host)
         .header("Rdg-Connection-Id", context.connection_id)
-        // As Windows' own client names itself (FreeRDP does the same): a proxy
-        // or firewall in front of a gateway may drop requests without it.
+        // (Submarine) As Windows' own client and FreeRDP name themselves.
         .header(hyper::header::USER_AGENT, "MS-RDGateway/1.0")
         .header(hyper::header::ACCEPT, "*/*")
         .header(hyper::header::CACHE_CONTROL, "no-cache")

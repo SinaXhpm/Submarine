@@ -309,6 +309,7 @@ async fn step_http_auth(
                     &credentials.password,
                     credentials.smart_card.as_ref(),
                     Some(spn),
+                    None,
                     &challenges,
                 )
             })

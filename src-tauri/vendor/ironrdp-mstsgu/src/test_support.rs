@@ -119,6 +119,11 @@ impl GatewayTransport {
     }
 }
 
+/// The channel binding of a gateway whose certificate is `der`, signed with the algorithm `signed_with`.
+pub fn tls_server_end_point(der: &[u8], signed_with: &str) -> Option<Vec<u8>> {
+    crate::channel_binding::tls_server_end_point(der, signed_with)
+}
+
 /// Evaluate a consent message received during tunnel creation.
 pub fn evaluate_consent_message(
     consent_message: &[u8],

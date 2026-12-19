@@ -48,6 +48,8 @@ ironrdp-core = { git = "https://github.com/Devolutions/IronRDP", rev = "62246b36
 ironrdp-error = { git = "https://github.com/Devolutions/IronRDP", rev = "62246b364a0282bab85087f658a81fe4207b6b31" }
 ironrdp-tls = { git = "https://github.com/Devolutions/IronRDP", rev = "62246b364a0282bab85087f658a81fe4207b6b31" }
 log = "0.4"
+# The hash of the gateway's certificate its login is tied to (channel_binding.rs).
+sha2 = "0.11"
 # No `network_client` (see VENDORED.md): it would bring sspi's own reqwest and
 # rustls on aws-lc, and install that as the process's crypto provider.
 sspi = { version = "0.23", default-features = false }

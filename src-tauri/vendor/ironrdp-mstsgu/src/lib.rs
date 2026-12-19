@@ -7,6 +7,7 @@ use tokio_native_tls as _;
 #[macro_use]
 mod macros;
 
+mod channel_binding;
 #[doc(hidden)]
 pub mod http_auth;
 #[cfg(test)]
@@ -29,9 +30,11 @@ mod udp;
 use core::fmt;
 use core::fmt::Display;
 use core::pin::Pin;
+use core::sync::atomic::{AtomicU32, Ordering};
 use core::task::Poll;
 use core::time::Duration;
 use std::io;
+use std::sync::Arc;
 
 use futures_util::FutureExt as _;
 use hyper::body::Bytes;
@@ -41,7 +44,7 @@ use log::warn;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::sync::PollSender;
 
-use self::packet_io::{GatewayTransport, PacketIo, open_gateway_transport};
+use self::packet_io::{GatewayTransport, PacketIo, PacketWriter, open_gateway_transport};
 #[doc(hidden)]
 pub use self::proto::{ChannelClosePkt, ReauthMessagePkt, ServiceMessagePkt, gateway_code_label};
 use self::proto::{
@@ -230,6 +233,21 @@ struct GwConn {
     io: PacketIo,
 }
 
+/// (Submarine) The contexts of an error at a request the gateway left unanswered during the
+/// sign-in: the first one, which carries no login yet.
+pub const STEP_NO_LOGIN_YET: &str = "send rdg request, no login yet";
+/// (Submarine) The one that asks for the NTLM challenge.
+pub const STEP_LOGIN_ASKED_FOR: &str = "send rdg request, asking to log in";
+/// (Submarine) The one with the login itself.
+pub const STEP_LOGIN: &str = "send rdg request, the login";
+
+/// (Submarine) The most data one packet of ours carries: as much as the app
+/// copies into the tunnel at once (tokio's `copy_bidirectional`).
+const MAX_DATA_SIZE: usize = 8192;
+/// The buffer a packet of ours is written in before it goes into the tunnel:
+/// its header (8 bytes), the data's length (2), the data.
+const PACKET_BUFFER_SIZE: usize = 8 + 2 + MAX_DATA_SIZE;
+
 type TransportFactory =
     Box<dyn FnMut() -> Pin<Box<dyn Future<Output = Result<GatewayTransport, Error>> + Send>> + Send>;
 type ReauthenticationFuture = Pin<Box<dyn Future<Output = Result<(), Error>> + Send>>;
@@ -266,6 +284,8 @@ pub struct GwClient {
     tx: PollSender<Bytes>,
     policy: GwTunnelPolicy,
     session_authentication: GwSessionAuthentication,
+    /// (Submarine) See `close_code`; 0 for none.
+    close_code: Arc<AtomicU32>,
 }
 
 impl Drop for GwClient {
@@ -492,16 +512,22 @@ impl GwClient {
 
         let (in_tx, in_rx) = tokio::sync::mpsc::channel(4);
         let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Bytes>(4);
+        let close_code = Arc::new(AtomicU32::new(0));
+        let closed_with = Arc::clone(&close_code);
 
-        let work = tokio::spawn(async move {
-            let iv = Duration::from_secs(15 * 60);
-            let mut keepalive_interval = tokio::time::interval_at(tokio::time::Instant::now() + iv, iv);
+        let GwConn { client_name, target, server_port, io } = gw;
+        let PacketIo { mut reader, mut writer } = io;
+
+        // (Submarine) What comes from the gateway: ends with the stream or the channel, and says
+        // whether a closed channel is to be answered.
+        let receive = async move {
             let mut inbound_open = true;
+            // As upstream's (#2889): a packet the reader has no room for yet. While one waits
+            // nothing more is read from the gateway.
+            let mut pending_inbound: Option<Bytes> = None;
             let mut reauthentication: Option<ReauthenticationFuture> = None;
 
             loop {
-                let mut wsbuf = [0u8; 8192];
-
                 tokio::select!(
                     result = async {
                         match &mut reauthentication {
@@ -515,36 +541,46 @@ impl GwClient {
                             Err(error) => warn!("RD Gateway reauthentication failed: {error}"),
                         }
                     },
-                    _ = keepalive_interval.tick() => {
-                        let pos = {
-                            let mut cur = WriteCursor::new(&mut wsbuf);
-                            KeepalivePkt.encode(&mut cur).map_err(|e| custom_err!("PktEncode", e))?;
-                            cur.pos()
-                        };
-
-                        gw.io.send_bytes(&wsbuf[..pos]).await?;
+                    permit = in_tx.reserve(), if pending_inbound.is_some() => match permit {
+                        Ok(permit) => {
+                            if let Some(data) = pending_inbound.take() {
+                                permit.send(data);
+                            }
+                        }
+                        // Reader gone or shutdown closed the inbound channel.
+                        Err(_) => {
+                            pending_inbound = None;
+                            inbound_open = false;
+                        }
                     },
-                    next = gw.io.read_packet_buf() => {
+                    next = reader.read_packet_buf(), if pending_inbound.is_none() => {
                         // A clean close or an exhausted stream ends the work task with
                         // `Ok`, so readers observe end-of-stream rather than an error.
                         let Some(msg) = next? else {
-                            return Ok(());
+                            return Ok(false);
                         };
                         let mut cur = ReadCursor::new(&msg);
                         let hdr = PktHdr::decode(&mut cur).map_err(|e| custom_err!("Header Decode", e))?;
 
                         let header_length = usize::try_from(hdr.length).map_err(|_| Error::new("PktHdr too big", GwErrorKind::Decode))?;
-                        assert!(cur.len() >= header_length - hdr.size());
+                        // (Submarine) An error, not a panic: the length is the gateway's to write.
+                        if header_length.checked_sub(hdr.size()).is_none_or(|body| body > cur.len()) {
+                            return Err(Error::new("PktHdr length", GwErrorKind::PacketEof));
+                        }
                         match hdr.ty {
                             PktTy::Keepalive => {
                                 continue;
                             },
                             PktTy::Data => {
                                 let p = HttpDataPkt::decode(&mut cur).map_err(|e| custom_err!("PktDecode", e))?;
-                                if inbound_open && in_tx.send(Bytes::from(p.data.to_vec())).await.is_err() {
-                                    // Reader gone or shutdown closed the inbound channel.
-                                    // Keep draining outbound bytes before closing the WebSocket.
-                                    inbound_open = false;
+                                if inbound_open {
+                                    match in_tx.try_send(Bytes::from(p.data.to_vec())) {
+                                        Ok(()) => {}
+                                        Err(tokio::sync::mpsc::error::TrySendError::Full(data)) => pending_inbound = Some(data),
+                                        // Reader gone or shutdown closed the inbound channel.
+                                        // Keep draining outbound bytes before closing the WebSocket.
+                                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => inbound_open = false,
+                                    }
                                 }
                             },
                             PktTy::ServiceMessage => {
@@ -557,9 +593,8 @@ impl GwClient {
                                     return Err(Error::new("gateway reauthentication already pending", GwErrorKind::Connect));
                                 }
 
-                                let client_name = gw.client_name.clone();
-                                let target = gw.target.clone();
-                                let server_port = gw.server_port;
+                                let client_name = client_name.clone();
+                                let target = target.clone();
                                 let reauth_tunnel_context = msg.reauth_tunnel_context;
                                 let transport = open_transport();
                                 reauthentication = Some(Box::pin(async move {
@@ -589,44 +624,46 @@ impl GwClient {
                             },
                             PktTy::ChannelClose | PktTy::ChannelCloseResponse => {
                                 let close = ChannelClosePkt::decode(&mut cur).map_err(|e| custom_err!("PktDecode", e))?;
+                                closed_with.store(close.status_code, Ordering::Relaxed);
                                 match gateway_code_label(close.status_code) {
                                     Some(label) => warn!("RD Gateway closed the channel ({label})"),
                                     None => warn!("RD Gateway closed the channel (0x{:08x})", close.status_code),
                                 }
-                                if hdr.ty == PktTy::ChannelClose {
-                                    let pos = {
-                                        let mut wcur = WriteCursor::new(&mut wsbuf);
-                                        ChannelClosePkt { status_code: 0 }
-                                            .encode_as(PktTy::ChannelCloseResponse, &mut wcur)
-                                            .map_err(|e| custom_err!("PktEncode", e))?;
-                                        wcur.pos()
-                                    };
-                                    gw.io.send_bytes(&wsbuf[..pos]).await?;
-                                }
-                                return Ok(());
+                                return Ok(hdr.ty == PktTy::ChannelClose);
                             },
                             x => {
                                 warn!("Unhandled gw packet type {x:?}");
                             }
                         }
-                    },
-                    next = out_rx.recv() => {
-                        let Some(next) = next else {
-                            // Local write-side close: finish the WebSocket so poll_shutdown can complete.
-                            gw.io.close().await?;
-                            return Ok(());
-                        };
-                        let pkt = HttpDataPkt { data: &next };
-
-                        let pos = {
-                            let mut cur = WriteCursor::new(&mut wsbuf);
-                            pkt.encode(&mut cur).map_err(|e| custom_err!("PktEncode", e))?;
-                            cur.pos()
-                        };
-                        gw.io.send_bytes(&wsbuf[..pos]).await?;
                     }
                 );
             }
+        };
+
+        // (Submarine) The two directions at once. In one loop, as upstream has them, a send that
+        // waited (a slow line up, a server that reads nothing while it sends) stopped the reading:
+        // the picture stood still for as long, and with both ends waiting to send, for good.
+        let work = tokio::spawn(async move {
+            let answer_close = tokio::select! {
+                received = receive => received?,
+                sent = send_to_gateway(&mut writer, &mut out_rx) => {
+                    sent?;
+                    false
+                }
+            };
+            if answer_close {
+                let mut answer = [0u8; 16];
+                let pos = {
+                    let mut cur = WriteCursor::new(&mut answer);
+                    ChannelClosePkt { status_code: 0 }
+                        .encode_as(PktTy::ChannelCloseResponse, &mut cur)
+                        .map_err(|e| custom_err!("PktEncode", e))?;
+                    cur.pos()
+                };
+                // A courtesy: a gateway that no longer reads doesn't hold up the end.
+                let _ = tokio::time::timeout(Duration::from_secs(2), writer.send_bytes(&answer[..pos])).await;
+            }
+            Ok(())
         });
 
         Ok(GwClient {
@@ -637,6 +674,7 @@ impl GwClient {
             tx: PollSender::new(out_tx),
             policy,
             session_authentication,
+            close_code,
         })
     }
 
@@ -648,6 +686,40 @@ impl GwClient {
     /// Authentication selected for the initial gateway connection.
     pub fn session_authentication(&self) -> GwSessionAuthentication {
         self.session_authentication
+    }
+
+    /// (Submarine) The code the gateway closed the channel with, once it did, if it gave one: why
+    /// it ended a session (a time limit, say). A reader only sees the stream end.
+    pub fn close_code(&self) -> Option<u32> {
+        Some(self.close_code.load(Ordering::Relaxed)).filter(|code| *code != 0)
+    }
+}
+
+/// (Submarine) What goes to the gateway: the data the app writes, and a keep-alive now and then.
+/// Ends when the app is done writing, with the WebSocket finished, so `poll_shutdown` can complete.
+async fn send_to_gateway(writer: &mut PacketWriter, out_rx: &mut tokio::sync::mpsc::Receiver<Bytes>) -> Result<(), Error> {
+    let iv = Duration::from_secs(15 * 60);
+    let mut keepalive_interval = tokio::time::interval_at(tokio::time::Instant::now() + iv, iv);
+    let mut wsbuf = [0u8; PACKET_BUFFER_SIZE];
+
+    loop {
+        let data = tokio::select! {
+            _ = keepalive_interval.tick() => None,
+            next = out_rx.recv() => match next {
+                Some(data) => Some(data),
+                None => return writer.close().await,
+            },
+        };
+        let pos = {
+            let mut cur = WriteCursor::new(&mut wsbuf);
+            match &data {
+                Some(data) => HttpDataPkt { data }.encode(&mut cur),
+                None => KeepalivePkt.encode(&mut cur),
+            }
+            .map_err(|e| custom_err!("PktEncode", e))?;
+            cur.pos()
+        };
+        writer.send_bytes(&wsbuf[..pos]).await?;
     }
 }
 
@@ -676,7 +748,7 @@ impl GwConn {
 
         let header_length =
             usize::try_from(hdr.length).map_err(|_| Error::new("PktHdr too big", GwErrorKind::Decode))?;
-        if cur.len() != header_length - hdr.size() {
+        if header_length.checked_sub(hdr.size()) != Some(cur.len()) {
             return Err(Error::new("read_packet", GwErrorKind::PacketEof));
         }
 
@@ -804,7 +876,10 @@ impl GwConn {
         if resp.status_code != 0 {
             return Err(Error::new("Tunnel", GwErrorKind::GatewayCode(resp.status_code)));
         }
-        assert!(cur.eof());
+        // (Submarine) An error, not a panic, here and at the channel's answer below.
+        if !cur.eof() {
+            return Err(Error::new("TunnelDecode", GwErrorKind::Decode));
+        }
         evaluate_consent_message(&resp.consent_msg, consent_callback, default_consent)?;
         Ok(())
     }
@@ -840,14 +915,18 @@ impl GwConn {
         self.send_packet(&req).await?;
 
         let (hdr, bytes) = self.read_packet().await?;
-        assert!(hdr.ty == PktTy::ChannelResp);
+        if hdr.ty != PktTy::ChannelResp {
+            return Err(Error::new("ChannelResp", GwErrorKind::Decode));
+        }
         let mut cur: ReadCursor<'_> = ReadCursor::new(&bytes);
         let resp: ChannelResp =
             ChannelResp::decode(&mut cur).map_err(|_| Error::new("ChannelResp", GwErrorKind::Decode))?;
         if resp.error_code() != 0 {
             return Err(Error::new("ChannelCreate", GwErrorKind::GatewayCode(resp.error_code())));
         }
-        assert!(cur.eof());
+        if !cur.eof() {
+            return Err(Error::new("ChannelResp", GwErrorKind::Decode));
+        }
         Ok(resp)
     }
 }
@@ -971,6 +1050,9 @@ impl AsyncWrite for GwClient {
             }
         }
 
+        // (Submarine) No more than one packet takes: the rest is the caller's next write. A longer
+        // one didn't fit the buffer it is written in, which ended the session.
+        let buf = &buf[..buf.len().min(MAX_DATA_SIZE)];
         match self.tx.poll_reserve(cx) {
             Poll::Ready(Ok(())) => {
                 if self.tx.send_item(Bytes::from(buf.to_vec())).is_err() {
@@ -993,9 +1075,9 @@ impl AsyncWrite for GwClient {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut core::task::Context<'_>) -> Poll<Result<(), io::Error>> {
-        // Closing the outbound sender ends the write queue. Closing the inbound
-        // receiver unblocks a worker parked on `in_tx.send` when the caller is not
-        // reading, so the work task can close the WebSocket and finish.
+        // Closing the outbound sender ends the write queue, so the work task can close the
+        // WebSocket and finish. Closing the inbound receiver makes a pending delivery fail,
+        // so the task stops holding it.
         self.tx.close();
         self.rx.close();
         if self.work_done {

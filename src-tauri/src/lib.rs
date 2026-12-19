@@ -18929,8 +18929,10 @@ async fn rdp_gateway_route(
 
     // The certificate: trusted here, or pinned like the RDP server's.
     let accepted = match rdp_gateway::probe(&gw_host, gw_port).await? {
-        rdp_gateway::CertCheck::Trusted => {
-            say("The RD Gateway's certificate is trusted by this computer.", "success");
+        rdp_gateway::CertCheck::Trusted { issuer } => {
+            // The issuer shows whether it is the gateway's own certificate or
+            // that of an antivirus or a firewall that opens HTTPS on the way.
+            say(&format!("The RD Gateway's certificate is trusted by this computer. Issued by: {issuer}"), "success");
             None
         }
         rdp_gateway::CertCheck::Untrusted { der, reason } => {
@@ -19015,9 +19017,16 @@ async fn rdp_gateway_route(
     let (client, client_addr) = rdp_gateway::connect(&gw_host, gw_port, &login, server_host, server_port, accepted, &mut consent).await?;
     say(&format!("Reaching {} through the RD Gateway {address}.", rdp::address(server_host, server_port)), "success");
     let (ours, theirs) = tokio::io::duplex(256 * 1024);
+    let (log_to, log_attempt, log_session) = (app.clone(), attempt.clone(), session_id.to_string());
     let carrier = tokio::spawn(async move {
         let (mut client, mut theirs) = (client, theirs);
         let _ = tokio::io::copy_bidirectional(&mut client, &mut theirs).await;
+        // Said before the RDP client sees its connection end.
+        if let Some(why) = rdp_gateway::ended_text(client.close_code()) {
+            if log_attempt.is_current_now() {
+                let _ = log_to.emit(&format!("session-log-{log_session}"), serde_json::json!({"msg": why, "type": "warn"}));
+            }
+        }
     });
     Ok((ours, client_addr, carrier))
 }

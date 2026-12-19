@@ -58,6 +58,8 @@ pub struct GatewayHttpAuth {
     target_name: Option<String>,
     complete: bool,
     allow_basic_fallback: bool,
+    /// (Submarine) The TLS connection the login is tied to, as SSPI takes it (`channel_binding`).
+    channel_bindings: Option<Vec<u8>>,
 }
 
 impl GatewayHttpAuth {
@@ -78,12 +80,18 @@ impl GatewayHttpAuth {
 
     /// Build auth state from a first-round `WWW-Authenticate` challenge set.
     ///
-    /// Prefers Negotiate (Kerberos → NTLM SPNEGO) when advertised, otherwise pure NTLM.
+    /// (Submarine) Prefers pure NTLM when advertised, otherwise Negotiate with NTLM inside: there is
+    /// no Kerberos here to gain from Negotiate, and some gateways that offer both read only NTLM's
+    /// own messages.
+    ///
+    /// (Submarine) `tls_server_end_point` is the channel binding of the TLS connection the login
+    /// is sent on (`channel_binding`), which a gateway asks for by default.
     pub fn from_challenges(
         username: &str,
         password: &str,
         smart_card: Option<&crate::GwSmartCardCredentials>,
         target_name: Option<String>,
+        tls_server_end_point: Option<&[u8]>,
         challenges: &[&str],
     ) -> Result<(Option<Self>, AuthStep), Error> {
         let challenges: Vec<&str> = iter_auth_challenges(challenges.iter().copied()).collect();
@@ -109,7 +117,7 @@ impl GatewayHttpAuth {
                 )
             };
 
-            let mut auth = Self::new_negotiate_smartcard(smart_card, target_name)?;
+            let mut auth = Self::new_negotiate_smartcard(smart_card, target_name)?.bound_to(tls_server_end_point);
             let token = auth.initialize(negotiate_token.as_deref())?;
             let header = auth.format_authorization(&token);
             return Ok((Some(auth), AuthStep::Continue(header)));
@@ -161,26 +169,17 @@ impl GatewayHttpAuth {
             }
         }
 
-        if saw_negotiate {
-            let mut auth = Self::new_negotiate(username, password, target_name.clone())?;
-            let input = negotiate_token.as_deref().filter(|t| !t.is_empty());
-            // Kerberos SPNEGO can fail without a reachable KDC (for example a gateway SPN
-            // with no ticket path); fall back to plain NTLM, which needs no network.
-            match auth.initialize(input) {
-                Ok(token) => {
-                    let header = auth.format_authorization(&token);
-                    return Ok((Some(auth), AuthStep::Continue(header)));
-                }
-                Err(error) if saw_ntlm => {
-                    log::debug!("Negotiate failed ({error}); falling back to NTLM");
-                }
-                Err(error) => return Err(error),
-            }
+        if saw_ntlm {
+            let mut auth = Self::new_ntlm(username, password, target_name)?.bound_to(tls_server_end_point);
+            let input = ntlm_token.as_deref().filter(|t| !t.is_empty());
+            let token = auth.initialize(input)?;
+            let header = auth.format_authorization(&token);
+            return Ok((Some(auth), AuthStep::Continue(header)));
         }
 
-        if saw_ntlm {
-            let mut auth = Self::new_ntlm(username, password, target_name)?;
-            let input = ntlm_token.as_deref().filter(|t| !t.is_empty());
+        if saw_negotiate {
+            let mut auth = Self::new_negotiate(username, password, target_name)?.bound_to(tls_server_end_point);
+            let input = negotiate_token.as_deref().filter(|t| !t.is_empty());
             let token = auth.initialize(input)?;
             let header = auth.format_authorization(&token);
             return Ok((Some(auth), AuthStep::Continue(header)));
@@ -194,6 +193,12 @@ impl GatewayHttpAuth {
             "websocket upgrade auth challenge",
             GwErrorKind::UnsupportedFeature,
         ))
+    }
+
+    /// (Submarine) Ties the login to the TLS connection it is sent on.
+    fn bound_to(mut self, tls_server_end_point: Option<&[u8]>) -> Self {
+        self.channel_bindings = tls_server_end_point.map(crate::channel_binding::sec_channel_bindings);
+        self
     }
 
     fn new_ntlm(username: &str, password: &str, target_name: Option<String>) -> Result<Self, Error> {
@@ -216,6 +221,7 @@ impl GatewayHttpAuth {
             target_name,
             complete: false,
             allow_basic_fallback: true,
+            channel_bindings: None,
         })
     }
 
@@ -224,11 +230,11 @@ impl GatewayHttpAuth {
         let credentials = Credentials::AuthIdentity(identity);
         let client_computer_name = client_computer_name();
 
-        // Start as NTLM; Negotiate upgrades to Kerberos when a KDC is discoverable.
         let config = NegotiateConfig {
             protocol_config: Box::new(NtlmConfig::new(client_computer_name.clone())),
-            // Prefer Kerberos when available; keep NTLM fallback; skip PKU2U for gateway HTTP.
-            package_list: Some("kerberos,ntlm".to_owned()),
+            // (Submarine) NTLM alone. With Kerberos in the list sspi asks DNS for the user's domain's
+            // KDC first, which can take seconds, for a login that `NoKdc` then refuses.
+            package_list: Some("ntlm".to_owned()),
             client_computer_name,
         };
 
@@ -250,6 +256,7 @@ impl GatewayHttpAuth {
             target_name,
             complete: false,
             allow_basic_fallback: true,
+            channel_bindings: None,
         })
     }
 
@@ -333,6 +340,7 @@ impl GatewayHttpAuth {
             target_name,
             complete: false,
             allow_basic_fallback: false,
+            channel_bindings: None,
         })
     }
 
@@ -434,10 +442,13 @@ impl GatewayHttpAuth {
     }
 
     fn initialize(&mut self, input: Option<&[u8]>) -> Result<Vec<u8>, Error> {
-        let mut input_token = [SecurityBuffer::new(
+        let mut input_token = vec![SecurityBuffer::new(
             input.map(<[u8]>::to_vec).unwrap_or_default(),
             BufferType::Token,
         )];
+        if let Some(bindings) = &self.channel_bindings {
+            input_token.push(SecurityBuffer::new(bindings.clone(), BufferType::ChannelBindings));
+        }
         let mut output_token = [SecurityBuffer::new(Vec::with_capacity(1024), BufferType::Token)];
 
         let status = match &mut self.backend {
