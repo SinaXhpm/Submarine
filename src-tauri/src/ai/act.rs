@@ -36,7 +36,14 @@ pub struct Preview {
 /// One call as the chat shows it, live and after a reload.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CallRecord {
+    /// This card's own id: the chat keys its cards by it, and the user's
+    /// answer reaches the call that waits by it. The server's id where that
+    /// one is free, one of ours where it isn't.
     pub id: String,
+    /// The id the server gave the call, where the card's had to differ: the
+    /// result goes back under the server's own, which is what it matches on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire: Option<String>,
     pub tool: String,
     pub input: Value,
     /// The path the call acted on, resolved on the server.
@@ -404,7 +411,7 @@ pub const STOPPED: &str = "stopped by the user before this ran";
 const NO_SERVER: &str = "this chat has no server; only the workspace tools that list, read and write files in the folder on the user's computer work here";
 const MAX_SESSIONS_HELP: &str = "The server refused another session on this connection (its MaxSessions limit). Close a terminal of this tab, or turn on Dedicated session for files.";
 pub const SKIPPED: &str = "skipped: the user denied an earlier call in this step";
-pub const REPEATED_ID: &str = "not run: an earlier call had the same id";
+pub const REPEATED_ID: &str = "not run: another call in this step had the same id";
 /// A question card was answered as if it were an approval card, or the other
 /// way round: only the page sends these, so it means a mix-up there.
 const ONLY_REPLY: &str = "not run: a question is answered in words";
@@ -415,10 +422,30 @@ pub const NOT_A_QUESTION: &str = "not run: this call isn't a question";
 enum Next {
     Stopped,
     Skipped,
-    /// Its id came before in this run: it never runs, so an answer meant for
-    /// the earlier call's card can't reach it.
+    /// The same id twice in one step: the second never runs, so an answer
+    /// meant for the first call's card can't reach it. (A later step may use
+    /// the id again — see `free_id`.)
     Repeated,
     Run,
+}
+
+/// A card id of this call's own, out of the id the server gave it. Two cards
+/// of a chat can't share one: the page keys its cards by it and an answer
+/// finds the call that waits by it, which is why a repeated id is refused.
+/// But a server is free to number its calls per message — an
+/// OpenAI-compatible one that answers with "call_1" again in the next step
+/// isn't repeating itself, and refusing every step's first call got the run
+/// nowhere. So an id taken by an earlier step's call becomes a free one here,
+/// and the server's own goes back with the result (`CallRecord::wire`).
+fn free_id(ids: &HashSet<String>, wire: &str) -> String {
+    if !ids.contains(wire) {
+        return wire.to_string();
+    }
+    // Only letters, digits, `_` and `-`: the form every provider takes.
+    (2u32..)
+        .map(|n| format!("{wire}-{n}"))
+        .find(|c| !ids.contains(c))
+        .unwrap_or_else(|| wire.to_string())
 }
 
 /// `ids`: the run's call ids so far; this call's goes in whatever happens
@@ -524,15 +551,27 @@ pub async fn run_calls(step: &Step<'_>, crew: &mut Crew, calls: &[(String, Strin
     let mut skip_rest = false;
     // Per server: each one's limit is its own.
     let mut told_max_sessions: HashSet<usize> = HashSet::new();
-    for (id, name, input) in calls {
+    // The ids this step's calls came with. The same one twice is the one case
+    // a card id of our own is not minted for: that second call is refused, as
+    // an answer meant for the first one's card would otherwise reach it.
+    let mut step_ids: HashSet<String> = HashSet::new();
+    for (wire, name, input) in calls {
+        let twice = !step_ids.insert(wire.clone());
+        let id = if twice { wire.clone() } else { free_id(&crew.ids, wire) };
+        // Where the card's id had to differ, the result still goes back under
+        // the server's own.
+        let from_server = (id != *wire).then(|| wire.clone());
+        let id = id.as_str();
         if ask::is_tool(name) {
-            let r = ask_call(step, &mut crew.ids, id, input, &mut skip_rest).await;
+            let mut r = ask_call(step, &mut crew.ids, id, input, &mut skip_rest).await;
+            r.wire = from_server;
             (step.emit)(AiEvent::ToolResult { call_id: r.id.clone(), record: r.clone() });
             out.push(r);
             continue;
         }
         if workspace::is_tool(name) {
-            let r = ws_call(step, crew, id, name, input, &mut skip_rest).await;
+            let mut r = ws_call(step, crew, id, name, input, &mut skip_rest).await;
+            r.wire = from_server;
             (step.emit)(AiEvent::ToolResult { call_id: r.id.clone(), record: r.clone() });
             out.push(r);
             continue;
@@ -540,6 +579,7 @@ pub async fn run_calls(step: &Step<'_>, crew: &mut Crew, calls: &[(String, Strin
         let (which, rest) = crew.pick(input);
         // A call that named no server of the chat keeps what it asked for, on its card.
         let mut base = record(id, name, if which.is_ok() { &rest } else { input });
+        base.wire = from_server;
         if crew.multi {
             base.server = which.as_ref().ok().map(|i| crew.servers[*i].uuid.clone());
         }
@@ -605,7 +645,13 @@ pub async fn run_calls(step: &Step<'_>, crew: &mut Crew, calls: &[(String, Strin
 pub fn results(records: &[CallRecord]) -> Vec<Block> {
     records
         .iter()
-        .map(|r| Block::ToolResult { id: r.id.clone(), text: shape::strip_tags(&r.result), is_error: r.state != "done" })
+        // Under the id the server gave the call, which is what it matches the
+        // result on; the card's own id differs where that one was taken.
+        .map(|r| Block::ToolResult {
+            id: r.wire.clone().unwrap_or_else(|| r.id.clone()),
+            text: shape::strip_tags(&r.result),
+            is_error: r.state != "done",
+        })
         .collect()
 }
 
@@ -2297,15 +2343,42 @@ mod tests {
     }
 
     #[test]
-    fn a_call_id_used_before_in_the_run_never_runs_again() {
+    fn a_card_id_already_in_the_run_is_never_given_out_twice() {
         let mut ids = HashSet::new();
         assert_eq!(next(&mut ids, "x", false, false), Next::Run);
-        assert_eq!(next(&mut ids, "x", false, false), Next::Repeated, "in the same step");
+        assert_eq!(next(&mut ids, "x", false, false), Next::Repeated, "the same card id twice");
         assert_eq!(next(&mut ids, "y", false, true), Next::Skipped);
-        assert_eq!(next(&mut ids, "y", false, false), Next::Repeated, "in a later step: a skipped call's id counts too");
+        assert_eq!(next(&mut ids, "y", false, false), Next::Repeated, "a skipped call's id counts too");
         assert_eq!(next(&mut ids, "z", true, false), Next::Stopped);
         assert_eq!(next(&mut ids, "", false, false), Next::Run);
         assert_eq!(next(&mut ids, "", false, false), Next::Repeated);
+        // A call whose id an earlier step used gets one of its own instead, so
+        // a server that numbers its calls per message is not refused.
+        assert_eq!(free_id(&ids, "new"), "new");
+        assert_eq!(free_id(&ids, "x"), "x-2");
+        ids.insert("x-2".into());
+        assert_eq!(free_id(&ids, "x"), "x-3");
+    }
+
+    /// The card id and the id the server gave can differ; the result goes back
+    /// under the server's own.
+    #[test]
+    fn a_result_names_the_call_as_the_server_does() {
+        let r = |id: &str, wire: Option<&str>| CallRecord {
+            id: id.into(),
+            wire: wire.map(str::to_string),
+            state: "done".into(),
+            result: "ok".into(),
+            ..Default::default()
+        };
+        let ids: Vec<String> = results(&[r("call_1", None), r("call_1-2", Some("call_1"))])
+            .iter()
+            .map(|b| match b {
+                Block::ToolResult { id, .. } => id.clone(),
+                _ => String::new(),
+            })
+            .collect();
+        assert_eq!(ids, ["call_1", "call_1"]);
     }
 
     #[test]
