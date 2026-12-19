@@ -653,6 +653,20 @@ function parsePortsSs(body: string): PortRow[] {
   return rows;
 }
 
+// `127.0.0.1:8080` in a Linux listing; a BSD or macOS netstat puts the port
+// after a dot instead (`*.22`, `127.0.0.1.8080`, `::1.631`).
+function splitHostPort(local: string): { addr: string; port: string } {
+  const colon = local.lastIndexOf(":");
+  if (colon > 0 && /^\d+$/.test(local.slice(colon + 1))) {
+    return { addr: local.slice(0, colon), port: local.slice(colon + 1) };
+  }
+  const dot = local.lastIndexOf(".");
+  if (dot > 0 && /^\d+$/.test(local.slice(dot + 1))) {
+    return { addr: local.slice(0, dot), port: local.slice(dot + 1) };
+  }
+  return colon > 0 ? { addr: local.slice(0, colon), port: local.slice(colon + 1) } : { addr: local, port: "" };
+}
+
 function parsePortsNetstat(body: string): PortRow[] {
   // `netstat -tulnp` columns: Proto Recv-Q Send-Q LocalAddress ForeignAddress State PID/Program
   const rows: PortRow[] = [];
@@ -660,7 +674,9 @@ function parsePortsNetstat(body: string): PortRow[] {
     const t = line.trim();
     if (!t || /^(Active|Proto)/i.test(t)) continue;
     const parts = t.split(/\s+/);
-    if (parts.length < 6) continue;
+    // A BSD or macOS netstat gives a UDP socket no state column, and no
+    // process column at all (that would take lsof).
+    if (parts.length < 5) continue;
     const proto = parts[0];
     if (!/^(tcp|udp)/i.test(proto)) continue;
     const local = parts[3] || "";
@@ -672,9 +688,7 @@ function parsePortsNetstat(body: string): PortRow[] {
       const m = procField.match(/^(\d+)\/(.+)$/);
       if (m) { pid = m[1]; proc = m[2]; }
     }
-    const sep = local.lastIndexOf(":");
-    const addr = sep > 0 ? local.slice(0, sep) : local;
-    const port = sep > 0 ? local.slice(sep + 1) : "";
+    const { addr, port } = splitHostPort(local);
     rows.push({
       proto: proto.toLowerCase().replace(/^tcp.*/, "tcp").replace(/^udp.*/, "udp"),
       state,

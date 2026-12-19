@@ -8959,6 +8959,11 @@ async fn add_server(
     persist: Option<bool>,
 ) -> Result<i64, String> {
     check_server_port(port)?;
+    // An address pasted with a space at either end is that address: every
+    // connect path trims it before dialling, so keeping the space only made
+    // the saved row differ from the server actually used — and a sync compare,
+    // a duplicate check or a host-key lookup see two different servers.
+    let (host, proxy_host) = (host.trim().to_string(), proxy_host.trim().to_string());
     let conn_guard = state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
     let conn = conn_guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
 
@@ -9121,6 +9126,9 @@ async fn edit_server(
     persist: Option<bool>,
 ) -> Result<(), String> {
     check_server_port(port)?;
+    // As add_server: the address is saved as it is dialled, without the space
+    // a paste brought along.
+    let (host, proxy_host) = (host.trim().to_string(), proxy_host.trim().to_string());
     let tunnels_json = serde_json::to_string(&tunnels).unwrap_or_else(|_| "[]".to_string());
     let mirrors_json = mirrors.as_ref()
         .map(|m| serde_json::to_string(m).unwrap_or_else(|_| "[]".into()))
@@ -21517,27 +21525,33 @@ const INFO_SCRIPT_PORTS: &str = r#"if command -v ss >/dev/null 2>&1; then
   ss -tuln -p 2>/dev/null
 elif command -v netstat >/dev/null 2>&1; then
   printf 'ENGINE:netstat\n'
-  netstat -tulnp 2>/dev/null
+  # Those flags are Linux's. A BSD or macOS netstat has none of them (its -p
+  # wants a protocol) and exits on the spot, so there the sockets come out of
+  # `netstat -an`: every one of them, hence the picking out of the listening
+  # ones, with the port after a dot and no process column (that needs lsof).
+  netstat -tulnp 2>/dev/null || netstat -an 2>/dev/null | grep -E 'LISTEN|^udp'
 else
   printf 'ENGINE:none\n'
 fi
 "#;
 
 // Process list for the Processes tab. First line is a format tag the frontend
-// switches on. Prefer the procps `-eo` custom format (Linux); fall back to
-// BSD-style `ps aux` for minimal userlands. BusyBox's own `ps` (OpenWrt and
-// other routers, #386; Alpine) takes no `-eo` and has no %CPU column: on
-// OpenWrt it refuses `aux`, and on Alpine it takes `aux` and prints its own
-// PID USER TIME COMMAND, so `aux` counts only with a %CPU column. BusyBox's
-// `ps w` gives PID, USER and COMMAND (VSZ and STAT, or TIME, between them):
-// there CPU and memory come from /proc, in one awk over every process. %CPU is
-// the lifetime average, as procps' pcpu (utime+stime over the time since the
-// process started, in clock ticks of 100 a second); RSS is VmRSS (KiB), %MEM
-// that over MemTotal. Sorting + capping happen client-side so the probe stays
-// a single cheap snapshot suitable for a ~1s auto-refresh.
-const INFO_SCRIPT_PROCESSES: &str = r#"if ps -eo pid,user,pcpu,pmem,rss,comm >/dev/null 2>&1; then
+// switches on. Prefer the `-Ao` custom format (POSIX; `-A` is every process,
+// where `-e` means "with its environment" to a BSD or macOS ps, which then
+// lists only this login's own); fall back to BSD-style `ps aux` for minimal
+// userlands. BusyBox's own `ps` (OpenWrt and other routers, #386; Alpine)
+// takes no `-Ao` and has no %CPU column: on OpenWrt it refuses `aux`, and on
+// Alpine it takes `aux` and prints its own PID USER TIME COMMAND, so `aux`
+// counts only with a %CPU column. BusyBox's `ps w` gives PID, USER and
+// COMMAND (VSZ and STAT, or TIME, between them): there CPU and memory come
+// from /proc, in one awk over every process. %CPU is the lifetime average, as
+// procps' pcpu (utime+stime over the time since the process started, in clock
+// ticks of 100 a second); RSS is VmRSS (KiB), %MEM that over MemTotal.
+// Sorting + capping happen client-side so the probe stays a single cheap
+// snapshot suitable for a ~1s auto-refresh.
+const INFO_SCRIPT_PROCESSES: &str = r#"if ps -Ao pid,user,pcpu,pmem,rss,comm >/dev/null 2>&1; then
   printf 'PSFMT:full\n'
-  ps -eo pid,user,pcpu,pmem,rss,comm 2>/dev/null
+  ps -Ao pid,user,pcpu,pmem,rss,comm 2>/dev/null
 elif A=$(ps aux 2>/dev/null) && printf '%s\n' "$A" | head -n 1 | grep -q '%CPU'; then
   printf 'PSFMT:aux\n'
   printf '%s\n' "$A"
@@ -21635,10 +21649,16 @@ struct InfoSectionResult {
 // `ip`, `ifconfig`, `route` and `rc-service` too: without them the panel said
 // a server had no firewall, or no network, where it could have read them or
 // asked `sudo -n`. At the end, the user's own programs still come first.
-const INFO_PATH: &str = "PATH=\"${PATH:-/usr/bin:/bin}:/usr/local/sbin:/usr/sbin:/sbin\"; export PATH\n";
+// … and the C locale, so what the panel reads comes in the words it reads.
+// A server logging its user in as de_DE answers "Die Operation ist nicht
+// zulässig" to a kill, and the retry with `sudo -n` — which looks for
+// "not permitted" — never happened; systemctl's "Interactive authentication
+// required" and sh's "not found" go the same way. Every probe and action the
+// panel sends goes through here (run_info_script, run_exec_capture).
+const INFO_ENV: &str = "PATH=\"${PATH:-/usr/bin:/bin}:/usr/local/sbin:/usr/sbin:/sbin\"; export PATH\nLC_ALL=C; export LC_ALL\n";
 
-fn with_info_path(script: &str) -> String {
-    format!("{INFO_PATH}{script}")
+fn with_info_env(script: &str) -> String {
+    format!("{INFO_ENV}{script}")
 }
 
 // Run a script through a fresh exec channel on the live SSH session and
@@ -21665,7 +21685,7 @@ async fn run_info_script(
     let channel = shell_sftp::open_session_channel(&session_arc).await?;
     // Sending the script and reading what it prints share the time limit.
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
-    remote_sh::run_script(&channel, &with_info_path(script), deadline).await?;
+    remote_sh::run_script(&channel, &with_info_env(script), deadline).await?;
     let mut stream = channel.into_stream();
 
     // 1 MB cap — defends the UI against pathological output (e.g. a server
@@ -21868,7 +21888,7 @@ printf '%s' \"$OUT\"",
 
 #[cfg(all(test, unix))]
 mod info_script_tests {
-    use super::{with_info_path, INFO_SCRIPT_PROCESSES};
+    use super::{with_info_env, INFO_SCRIPT_PROCESSES};
     use std::io::Write;
 
     /// `script` as the Info panel sends it, run by this machine's sh with
@@ -21881,7 +21901,7 @@ mod info_script_tests {
             .stdout(std::process::Stdio::piped())
             .spawn()
             .unwrap();
-        sh.stdin.take().unwrap().write_all(crate::remote_sh::whole(&with_info_path(script)).as_bytes()).unwrap();
+        sh.stdin.take().unwrap().write_all(crate::remote_sh::whole(&with_info_env(script)).as_bytes()).unwrap();
         String::from_utf8_lossy(&sh.wait_with_output().unwrap().stdout).into_owned()
     }
 
@@ -21890,6 +21910,13 @@ mod info_script_tests {
     #[test]
     fn the_scripts_find_the_sbin_tools_after_the_users_own() {
         assert_eq!(run("printf %s \"$PATH\"", "/usr/local/bin:/usr/bin:/bin:/usr/games"), "/usr/local/bin:/usr/bin:/bin:/usr/games:/usr/local/sbin:/usr/sbin:/sbin");
+    }
+
+    // And answer in the words the panel reads them by, whatever language the
+    // login is in.
+    #[test]
+    fn the_scripts_ask_for_the_c_locale() {
+        assert_eq!(run("printf %s \"$LC_ALL\"", "/usr/bin:/bin"), "C");
     }
 
     // Alpine's BusyBox takes `ps aux` and prints its own PID USER TIME COMMAND:
@@ -21903,7 +21930,7 @@ mod info_script_tests {
         let ps = bin.join("ps");
         std::fs::write(
             &ps,
-            "#!/bin/sh\ncase \"$1\" in -eo) echo \"ps: bad -o argument 'pcpu'\" >&2; exit 1;; esac\nprintf 'PID   USER     TIME  COMMAND\\n    1 root      0:08 /sbin/init\\n'\n",
+            "#!/bin/sh\ncase \"$1\" in -Ao) echo \"ps: bad -o argument 'pcpu'\" >&2; exit 1;; esac\nprintf 'PID   USER     TIME  COMMAND\\n    1 root      0:08 /sbin/init\\n'\n",
         )
         .unwrap();
         std::fs::set_permissions(&ps, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -21954,7 +21981,7 @@ mod info_script_tests {
         let ps = bin.join("ps");
         std::fs::write(
             &ps,
-            "#!/bin/sh\ncase \"$1\" in -eo) exit 1;; esac\nprintf 'USER PID %%CPU %%MEM VSZ RSS TTY STAT START TIME COMMAND\\nroot 1 0.0 0.1 1000 900 ? Ss 10:00 0:01 /sbin/init\\n'\n",
+            "#!/bin/sh\ncase \"$1\" in -Ao) exit 1;; esac\nprintf 'USER PID %%CPU %%MEM VSZ RSS TTY STAT START TIME COMMAND\\nroot 1 0.0 0.1 1000 900 ? Ss 10:00 0:01 /sbin/init\\n'\n",
         )
         .unwrap();
         std::fs::set_permissions(&ps, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -21962,6 +21989,21 @@ mod info_script_tests {
         let out = run(INFO_SCRIPT_PROCESSES, &path);
         let _ = std::fs::remove_dir_all(&bin);
         assert_eq!(out.lines().collect::<Vec<_>>(), ["PSFMT:aux", "USER PID %CPU %MEM VSZ RSS TTY STAT START TIME COMMAND", "root 1 0.0 0.1 1000 900 ? Ss 10:00 0:01 /sbin/init"], "{out}");
+    }
+}
+
+#[cfg(test)]
+mod info_probe_tests {
+    use super::{INFO_SCRIPT_PORTS, INFO_SCRIPT_PROCESSES};
+
+    /// What the probe asks of a BSD or macOS server. There `ps -e` means "with
+    /// its environment" and the list stays this login's own, and netstat takes
+    /// none of Linux's flags, so the fallback does without them.
+    #[test]
+    fn the_probe_asks_for_what_a_bsd_server_understands_too() {
+        assert!(INFO_SCRIPT_PROCESSES.contains("ps -Ao pid,user,pcpu,pmem,rss,comm"), "{INFO_SCRIPT_PROCESSES}");
+        assert!(!INFO_SCRIPT_PROCESSES.contains("ps -eo"), "{INFO_SCRIPT_PROCESSES}");
+        assert!(INFO_SCRIPT_PORTS.contains("netstat -tulnp 2>/dev/null || netstat -an"), "{INFO_SCRIPT_PORTS}");
     }
 }
 
@@ -22111,7 +22153,7 @@ async fn run_exec_capture_cut(
     };
     let channel = shell_sftp::open_session_channel(&session_arc).await?;
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
-    remote_sh::run_script(&channel, &with_info_path(cmd), deadline).await?;
+    remote_sh::run_script(&channel, &with_info_env(cmd), deadline).await?;
     let mut stream = channel.into_stream();
     let mut buf: Vec<u8> = Vec::with_capacity(4096);
     let mut cut = false;
