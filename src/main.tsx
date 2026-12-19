@@ -11,12 +11,18 @@ import "./util/bundledFonts";
 import { readFontFamily } from "./util/terminalFont";
 import { applyFonts, readUiFontFamily } from "./util/uiFont";
 import { applyTheme, readBackgroundColor, readPrimaryColor } from "./util/appTheme";
+import { installCloseShield } from "./ui/closeShield";
 
 // The fonts and colours picked in Settings, before the first screen draws:
 // the profile list shows in them too, and nothing changes face or turns
 // light once the app is up.
 applyFonts(readFontFamily(), readUiFontFamily());
 applyTheme(readPrimaryColor(), readBackgroundColor());
+
+// A double-click on the X of a form, or on a dialog's button, used to press
+// what the first click left under the pointer (ui/closeShield). Every window
+// of the app gets it, the detached ones too.
+installCloseShield();
 
 // Last-resort global handlers so a failure that escapes React (an async reject,
 // a listener throw) is at least recorded instead of vanishing silently. The
