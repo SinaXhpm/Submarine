@@ -1324,12 +1324,15 @@ echo MEM $(awk '
     # Kernels >= 3.14 have MemAvailable — use it directly. Older kernels
     # only have MemFree, so approximate "available" as Free + Buffers +
     # reclaimable Cached. Slightly optimistic but the best we can do.
-    if (ok) print t, a; else print t+0, (f+b+c)+0
+    # printf, not print: a number worked out (rather than passed through as
+    # the text it came in) is printed by mawk 1.3.3 — the awk on Debian 10
+    # and Ubuntu 18.04 — as "4.29497e+09" once it passes about two billion.
+    if (ok) printf "%.0f %.0f\n", t+0, a+0; else printf "%.0f %.0f\n", t+0, (f+b+c)+0
   }
 ' /proc/meminfo 2>/dev/null)
 echo SWAP $(awk '
   /^SwapTotal:/{t=$2} /^SwapFree:/{f=$2}
-  END {print t+0, f+0}
+  END {printf "%.0f %.0f\n", t+0, f+0}
 ' /proc/meminfo 2>/dev/null)
 echo LOAD $(awk '{print $1; exit}' /proc/loadavg 2>/dev/null)
 # Disk usage on root: -k forces 1024-byte blocks so total/used are in KiB,
@@ -1351,7 +1354,9 @@ echo NET $(awk '
     n=split(line, f, /[ \t]+/)
     if (n >= 10) { r += f[2]; t += f[10] }
   }
-  END {print r+0, t+0}
+  # Byte totals pass two billion on any box that has moved a few gigabytes,
+  # and mawk 1.3.3 would print those as "4.29497e+09".
+  END {printf "%.0f %.0f\n", r+0, t+0}
 ' /proc/net/dev 2>/dev/null)
 "#;
 
@@ -1473,6 +1478,21 @@ async fn poll_once(
     parse_probe(&String::from_utf8_lossy(&buf), &nonce, customs, truncated)
 }
 
+/// A count out of the probe. An awk that prints a big number its own way
+/// ("4.29497e+09", mawk 1.3.3) still gives a figure rather than a zero, which
+/// a byte total read as 0 would have shown as no network traffic at all.
+fn count(s: &str) -> u64 {
+    match s.parse::<u64>() {
+        Ok(n) => n,
+        Err(_) => match s.parse::<f64>() {
+            // A float cast saturates, and the host's own figure is trusted no
+            // further than that.
+            Ok(v) if v.is_finite() && v >= 0.0 => v as u64,
+            _ => 0,
+        },
+    }
+}
+
 fn parse_probe(
     text: &str,
     nonce: &str,
@@ -1553,7 +1573,7 @@ fn parse_probe(
                 // server could send u64::MAX-scale tokens whose sum overflows
                 // and panics this poller task in a debug build (overflow-checks
                 // on). Saturate instead of trusting the remote input.
-                let nums: Vec<u64> = rest.iter().map(|s| s.parse().unwrap_or(0)).collect();
+                let nums: Vec<u64> = rest.iter().map(|s| count(s)).collect();
                 let total: u64 = nums.iter().fold(0u64, |acc, &n| acc.saturating_add(n));
                 let idle = nums.get(3).copied().unwrap_or(0)
                     .saturating_add(nums.get(4).copied().unwrap_or(0));
@@ -1561,12 +1581,12 @@ fn parse_probe(
                 snap.cpu_idle = idle;
             }
             "MEM" if rest.len() >= 2 => {
-                snap.mem_total_kb = rest[0].parse().unwrap_or(0);
-                snap.mem_avail_kb = rest[1].parse().unwrap_or(0);
+                snap.mem_total_kb = count(rest[0]);
+                snap.mem_avail_kb = count(rest[1]);
             }
             "SWAP" if rest.len() >= 2 => {
-                snap.swap_total_kb = rest[0].parse().unwrap_or(0);
-                snap.swap_free_kb = rest[1].parse().unwrap_or(0);
+                snap.swap_total_kb = count(rest[0]);
+                snap.swap_free_kb = count(rest[1]);
             }
             "LOAD" if !rest.is_empty() => {
                 // f64 parses `nan` and `inf` too; JSON can't carry them, the
@@ -1574,12 +1594,12 @@ fn parse_probe(
                 snap.load1 = rest[0].parse().ok().filter(|v: &f64| v.is_finite()).unwrap_or(0.0);
             }
             "DISK" if rest.len() >= 2 => {
-                snap.disk_total_kb = rest[0].parse().unwrap_or(0);
-                snap.disk_used_kb = rest[1].parse().unwrap_or(0);
+                snap.disk_total_kb = count(rest[0]);
+                snap.disk_used_kb = count(rest[1]);
             }
             "NET" if rest.len() >= 2 => {
-                snap.net_rx_bytes = rest[0].parse().unwrap_or(0);
-                snap.net_tx_bytes = rest[1].parse().unwrap_or(0);
+                snap.net_rx_bytes = count(rest[0]);
+                snap.net_tx_bytes = count(rest[1]);
             }
             _ => { /* ignore unknown tags */ }
         }
@@ -1756,7 +1776,7 @@ fn now_ms() -> u64 {
 mod probe_tests {
     use super::{
         apply_regex_number, build_probe_script, compute_sample, extract_number, parse_probe, CustomMetric,
-        CUSTOM_BEGIN, CUSTOM_END,
+        BUILTIN_PROBE, CUSTOM_BEGIN, CUSTOM_END,
     };
 
     fn metric(id: &str, command: &str) -> CustomMetric {
@@ -1928,6 +1948,23 @@ mod probe_tests {
         assert!(sample.values.values().all(|v| v.is_finite()), "{:?}", sample.values);
         assert!(sample.errors.contains_key("num") && sample.errors.contains_key("re"));
         assert_eq!(serde_json::to_value(&sample).unwrap()["values"]["load"], serde_json::json!(0.0));
+    }
+
+    /// mawk 1.3.3 (Debian 10, Ubuntu 18.04) prints a number it worked out as
+    /// "4.29497e+09" past about two billion, which read as 0 showed a busy
+    /// machine as having no network traffic at all.
+    #[test]
+    fn a_number_in_awks_short_form_is_still_read() {
+        let snap = parse_probe("NET 4.29497e+09 512\nMEM 2.09715e+09 1048576\nCPU 1e2 0 0 5\n", "n", &[], false).unwrap();
+        assert_eq!((snap.net_rx_bytes, snap.net_tx_bytes), (4_294_970_000, 512));
+        assert_eq!((snap.mem_total_kb, snap.mem_avail_kb), (2_097_150_000, 1_048_576));
+        assert_eq!((snap.cpu_total, snap.cpu_idle), (105, 5));
+        // Nothing made up out of what is no count at all.
+        let snap = parse_probe("NET -1 nan\nDISK huge 1e999\n", "n", &[], false).unwrap();
+        assert_eq!((snap.net_rx_bytes, snap.net_tx_bytes), (0, 0));
+        assert_eq!((snap.disk_total_kb, snap.disk_used_kb), (0, 0));
+        // And the probe itself asks for the digits in full.
+        assert!(!BUILTIN_PROBE.contains("print t+0") && !BUILTIN_PROBE.contains("print r+0"), "{BUILTIN_PROBE}");
     }
 
     #[test]

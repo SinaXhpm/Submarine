@@ -4214,7 +4214,7 @@ function DesktopApp() {
             addLog(t("Name and Serial port are required."), "error");
             return;
           }
-          if (!newNode.name || !newNode.host) {
+          if (!newNode.name?.trim() || !newNode.host?.trim()) {
             setFormError(t("Name and Host are required."));
             addLog(t("Name and Host are required."), "error");
             return;
@@ -4254,7 +4254,7 @@ function DesktopApp() {
             const ftpServer = isFtp(newNode.protocol);
             const payload = isRdp || isTelnet || isVnc || isSerial || ftpServer ? {
               name: newNode.name,
-              host: isSerial ? newNode.host.trim() : newNode.host,
+              host: newNode.host.trim(),
               port: isSerial ? SERIAL_ROW_PORT : newNode.port,
               username: isInline && !isVnc ? (newNode.username?.trim() || null) : null,
               password: newNode.authType === "custom_pass" ? (newNode.password || null) : null,
@@ -4274,7 +4274,7 @@ function DesktopApp() {
               preservePassword: !!newNode.id && !newNode.password_dirty,
             } : {
               name: newNode.name,
-              host: newNode.host,
+              host: newNode.host.trim(),
               port: newNode.port,
               // A blank username stays blank: the connection asks for it
               // ("Login as", issue #54).
