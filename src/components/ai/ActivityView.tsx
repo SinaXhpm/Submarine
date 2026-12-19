@@ -25,6 +25,10 @@ export interface ActivityViewProps {
   /** For every server: the connected session of each, by uuid, for Undo. */
   sessions?: Record<string, string>;
   onOpenChat?: (chatId: number) => void;
+  /** Only what one chat did, from its row menu. */
+  chat?: { id: number; title: string } | null;
+  /** Shown while `chat` filters the log: back to everything. */
+  onShowAll?: () => void;
   onClose: () => void;
 }
 
@@ -131,7 +135,7 @@ const prep = (a: ActionView): Row => {
   };
 };
 
-export const ActivityView = ({ serverUuid, serverName, serverNames, sessionId = null, sessions, onOpenChat, onClose }: ActivityViewProps) => {
+export const ActivityView = ({ serverUuid, serverName, serverNames, sessionId = null, sessions, onOpenChat, chat = null, onShowAll, onClose }: ActivityViewProps) => {
   const confirm = useConfirm();
   const compact = useIsCompact();
   const uid = useId();
@@ -379,7 +383,9 @@ export const ActivityView = ({ serverUuid, serverName, serverNames, sessionId = 
     await loadActivity();
   };
 
-  const rows = useMemo(() => (items ?? []).map(prep), [items]);
+  // One chat's entries, when the log was opened from its row.
+  const mine = useMemo(() => (items ?? []).filter((a) => !chat || a.chat_id === chat.id), [items, chat]);
+  const rows = useMemo(() => mine.map(prep), [mine]);
   const needle = useDeferredValue(query).trim().toLowerCase();
   const shownRows = useMemo(() => (needle ? rows.filter((r) => r.lower.includes(needle)) : rows), [rows, needle]);
   const when = useMemo(() => {
@@ -390,7 +396,7 @@ export const ActivityView = ({ serverUuid, serverName, serverNames, sessionId = 
 
   const btn = compact ? "h-10" : "h-8";
   const iconBtn = `${compact ? "h-10 w-10" : "h-8 w-8"} shrink-0 rounded-lg flex items-center justify-center text-zinc-400 hover:text-zinc-100 hover:bg-white/5`;
-  const hasItems = !!items && items.length > 0;
+  const hasItems = mine.length > 0;
   const spinner = <div className="flex justify-center py-6 text-zinc-500"><Loader2 size={16} className="animate-spin" /></div>;
 
   return (
@@ -398,7 +404,7 @@ export const ActivityView = ({ serverUuid, serverName, serverNames, sessionId = 
       <div className="h-11 px-2 flex items-center gap-1.5 border-b border-white/5 bg-white/[0.02] shrink-0">
         <History size={14} aria-hidden="true" className="text-primary shrink-0 ml-1" />
         <h2 id={`${uid}-title`} className="flex-1 min-w-0 px-1 text-[13px] font-semibold text-zinc-100 truncate">
-          {serverUuid ? <>Activity on <bdi>{name}</bdi></> : "Activity"}
+          {chat ? <>Activity of <bdi>{chat.title}</bdi></> : serverUuid ? <>Activity on <bdi>{name}</bdi></> : "Activity"}
         </h2>
         <button type="button" aria-label="Refresh" title="Refresh" aria-disabled={loading} onClick={() => { if (!loading) void load(); }} className={iconBtn}>
           <RefreshCw size={15} className={loading ? "animate-spin" : ""} />
@@ -414,7 +420,7 @@ export const ActivityView = ({ serverUuid, serverName, serverNames, sessionId = 
       </div>
 
       <div className="flex-1 min-h-0 overflow-y-auto custom-scrollbar">
-        {serverUuid && (
+        {serverUuid && !chat && (
           <section aria-labelledby={`${uid}-always`} className="px-3 py-3 space-y-2 border-b border-white/5">
             <h3 id={`${uid}-always`} className="text-[11px] font-semibold text-zinc-500">Always run on this server</h3>
             {always === null ? (
@@ -446,8 +452,8 @@ export const ActivityView = ({ serverUuid, serverName, serverNames, sessionId = 
           {/* Stays in view over the rows, with the search. */}
           <div className="sticky top-0 z-10 bg-shade-121214 px-3 pt-3 pb-2 space-y-2">
             <div className="flex items-baseline gap-2">
-              <h3 id={`${uid}-log`} className="text-[11px] font-semibold text-zinc-500">What the assistant did</h3>
-              {hasItems && <span className="text-[10.5px] text-zinc-600">{needle ? `${shownRows.length} of ${items.length}` : items.length}</span>}
+              <h3 id={`${uid}-log`} className="text-[11px] font-semibold text-zinc-500">What the assistant did{chat ? " in this chat" : ""}</h3>
+              {hasItems && <span className="text-[10.5px] text-zinc-600">{needle ? `${shownRows.length} of ${mine.length}` : mine.length}</span>}
             </div>
             {hasItems && (
               <div className="relative">
@@ -475,9 +481,11 @@ export const ActivityView = ({ serverUuid, serverName, serverNames, sessionId = 
           <div className="px-3 pb-3">
             {items === null ? (
               !error && spinner
-            ) : items.length === 0 ? (
+            ) : mine.length === 0 ? (
               <p className="text-[12px] text-zinc-500">
-                Nothing yet. Every command the assistant runs on {serverUuid ? "this server" : "a server"}, and every folder or file it opens or changes, shows here for 90 days.
+                {chat
+                  ? "Nothing yet. Every command this chat runs on a server, and every folder or file it opens or changes, shows here for 90 days."
+                  : `Nothing yet. Every command the assistant runs on ${serverUuid ? "this server" : "a server"}, and every folder or file it opens or changes, shows here for 90 days.`}
               </p>
             ) : shownRows.length === 0 ? (
               <p className="text-[12px] text-zinc-500">Nothing matches the search.</p>
@@ -508,7 +516,17 @@ export const ActivityView = ({ serverUuid, serverName, serverNames, sessionId = 
         </section>
       </div>
 
-      {hasItems && (
+      {chat && onShowAll ? (
+        <div className="shrink-0 p-2 border-t border-white/5">
+          <button
+            type="button"
+            onClick={onShowAll}
+            className={`w-full ${btn} rounded-lg text-[12px] font-semibold text-zinc-400 hover:text-zinc-100 hover:bg-white/5 flex items-center justify-center gap-1.5`}
+          >
+            <History size={12} /> Show all activity
+          </button>
+        </div>
+      ) : hasItems && (
         <div className="shrink-0 p-2 border-t border-white/5">
           <button
             type="button"

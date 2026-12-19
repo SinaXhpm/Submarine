@@ -6,7 +6,7 @@
 //! replayed thinking block is checked against everything before it, so the
 //! stored copy is what goes back, unchanged, on every later request.
 
-use super::{n, plain_header, s, secret_header, Endpoint, Ev, HttpRequest, ModelCaps, ModelInfo, ProviderError, Reply, Request, Stop, Usage, MAX_REPLY_TEXT};
+use super::{n, plain_header, s, secret_header, Endpoint, Ev, HttpRequest, ModelCaps, ModelInfo, ProviderError, Reply, Request, Settings, Stop, Usage, MAX_REPLY_TEXT};
 use crate::ai::canon::{Block, Role, Turn};
 use crate::ai::sse;
 use serde_json::{json, Map, Value};
@@ -45,16 +45,24 @@ fn fallback_wanted(ep: &Endpoint, req: &Request) -> bool {
         && !req.dropped.contains("fallbacks")
 }
 
+/// How many tokens the model is allowed to write in one reply: what the chat
+/// asks for, or the default, but never more than the model takes. Asking for
+/// more than the model's own limit changes nothing, so the chat is told this
+/// number, not the one it asked for.
+pub fn output_limit(settings: &Settings, caps: Option<&ModelCaps>) -> u32 {
+    let max = settings.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS);
+    match caps.and_then(|c| c.max_tokens) {
+        Some(cap) => max.min(cap),
+        None => max,
+    }
+}
+
 pub fn build(ep: &Endpoint, req: &Request) -> Result<HttpRequest, String> {
     let caps = req.caps.cloned().unwrap_or_default();
     let dropped = |f: &str| req.dropped.contains(f);
     let mut body = Map::new();
     body.insert("model".into(), json!(req.settings.model));
-    let mut max = req.settings.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS);
-    if let Some(cap) = caps.max_tokens {
-        max = max.min(cap);
-    }
-    body.insert("max_tokens".into(), json!(max));
+    body.insert("max_tokens".into(), json!(output_limit(req.settings, Some(&caps))));
     body.insert("stream".into(), json!(true));
     if !dropped("cache_control") {
         body.insert("cache_control".into(), json!({"type": "ephemeral"}));
@@ -328,7 +336,10 @@ impl Parser {
         }
         let stop = match self.stop_reason.as_deref() {
             Some("tool_use") => Stop::ToolUse,
-            Some("max_tokens") | Some("model_context_window_exceeded") => Stop::CutOff,
+            Some("max_tokens") => Stop::CutOff,
+            // The chat itself left no room for the reply: a different thing
+            // from the output limit, and a different way out of it.
+            Some("model_context_window_exceeded") => Stop::ContextFull,
             Some("refusal") => Stop::Refused,
             _ => Stop::End,
         };

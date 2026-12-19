@@ -159,6 +159,14 @@ export type AiOpenServerDetail = { serverUuid: string; chatId: number | null };
 export const AI_CHATS_DELETED_EVENT = "submarine-ai-chats-deleted";
 export type AiChatsDeletedDetail = { ids?: number[]; all?: boolean };
 
+/** Sent on `window` after a chat changed outside the chat itself (renamed
+ *  from a list's row menu, say), so a view showing it reads it again. */
+export const AI_CHAT_CHANGED_EVENT = "submarine-ai-chat-changed";
+export type AiChatChangedDetail = { chatId: number };
+const changed = (chatId: number) => {
+  window.dispatchEvent(new CustomEvent<AiChatChangedDetail>(AI_CHAT_CHANGED_EVENT, { detail: { chatId } }));
+};
+
 /** A write or an edit, shown as a diff before it runs. `old` is null for a new file. */
 export interface Preview {
   old: string | null;
@@ -192,7 +200,9 @@ export interface CallRecord {
 export type Answer =
   | { decision: "allow"; always: boolean }
   | { decision: "deny"; note: string | null }
-  | { decision: "edit"; command: string };
+  | { decision: "edit"; command: string }
+  /** The answer to a question card (ask_user), in your own words. */
+  | { decision: "reply"; text: string };
 
 export interface ChatItem {
   kind: "user" | "assistant" | "note";
@@ -255,8 +265,26 @@ export interface ContextUse {
   limit: number | null;
 }
 
+/** What a tool call waits for: nothing, your approval, or your answer. */
+export type Needs = "none" | "approval" | "question";
+
+/** What the provider's headers said was left of its own rate limits at the
+ *  last request. Only what it sends is here; many providers send nothing. */
+export interface Limits {
+  requests: number | null;
+  requests_limit: number | null;
+  tokens: number | null;
+  tokens_limit: number | null;
+  /** Seconds until the window starts again. */
+  reset: number | null;
+}
+
 /** From this share of the context on, the chat offers a new chat with a summary. */
 export const CONTEXT_WARN = 0.8;
+
+/** The tool with which the assistant asks the user a question. It acts on no
+ *  server, so the chat shows it as a question and the AI terminal skips it. */
+export const ASK_TOOL = "ask_user";
 
 export interface ModelInfo {
   id: string;
@@ -274,7 +302,8 @@ export type AiEvent =
   | { type: "notice"; kind: string; text: string }
   | { type: "usage"; usage: Usage }
   | { type: "context"; used: number; limit: number | null }
-  | { type: "tool_call"; call_id: string; tool: string; input: Record<string, unknown>; needs: "none" | "approval"; reason: string | null; red: string | null; path: string | null; preview: Preview | null; server?: string }
+  | { type: "limits"; limits: Limits }
+  | { type: "tool_call"; call_id: string; tool: string; input: Record<string, unknown>; needs: Needs; reason: string | null; red: string | null; path: string | null; preview: Preview | null; server?: string }
   | { type: "tool_running"; call_id: string; how: string; command: string | null }
   | { type: "tool_output"; call_id: string; stream: "out" | "err"; text: string }
   | { type: "tool_result"; call_id: string; record: CallRecord }
@@ -422,8 +451,11 @@ export const ai = {
   withdrawConsent: (providerId: number) => invoke<void>("ai_consent_withdraw", { providerId }),
   chats: (filter: { kind: "all" } | { kind: "plain" } | { kind: "server"; server_uuid: string }, search: string) =>
     invoke<ChatSummary[]>("ai_chats_list", { filter, search }),
-  createChat: (providerId: number | null, model: string | null, server?: { serverUuid: string; sessionId: string | null }) =>
-    invoke<ChatSummary>("ai_chat_create", { input: { provider_id: providerId, model, server_uuid: server?.serverUuid ?? null, session_id: server?.sessionId ?? null } }),
+  /** `servers`: a chat with several, made with them from the start (a copy of one). */
+  createChat: (providerId: number | null, model: string | null, server?: { serverUuid: string; sessionId: string | null }, servers?: ServerPick[]) =>
+    invoke<ChatSummary>("ai_chat_create", {
+      input: { provider_id: providerId, model, server_uuid: server?.serverUuid ?? null, session_id: server?.sessionId ?? null, servers: servers?.map(pick) ?? null },
+    }),
   /**
    * Sets a chat's servers: `servers` is the whole list. A chat about one
    * server, or a plain one, becomes a chat with several.
@@ -433,11 +465,18 @@ export const ai = {
    * Sets the folder on this computer a chat may use as its workspace, or
    * none. The first folder adds the workspace tools to the chat.
    */
-  setChatWorkspace: (chatId: number, folder: string | null) => invoke<ChatView>("ai_chat_workspace", { chatId, folder }),
+  setChatWorkspace: async (chatId: number, folder: string | null) => {
+    const v = await invoke<ChatView>("ai_chat_workspace", { chatId, folder });
+    changed(chatId);
+    return v;
+  },
   lastChat: (serverUuid: string) => invoke<number | null>("ai_last_chat", { serverUuid }),
   loadChat: (chatId: number) => invoke<ChatView>("ai_chat_load", { chatId }),
   setChatSettings: (chatId: number, settings: ChatSettings) => invoke<ChatSettings>("ai_chat_settings", { chatId, settings }),
-  renameChat: (chatId: number, title: string) => invoke<void>("ai_chat_rename", { chatId, title }),
+  renameChat: async (chatId: number, title: string) => {
+    await invoke<void>("ai_chat_rename", { chatId, title });
+    changed(chatId);
+  },
   /** Deletes a chat; every view showing it lets it go (AI_CHATS_DELETED_EVENT). */
   deleteChat: async (chatId: number, clearActivity = false) => {
     await invoke<void>("ai_chat_delete", { chatId, clearActivity });
@@ -501,4 +540,44 @@ export const ai = {
   stopChat: (chatId: number) => invoke<void>("ai_chat_stop", { chatId }),
   /** Saves the open profile's assistant data now, for Lock to ask when it can't. */
   persist: () => invoke<void>("ai_persist"),
+};
+
+/** The title of a copy. The store keeps 60 characters of a title, so a long
+ *  one is cut to leave room for the ending. */
+const titleOf = (title: string, ending: string) => {
+  const base = title.trim().slice(0, 60 - ending.length).trimEnd();
+  return `${base || "Chat"}${ending}`;
+};
+
+/**
+ * Copies a chat: a new chat with the same provider, model, settings, servers
+ * and workspace folder, and none of the messages. `sessions` holds the
+ * connected session of each server, by uuid, so the copy starts as a new chat
+ * about those servers does, their facts included.
+ */
+export const duplicateChat = async (chatId: number, sessions: Record<string, string> = {}): Promise<ChatSummary> => {
+  const from = await ai.loadChat(chatId);
+  // Servers taken out of the chat stay out of its copy; ones deleted since
+  // are refused by the backend, as they are for a new chat.
+  const members = from.servers.filter((m) => !m.removed).map((m) => ({ serverUuid: m.uuid, sessionId: sessions[m.uuid] ?? null }));
+  const one = !from.multi && from.server_uuid ? from.server_uuid : null;
+  const copy = await ai.createChat(
+    from.settings.provider_id,
+    from.settings.model,
+    one ? { serverUuid: one, sessionId: sessions[one] ?? null } : undefined,
+    from.multi && members.length > 0 ? members : undefined,
+  );
+  const title = titleOf(from.title, " (copy)");
+  try {
+    // The folder's tools, then the rest of the settings: effort, max output
+    // and the like, which the new chat doesn't take from the old one.
+    if (from.workspace) await ai.setChatWorkspace(copy.id, from.workspace);
+    await ai.setChatSettings(copy.id, from.settings);
+    await ai.renameChat(copy.id, title);
+  } catch (e) {
+    // Half a copy is worse than none.
+    await ai.deleteChat(copy.id).catch(() => {});
+    throw e;
+  }
+  return { ...copy, title };
 };

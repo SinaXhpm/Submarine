@@ -682,7 +682,7 @@ impl Store {
     pub fn delete_all_chats(&mut self, clear_activity: bool) -> Result<(), String> {
         let actions = if clear_activity { "DELETE FROM actions WHERE chat_id IS NOT NULL;" } else { "UPDATE actions SET chat_id = NULL;" };
         self.conn.execute_batch(&format!("DELETE FROM chats; {actions}")).map_err(db_err)?;
-        for prefix in CHAT_META.iter().chain(["last_chat:"].iter()) {
+        for prefix in CHAT_META.iter().chain(["last_chat:", "workspace_last:"].iter()) {
             self.conn.execute("DELETE FROM meta WHERE substr(key, 1, length(?1)) = ?1", [prefix]).map_err(db_err)?;
         }
         self.compact();

@@ -161,6 +161,9 @@ pub enum Stop {
     ToolUse,
     /// Cut off by the output limit. Tool calls in such a turn are not run.
     CutOff,
+    /// Cut off because the chat filled the model's context window: raising
+    /// the output limit can't help. Tool calls in such a turn are not run.
+    ContextFull,
     /// Declined by the provider. Nothing from such a turn is kept in the history.
     Refused,
 }

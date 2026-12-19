@@ -742,6 +742,7 @@
   "Port on this device": "本设备上的串口",
   "proxy: {proxy}": "代理：{proxy}",
   "Reading Termius…": "正在读取 Termius…",
+  "Press again to confirm": "再按一次确认",
   "Press the keys or middle-click…": "请按下按键或单击中键…",
   "Pin {name} to the front": "将 {name} 固定到最前面",
   "Pin to Recent": "固定到最近使用",

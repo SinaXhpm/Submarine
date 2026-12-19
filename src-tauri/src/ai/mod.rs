@@ -6,6 +6,7 @@
 //! a Channel. The page's CSP keeps it from reaching any provider itself.
 
 pub mod act;
+pub mod ask;
 pub mod canon;
 pub mod exec;
 pub mod files;
@@ -29,9 +30,6 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use store::{ChatFilter, ChatSettings, ChatSummary, ChatView, ProviderInput, ProviderView, Store};
 use tauri::Manager;
 use zeroize::Zeroizing;
-
-/// At most this many runs at once in the app.
-pub const MAX_RUNS: usize = 3;
 
 pub struct Shared {
     /// The open profile's store, opened on first use after unlock.
@@ -178,8 +176,12 @@ pub enum AiEvent {
     /// How full the model's context was at this request: its input tokens,
     /// cache included, and the model's limit when it is known.
     Context { used: u64, limit: Option<u64> },
+    /// What the provider's own rate limits were at this request, when it
+    /// sends them in its headers: requests and tokens left in the window.
+    Limits { limits: run::Limits },
     /// A tool call: `needs` is "approval" when it waits for the user, with
-    /// why, and the always-ask group for a red card.
+    /// why, and the always-ask group for a red card. For `ask_user` it is
+    /// "question": the card waits for the user's answer in words.
     ToolCall {
         call_id: String,
         tool: String,
@@ -778,10 +780,21 @@ pub async fn ai_chat_create(app: tauri::AppHandle, db: tauri::State<'_, crate::D
                 } else {
                     (prompt::server(facts.as_ref(), &tag), tools::definitions())
                 };
+                // The folder this server's chats used last, when it is still
+                // there: the new chat opens on it, with the workspace tools
+                // from the start, so nothing about the chat changes later.
+                let workspace = last_workspace(s, uuid)?;
+                let tools = match &workspace {
+                    Some(_) => workspace::with_tools(&tools, workspace::ChatKind::One),
+                    None => tools,
+                };
                 let id = s.create_chat("New chat", Some((uuid, label)), &system, &tools, &settings)?;
                 s.set_meta(&format!("note_tag:{id}"), &tag)?;
                 if let Some(f) = facts {
                     s.set_chat_facts(id, &serde_json::to_string(f).map_err(|e| e.to_string())?)?;
+                }
+                if let Some(f) = &workspace {
+                    s.set_meta(&format!("workspace:{id}"), f)?;
                 }
                 s.set_meta(&format!("last_chat:{uuid}"), &id.to_string())?;
                 id
@@ -1047,6 +1060,29 @@ pub fn servers_note_due(s: &mut Store, chat_id: i64, sessions: &HashMap<String, 
     Ok(Some(text))
 }
 
+/// The folder the last chat about this server used, when it is still a
+/// folder: a folder that was renamed, taken off or unplugged is forgotten
+/// instead, so a new chat never opens on a path that isn't there. On a phone
+/// a chat has no workspace folder at all.
+fn last_workspace(s: &mut Store, uuid: &str) -> Result<Option<String>, String> {
+    #[cfg(mobile)]
+    {
+        let _ = (s, uuid);
+        Ok(None)
+    }
+    #[cfg(desktop)]
+    {
+        let Some(kept) = s.meta(&format!("workspace_last:{uuid}"))? else { return Ok(None) };
+        match workspace::check_folder(&kept) {
+            Ok(f) => Ok(Some(f)),
+            Err(_) => {
+                s.del_meta(&format!("workspace_last:{uuid}"))?;
+                Ok(None)
+            }
+        }
+    }
+}
+
 /// The note about the chat's workspace folder, when the model hasn't been
 /// told about it as it is now: a folder picked, changed or taken away. Only
 /// for a chat that has the workspace tools.
@@ -1138,6 +1174,16 @@ pub async fn ai_chat_workspace(db: tauri::State<'_, crate::DbState>, chat_id: i6
                     s.set_meta(&format!("workspace:{chat_id}"), f)?;
                 }
                 None => s.del_meta(&format!("workspace:{chat_id}"))?,
+            }
+            // The next chat about this server starts in the same folder: one
+            // server, one folder, kept until it is changed or taken away. A
+            // chat with several servers, or none, speaks for no single server.
+            if let (false, Some(uuid)) = (chat.multi, chat.server_uuid.as_deref()) {
+                let key = format!("workspace_last:{uuid}");
+                match &folder {
+                    Some(f) => s.set_meta(&key, f)?,
+                    None => s.del_meta(&key)?,
+                }
             }
             s.save()?;
             s.chat_view(chat_id)
@@ -1415,14 +1461,11 @@ pub async fn ai_retry(
     start_run(app, chat_id, generation, user_seq, session_id, sessions, on_event)
 }
 
-/// One run per chat, and at most `MAX_RUNS` in the app.
+/// One run per chat. How many chats answer at once is up to the user.
 fn can_run(chat_id: i64, generation: u64) -> Result<(), String> {
     let runs = shared().runs.lock().map_err(|_| "[AI] LOCK")?;
     if runs.values().any(|h| h.of_chat(chat_id, generation)) {
         return Err("[AI] RUNNING: this chat is already answering".into());
-    }
-    if runs.len() >= MAX_RUNS {
-        return Err("[AI] BUSY: three chats are answering already; wait for one".into());
     }
     Ok(())
 }
@@ -1728,17 +1771,13 @@ pub async fn ai_chat_continue(
     }
 
     // The summary runs as one of the chat's runs, until the new chat is made:
-    // one at a time, counted in the limit, and Stop, Lock and deleting the
-    // chat end it.
+    // one at a time, and Stop, Lock and deleting the chat end it.
     let run_id = shared().next_run.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     {
         let mut runs = shared().runs.lock().map_err(|_| "[AI] LOCK")?;
         if runs.values().any(|h| h.of_chat(chat_id, generation)) {
             return Err("[AI] RUNNING: this chat is already answering".into());
-        }
-        if runs.len() >= MAX_RUNS {
-            return Err("[AI] BUSY: three chats are answering already; wait for one".into());
         }
         runs.insert(run_id, RunHandle { chat_id, generation, stop: stop_tx, session_id: None, sessions: Vec::new() });
     }

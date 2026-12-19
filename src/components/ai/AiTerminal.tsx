@@ -5,7 +5,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { DEFAULT_FONT_STACK, readFontSize } from "../../util/terminalFont";
 import { readScheme } from "../../util/terminalTheme";
-import { ai, type AiEvent, type CallRecord } from "../../util/aiApi";
+import { ai, ASK_TOOL, type AiEvent, type CallRecord } from "../../util/aiApi";
 import type { AiFeed } from "../../util/aiEvents";
 import { segments } from "../../util/hiddenChars";
 
@@ -217,6 +217,9 @@ export const AiTerminal = ({ feed, active, onStop }: Props) => {
       term.write(`${DIM(`[${exactLine(r.summary || r.state)}]`)}\r\n`);
     };
     const onEvent = (e: AiEvent) => {
+      // A question for the user ran on no server: it belongs to the chat, not
+      // to this terminal.
+      if (e.type === "tool_call" ? e.tool === ASK_TOOL : e.type === "tool_result" && e.record.tool === ASK_TOOL) return;
       switch (e.type) {
         case "tool_call": {
           const line = lineFor(e.tool, e.input, e.path);
@@ -264,21 +267,29 @@ export const AiTerminal = ({ feed, active, onStop }: Props) => {
     // live. Calls of the current run are left out of the replay: the run's
     // own events carry them.
     let gone = false;
-    let unsubscribe = () => {};
+    // While the chat's earlier commands are being read, live events only go
+    // to the feed's own list, which the replay ends with: written now they
+    // would come twice, or before what came before them.
+    let reading = false;
+    let turn = 0;
     const startOver = async (chatId: number | null) => {
+      const token = ++turn;
+      reading = true;
       term.reset();
       shown.clear();
       filters.clear();
-      if (chatId == null) return;
+      if (chatId == null) { reading = false; return; }
       let records: CallRecord[] = [];
       try { records = await ai.terminalReplay(chatId); } catch { /* the chat may be gone */ }
-      if (gone || feed.chatId() !== chatId) return;
+      // A newer start owns the terminal, and `reading` with it.
+      if (gone || turn !== token) return;
+      if (feed.chatId() !== chatId) { reading = false; return; }
       const current = feed.current();
       const inRun = new Set(current.flatMap((e) => (e.type === "tool_call" || e.type === "tool_result" ? [e.call_id] : [])));
       // A chat with several servers: this session's server's commands only (a
       // call that named no server of the chat ran nowhere).
       const own = feed.server();
-      const mine = (r: CallRecord) => (r.server ? r.server === own : r.input?.server === undefined);
+      const mine = (r: CallRecord) => r.tool !== ASK_TOOL && (r.server ? r.server === own : r.input?.server === undefined);
       const earlier = records.filter((r) => !inRun.has(r.id) && mine(r));
       if (earlier.length) {
         term.write(`${DIM("── earlier in this chat ──")}\r\n`);
@@ -286,10 +297,10 @@ export const AiTerminal = ({ feed, active, onStop }: Props) => {
         term.write(`${DIM("──")}\r\n`);
       }
       current.forEach(onEvent);
+      reading = false;
     };
-    void startOver(feed.chatId()).then(() => {
-      if (!gone) unsubscribe = feed.subscribe(onEvent);
-    });
+    const unsubscribe = feed.subscribe((e) => { if (!reading) onEvent(e); });
+    void startOver(feed.chatId());
     const offChat = feed.onChat((id) => { void startOver(id); });
 
     const ro = new ResizeObserver(() => { try { fit.fit(); } catch { /* hidden */ } });

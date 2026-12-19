@@ -742,6 +742,7 @@
   "Port on this device": "このデバイスのポート名",
   "proxy: {proxy}": "プロキシ：{proxy}",
   "Reading Termius…": "Termiusを読み込み中…",
+  "Press again to confirm": "もう一度押して確定",
   "Press the keys or middle-click…": "キーを押すか中クリックしてください…",
   "Pin {name} to the front": "「{name}」を先頭にピン留め",
   "Pin to Recent": "最近使ったサーバーにピン留め",

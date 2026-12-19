@@ -53,9 +53,12 @@ export function clearFeeds() {
 }
 
 export interface AiFeed {
-  emit: (e: AiEvent) => void;
+  /** `from`: the chat the event belongs to, when it isn't the one shown —
+   *  a chat answering in the background keeps its own events, and the
+   *  terminal gets them when that chat comes back. */
+  emit: (e: AiEvent, from?: number | null) => void;
   subscribe: (fn: (e: AiEvent) => void) => () => void;
-  /** The current run's events so far (empty between runs). */
+  /** The shown chat's current run, as far as it has come (empty between runs). */
   current: () => AiEvent[];
   /** The chat whose runs this is, for the terminal's replay of earlier ones. */
   chatId: () => number | null;
@@ -73,25 +76,32 @@ const KEEP = 20000;
 export const createFeed = (server: string | null = null): AiFeed => {
   const subs = new Set<(e: AiEvent) => void>();
   const chatSubs = new Set<(id: number | null) => void>();
-  let run: AiEvent[] = [];
+  // Each chat's current run, as far as it has come: the one on screen, and
+  // the ones answering in the background. A run's own are dropped when it
+  // ends, so only what is still going is held.
+  const runs = new Map<number, AiEvent[]>();
   let chat: number | null = null;
   return {
-    emit: (e) => {
-      if (e.type === "run_started") run = [];
-      if (run.length < KEEP) run.push(e);
-      subs.forEach((f) => f(e));
-      if (e.type === "run_finished") run = [];
+    emit: (e, from) => {
+      const id = from ?? chat;
+      if (id != null) {
+        if (e.type === "run_started") runs.delete(id);
+        const run = runs.get(id) ?? [];
+        if (!runs.has(id)) runs.set(id, run);
+        if (run.length < KEEP) run.push(e);
+      }
+      if (id === chat) subs.forEach((f) => f(e));
+      if (e.type === "run_finished" && id != null) runs.delete(id);
     },
     subscribe: (fn) => {
       subs.add(fn);
       return () => { subs.delete(fn); };
     },
-    current: () => run,
+    current: () => (chat != null ? runs.get(chat) ?? [] : []),
     chatId: () => chat,
     setChat: (id) => {
       if (id === chat) return;
       chat = id;
-      run = [];
       chatSubs.forEach((f) => f(id));
     },
     onChat: (fn) => {

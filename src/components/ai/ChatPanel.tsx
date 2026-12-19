@@ -9,9 +9,9 @@ import { effortChoices, effortLabel } from "./AiSettings";
 import { FullAccessBanner } from "./LevelPicker";
 import { ServerBar, ServerPicker, CONVERT_NOTE, type ChatServer } from "./ServerBar";
 import {
-  ai, consentNeeded, consentNote, errText, undoChangedQuestion, CONTEXT_WARN, AI_CHATS_DELETED_EVENT, AI_LEVEL_EVENT,
-  type AiChatsDeletedDetail, type AiEvent, type AiLevelDetail, type Answer, type CallRecord, type ChatItem, type ChatSettings, type ChatView, type ContextUse, type Level, type LevelInfo,
-  type ProviderView, type Usage,
+  ai, consentNeeded, consentNote, errText, undoChangedQuestion, CONTEXT_WARN, AI_CHAT_CHANGED_EVENT, AI_CHATS_DELETED_EVENT, AI_LEVEL_EVENT,
+  type AiChatChangedDetail, type AiChatsDeletedDetail, type AiEvent, type AiLevelDetail, type Answer, type CallRecord, type ChatItem, type ChatSettings, type ChatView, type ContextUse, type Level, type LevelInfo,
+  type Limits, type ModelInfo, type ProviderView, type Usage,
 } from "../../util/aiApi";
 import { feedOf, type AiFeed } from "../../util/aiEvents";
 import { useAiServers, sessionsOf, connectServer } from "../../util/aiServers";
@@ -45,6 +45,29 @@ interface Live {
 const fresh = (model: string): Live => ({ runId: null, segs: [], calls: {}, cards: {}, model, notices: [], usage: null, context: null });
 
 const fmt = (n: number) => (n >= 10000 ? `${Math.round(n / 1000)}k` : n.toLocaleString());
+
+/** A wait in seconds, as a provider's reset header gives it. */
+const after = (s: number) => {
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  return m < 60 ? `${m}m ${s % 60}s` : `${Math.floor(m / 60)}h ${m % 60}m`;
+};
+
+/** What the provider's headers said was left of its own limits at the last
+ *  request. Nothing shows for a provider that sends no such headers. */
+const LimitsNote = ({ limits }: { limits: Limits }) => {
+  const parts: string[] = [];
+  const of = (left: number, cap: number | null) => `${fmt(left)}${cap ? ` of ${fmt(cap)}` : ""}`;
+  if (limits.tokens !== null) parts.push(`${of(limits.tokens, limits.tokens_limit)} tokens`);
+  if (limits.requests !== null) parts.push(`${of(limits.requests, limits.requests_limit)} requests`);
+  if (!parts.length) return null;
+  return (
+    <span className="text-[11px] text-zinc-500 shrink-0" title="What the provider said was left of its own limits when it answered last. The figure is for your key, not for this chat.">
+      provider left {parts.join(" · ")}
+      {limits.reset ? ` · full again in ${after(limits.reset)}` : ""}
+    </span>
+  );
+};
 
 /** How much of a reply a report quotes, in code points: the feedback form
  *  takes 4,000 (MESSAGE_MAX), and the person's own words need room. */
@@ -120,6 +143,11 @@ const DRAWER_KEY = "submarine-ai-options-open";
 const readDrawer = () => {
   try { return localStorage.getItem(DRAWER_KEY) === "1"; } catch { return false; }
 };
+
+/** Each provider's models, as it last named them, for as long as the app
+ *  runs. Reading them is a call to the provider, so the Model picker asks
+ *  once; its reload button asks again. */
+const modelLists = new Map<number, ModelInfo[]>();
 
 /** A label above a field in the options drawer. */
 const Field = ({ label, children }: { label: string; children: ReactNode }) => (
@@ -352,6 +380,10 @@ export const ChatPanel = ({
     return () => { alive.current = false; };
   }, []);
   const [live, setLive] = useState<Live | null>(null);
+  // What the provider's headers last said is left of its own limits. It
+  // outlives the run (`live` ends with it) so the drawer keeps showing it,
+  // and it isn't saved: it is a figure for the key, not for the chat.
+  const [limits, setLimits] = useState<Limits | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [text, setText] = useState("");
   // Messages written while the assistant answers, sent one at a time.
@@ -416,6 +448,8 @@ export const ChatPanel = ({
   useEffect(() => {
     setView(null);
     setLive(null);
+    // Another chat can be on another provider: its limits are its own.
+    setLimits(null);
     setText("");
     setQueue([]);
     stick.current = true;
@@ -435,6 +469,16 @@ export const ChatPanel = ({
     window.addEventListener(AI_CHATS_DELETED_EVENT, onGone);
     return () => window.removeEventListener(AI_CHATS_DELETED_EVENT, onGone);
   }, [chatId]);
+
+  // Renamed, or given a folder, from a list's row menu: the chat shows it
+  // here too, title and all.
+  useEffect(() => {
+    const onChanged = (e: Event) => {
+      if ((e as CustomEvent<AiChatChangedDetail>).detail?.chatId === chatId) void load();
+    };
+    window.addEventListener(AI_CHAT_CHANGED_EVENT, onChanged);
+    return () => window.removeEventListener(AI_CHAT_CHANGED_EVENT, onChanged);
+  }, [chatId, load]);
 
   // Queued messages hold the view too: between two answers nothing runs.
   const busyHere = !!live || continuing || queue.length > 0;
@@ -477,6 +521,40 @@ export const ChatPanel = ({
       .catch(() => { if (!gone && provider) setLevels(effortChoices(provider.kind, provider.kind === "compat" ? provider.profile : null)); });
     return () => { gone = true; };
   }, [settings?.provider_id, settings?.model, provider]);
+
+  // The provider's models, for the Model picker and the output limit's hint.
+  // Read when the options drawer opens, once per provider for as long as the
+  // app runs; the reload button in the picker reads them again.
+  const [models, setModels] = useState<ModelInfo[] | null>(null);
+  const [modelsBusy, setModelsBusy] = useState(false);
+  const [modelsError, setModelsError] = useState<string | null>(null);
+  const providerId = settings?.provider_id ?? null;
+  const loadModels = useCallback(async (again: boolean) => {
+    if (!providerId) return;
+    const kept = modelLists.get(providerId);
+    if (kept && !again) { setModels(kept); return; }
+    setModelsBusy(true);
+    setModelsError(null);
+    try {
+      const list = await ai.models(providerId);
+      modelLists.set(providerId, list);
+      if (alive.current) setModels(list);
+    } catch (e) {
+      // No list: the picker keeps the model it has and takes a typed one.
+      if (alive.current) { setModels(null); setModelsError(errText(e)); }
+    } finally {
+      if (alive.current) setModelsBusy(false);
+    }
+  }, [providerId]);
+  useEffect(() => {
+    setModelsError(null);
+    setModels(providerId ? modelLists.get(providerId) ?? null : null);
+  }, [providerId]);
+  useEffect(() => {
+    if (drawer && providerId && !modelLists.has(providerId)) void loadModels(false);
+  }, [drawer, providerId, loadModels]);
+  /** The most the model takes as output, when the provider said so. */
+  const modelCap = models?.find((m) => m.id === settings?.model)?.max_output ?? null;
 
   const setDrawer = (open: boolean) => {
     setDrawerState(open);
@@ -556,20 +634,21 @@ export const ChatPanel = ({
       } else if (e.type === "tool_result") {
         uuid = e.record.server ?? callServer.current.get(e.call_id);
       } else {
-        routed.all.forEach((f) => f.emit(e));
+        routed.all.forEach((f) => f.emit(e, chatId));
       }
-      if (uuid) routed.by[uuid]?.emit(e);
+      if (uuid) routed.by[uuid]?.emit(e, chatId);
     } else {
-      runFeed.current?.emit(e);
+      runFeed.current?.emit(e, chatId);
     }
     setLive((cur) => reduce(cur ?? fresh(""), e));
+    if (e.type === "limits") setLimits(e.limits);
     if (e.type === "run_finished") {
       // A failed run marks its message ("No answer: …"), which the reload
       // shows; the error isn't repeated in a box of its own.
       void load().then(() => setLive(null));
       changedRef.current();
     }
-  }, [load]);
+  }, [load, chatId]);
 
   /** Asks once per provider before anything goes to it. The yes is for the
    *  host the dialog names: if the provider's address changed since this
@@ -798,6 +877,8 @@ export const ChatPanel = ({
   const pickProvider = (id: number) => {
     const p = providers.find((x) => x.id === id);
     if (!p) return;
+    // The limits on screen are the old provider's.
+    setLimits(null);
     // A provider saved without a model keeps the chat's: it can be changed next.
     void change({ provider_id: id, model: p.model || settings?.model || "", effort: p.defaults.effort, max_tokens: p.defaults.max_tokens, show_reasoning: p.defaults.show_reasoning, fallback: p.defaults.fallback });
   };
@@ -839,12 +920,27 @@ export const ChatPanel = ({
     setMenu(false);
     const t = await prompt({
       title: "Max output tokens",
-      message: "Empty means the provider's default.",
+      message: modelCap
+        ? `Empty means the provider's default. This model writes at most ${modelCap.toLocaleString()} tokens in a reply, whatever is asked for here.`
+        : "Empty means the provider's default.",
       initialValue: settings?.max_tokens ? String(settings.max_tokens) : "",
       validate: (v) => (v.trim() === "" || /^[1-9]\d{0,6}$/.test(v.trim()) ? null : "A whole number from 1"),
     });
     if (t == null) return;
     void change({ max_tokens: t.trim() ? Number(t.trim()) : null });
+  };
+
+  /** A model id that the provider's list doesn't have. */
+  const typeModel = async () => {
+    const m = await prompt({
+      title: "Model id",
+      message: "The id the provider knows this model by.",
+      initialValue: settings?.model ?? "",
+      validate: (v) => (v.trim() ? null : "An id, as the provider writes it"),
+    });
+    if (m == null) return;
+    const id = m.trim();
+    if (id && id !== settings?.model) void change({ model: id });
   };
 
   // As a terminal's links ask. The host gets a line of its own: an address
@@ -1059,7 +1155,16 @@ export const ChatPanel = ({
                   </select>
                 </Field>
                 <Field label="Model">
-                  <ModelField value={settings?.model ?? ""} disabled={running} onCommit={(m) => m !== settings?.model && void change({ model: m })} />
+                  <ModelPicker
+                    value={settings?.model ?? ""}
+                    models={models}
+                    busy={modelsBusy}
+                    error={modelsError}
+                    disabled={running}
+                    onPick={(m) => void change({ model: m })}
+                    onType={() => void typeModel()}
+                    onReload={() => void loadModels(true)}
+                  />
                 </Field>
               </div>
               <div className="flex flex-wrap items-end gap-x-4 gap-y-2">
@@ -1078,8 +1183,12 @@ export const ChatPanel = ({
                   </Field>
                 )}
                 <Field label="Max output">
-                  <button type="button" disabled={running} onClick={() => void setMaxTokens()} className="h-10 sm:h-8 px-2 rounded-lg border border-white/10 bg-zinc-950 text-[12px] text-zinc-200 text-left hover:bg-white/5">
-                    {settings?.max_tokens ? `${settings.max_tokens.toLocaleString()} tokens` : "Provider's default"}
+                  <button type="button" disabled={running} onClick={() => void setMaxTokens()}
+                    title={modelCap && settings?.max_tokens && settings.max_tokens > modelCap ? `${settings.max_tokens.toLocaleString()} asked for, but this model writes at most ${modelCap.toLocaleString()} tokens in a reply.` : undefined}
+                    className="h-10 sm:h-8 px-2 rounded-lg border border-white/10 bg-zinc-950 text-[12px] text-zinc-200 text-left hover:bg-white/5">
+                    {!settings?.max_tokens ? "Provider's default"
+                      : modelCap && settings.max_tokens > modelCap ? `${modelCap.toLocaleString()} tokens (model's most)`
+                      : `${settings.max_tokens.toLocaleString()} tokens`}
                   </button>
                 </Field>
                 {kind === "anthropic" && (
@@ -1124,6 +1233,7 @@ export const ChatPanel = ({
                   {totals.input + totals.output > 0 && <>in {fmt(totals.input)}{totals.cached > 0 && ` (${fmt(totals.cached)} cached)`} · out {fmt(totals.output)}</>}
                   {totals.cost !== null && <> · ${totals.cost.toFixed(4)}</>}
                 </span>
+                {limits && <LimitsNote limits={limits} />}
                 <button type="button" aria-label="Close options" onClick={() => setDrawer(false)} className="h-10 sm:h-7 px-2 rounded-lg text-[11px] text-zinc-400 border border-white/10 hover:bg-white/5 flex items-center gap-1 shrink-0">
                   <ChevronUp size={12} /> Close
                 </button>
@@ -1392,27 +1502,56 @@ export const ChatPanel = ({
   );
 };
 
-/** A model name the user can type; committed on Enter or when the field loses focus. */
-const ModelField = ({ value, disabled, onCommit }: { value: string; disabled: boolean; onCommit: (m: string) => void }) => {
-  const [v, setV] = useState(value);
-  useEffect(() => setV(value), [value]);
-  const commit = () => {
-    const m = v.trim();
-    if (m) onCommit(m);
-    else setV(value);
-  };
+/** The value of the option that asks for an id instead of picking one. An id
+ *  no provider would answer with, so it can't collide with a model. */
+const TYPE_MODEL = "\u0000type";
+
+/** The chat's model, picked from the ones its provider lists. A model that
+ *  isn't listed — one too new for the list, or a name an OpenAI-compatible
+ *  server takes without listing — is kept as it is, and can be typed. */
+const ModelPicker = ({ value, models, busy, error, disabled, onPick, onType, onReload }: {
+  value: string;
+  models: ModelInfo[] | null;
+  busy: boolean;
+  error: string | null;
+  disabled: boolean;
+  onPick: (m: string) => void;
+  onType: () => void;
+  onReload: () => void;
+}) => {
+  const listed = !!value && !!models?.some((m) => m.id === value);
   return (
-    <input
-      aria-label="Model"
-      disabled={disabled}
-      value={v}
-      dir="ltr"
-      spellCheck={false}
-      onChange={(e) => setV(e.target.value)}
-      onBlur={commit}
-      onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); commit(); } }}
-      className="h-10 sm:h-8 w-full min-w-0 px-2 bg-zinc-950 border border-white/10 rounded-lg text-[12px] text-zinc-200 font-mono"
-    />
+    <div className="flex items-center gap-1 min-w-0">
+      <select
+        aria-label="Model"
+        dir="ltr"
+        disabled={disabled}
+        className="h-10 sm:h-8 flex-1 min-w-0 px-2 bg-zinc-950 border border-white/10 rounded-lg text-[12px] text-zinc-200"
+        value={value}
+        onChange={(e) => {
+          const m = e.target.value;
+          if (m === TYPE_MODEL) onType();
+          else if (m && m !== value) onPick(m);
+        }}
+      >
+        {!value && <option value="">{busy ? "Reading the models…" : "Pick a model"}</option>}
+        {!listed && value && <option value={value}>{value}</option>}
+        {models?.map((m) => (
+          <option key={m.id} value={m.id}>{m.name && m.name !== m.id ? `${m.name} (${m.id})` : m.id}</option>
+        ))}
+        <option value={TYPE_MODEL}>Type an id…</option>
+      </select>
+      <button
+        type="button"
+        disabled={disabled || busy}
+        onClick={onReload}
+        aria-label="Read the models again"
+        title={error ? `Couldn't read the models: ${error}` : "Read the models again"}
+        className={`${barIcon} border border-white/10 ${error ? "text-amber-400" : "text-zinc-400"} hover:bg-white/5 disabled:opacity-40`}
+      >
+        {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RotateCcw className="h-3.5 w-3.5" />}
+      </button>
+    </div>
   );
 };
 
@@ -1437,6 +1576,41 @@ const Failed = ({ failed }: { failed: NonNullable<ChatItem["failed"]> }) => (
 /** A small icon button under a message: as tall as a finger on a phone. */
 const msgIcon = "h-10 w-10 -my-3 sm:h-auto sm:w-auto sm:my-0 sm:p-1 flex items-center justify-center rounded hover:bg-white/5 hover:text-zinc-300";
 
+/** The numbers behind one answer, folded away until asked for: which model
+ *  wrote it, what it used, what it cost and why it ended. Only what the
+ *  provider reported shows; providers that send no usage show none. */
+const AnswerDetails = ({ item }: { item: ChatItem }) => {
+  const u = item.usage;
+  const rows: [string, string][] = [];
+  if (item.model) rows.push(["Model", item.model]);
+  if (item.answered_by) rows.push(["Answered by", item.answered_by]);
+  if (u) {
+    rows.push(["Input tokens", u.input.toLocaleString()]);
+    if (u.cache_read > 0) rows.push(["Read from the provider's cache", u.cache_read.toLocaleString()]);
+    if (u.cache_write > 0) rows.push(["Written to the provider's cache", u.cache_write.toLocaleString()]);
+    rows.push(["Output tokens", u.output.toLocaleString()]);
+    if (typeof u.cost === "number") rows.push(["Cost, as the provider counts it", `$${u.cost.toFixed(4)}`]);
+  }
+  if (item.stop === "cut_off") rows.push(["Ended", "at the output limit"]);
+  else if (item.stop === "context_full") rows.push(["Ended", "with the model's context full"]);
+  if (!rows.length) return null;
+  return (
+    <details className="group/det -mt-0.5">
+      <summary className="cursor-pointer select-none list-none inline-flex items-center gap-1 h-10 sm:h-auto text-[10.5px] text-zinc-600 hover:text-zinc-400">
+        <ChevronDown size={10} className="transition-transform group-open/det:rotate-0 -rotate-90" /> Details
+      </summary>
+      <dl className="mt-1 mb-1 grid grid-cols-[auto_auto] justify-start gap-x-3 gap-y-0.5 text-[10.5px] text-zinc-500">
+        {rows.map(([k, v]) => (
+          <div key={k} className="contents">
+            <dt className="text-zinc-600">{k}</dt>
+            <dd className="font-mono text-zinc-400" dir="ltr">{v}</dd>
+          </div>
+        ))}
+      </dl>
+    </details>
+  );
+};
+
 const Item = ({ item, onOpenLink, onInsert, onReport, undoFor, nameOf, undone }: {
   item: ChatItem;
   onOpenLink: (url: string) => void;
@@ -1449,7 +1623,7 @@ const Item = ({ item, onOpenLink, onInsert, onReport, undoFor, nameOf, undone }:
   undone: number[];
 }) => {
   if (item.kind === "note") {
-    const warn = item.note === "refused" || item.note === "cut_off" || item.note === "empty" || item.note === "hidden";
+    const warn = item.note === "refused" || item.note === "cut_off" || item.note === "context_full" || item.note === "empty" || item.note === "hidden";
     return <div className={`text-center text-[11px] ${warn ? "text-amber-400/90" : "text-zinc-500"}`} dir="auto">{item.text}</div>;
   }
   if (item.kind === "user") {
@@ -1491,6 +1665,7 @@ const Item = ({ item, onOpenLink, onInsert, onReport, undoFor, nameOf, undone }:
           </button>
         </span>
       </div>
+      <AnswerDetails item={item} />
     </div>
   );
 };

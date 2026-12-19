@@ -12,6 +12,7 @@ use super::net::{self, Route, Via};
 use super::provider::{self, Endpoint, Ev, Kind, ModelCaps, ModelInfo, Parser, ProviderError, Reply, Request, Settings, Stop};
 use super::store::{ProviderRow, TurnRow};
 use super::{act, exec, prompt, route, shape, shared, sse, with_store_at, AiEvent};
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::time::Duration;
@@ -117,6 +118,103 @@ async fn read_capped(mut resp: reqwest::Response, cap: usize) -> Result<Vec<u8>,
 
 fn header(resp: &reqwest::Response, name: &str) -> Option<String> {
     resp.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string)
+}
+
+/// What the provider says is left of its own rate limits, from the reply's
+/// headers: how many requests and tokens the key may still use in the window
+/// it counts, and when that window starts again. Only what the provider
+/// sends is here; many (local servers, most gateways) send nothing.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Limits {
+    pub requests: Option<u64>,
+    pub requests_limit: Option<u64>,
+    pub tokens: Option<u64>,
+    pub tokens_limit: Option<u64>,
+    /// Seconds until the token window starts again.
+    pub reset: Option<u64>,
+}
+
+impl Limits {
+    fn any(&self) -> bool {
+        self.requests.is_some() || self.tokens.is_some()
+    }
+}
+
+/// Seconds until an RFC 3339 time, or a plain seconds count (`20s`, `1m30s`,
+/// `6.5s`), as the providers write their reset times.
+fn in_seconds(v: &str) -> Option<u64> {
+    let v = v.trim();
+    if let Ok(t) = chrono::DateTime::parse_from_rfc3339(v) {
+        let left = t.timestamp() - chrono::Utc::now().timestamp();
+        return Some(left.clamp(0, 24 * 3600) as u64);
+    }
+    let mut total = 0f64;
+    let mut num = String::new();
+    for c in v.chars() {
+        match c {
+            '0'..='9' | '.' => num.push(c),
+            'h' | 'm' | 's' => {
+                let n: f64 = num.parse().ok()?;
+                num.clear();
+                total += n * match c {
+                    'h' => 3600.0,
+                    'm' => 60.0,
+                    _ => 1.0,
+                };
+            }
+            _ => return None,
+        }
+    }
+    if !num.is_empty() {
+        total += num.parse::<f64>().ok()?;
+    }
+    (total > 0.0 || v == "0" || v == "0s").then_some(total.round() as u64)
+}
+
+/// The rate limits in a reply's headers, in each kind's own names. Anthropic
+/// counts input and output tokens apart: the smaller share left is the one
+/// that stops the next request, so that one is shown.
+fn limits(resp: &reqwest::Response, kind: Kind) -> Option<Limits> {
+    limits_from(kind, |name| header(resp, name))
+}
+
+fn limits_from(kind: Kind, get: impl Fn(&str) -> Option<String>) -> Option<Limits> {
+    let num = |name: &str| get(name).and_then(|v| v.trim().parse::<u64>().ok());
+    let mut l = Limits::default();
+    match kind {
+        Kind::Anthropic => {
+            l.requests = num("anthropic-ratelimit-requests-remaining");
+            l.requests_limit = num("anthropic-ratelimit-requests-limit");
+            // The plain token counters, else the tighter of input and output.
+            l.tokens = num("anthropic-ratelimit-tokens-remaining");
+            l.tokens_limit = num("anthropic-ratelimit-tokens-limit");
+            if l.tokens.is_none() {
+                let pairs = [
+                    (num("anthropic-ratelimit-input-tokens-remaining"), num("anthropic-ratelimit-input-tokens-limit")),
+                    (num("anthropic-ratelimit-output-tokens-remaining"), num("anthropic-ratelimit-output-tokens-limit")),
+                ];
+                if let Some((left, limit)) = pairs.iter().filter(|(r, _)| r.is_some()).min_by_key(|(r, _)| r.unwrap_or(u64::MAX)) {
+                    l.tokens = *left;
+                    l.tokens_limit = *limit;
+                }
+            }
+            l.reset = get("anthropic-ratelimit-tokens-reset")
+                .or_else(|| get("anthropic-ratelimit-input-tokens-reset"))
+                .or_else(|| get("anthropic-ratelimit-requests-reset"))
+                .as_deref()
+                .and_then(in_seconds);
+        }
+        // OpenAI's names, which the gateways and local servers that send
+        // any use too.
+        Kind::OpenAi | Kind::Compat => {
+            l.requests = num("x-ratelimit-remaining-requests");
+            l.requests_limit = num("x-ratelimit-limit-requests");
+            l.tokens = num("x-ratelimit-remaining-tokens");
+            l.tokens_limit = num("x-ratelimit-limit-tokens");
+            l.reset = get("x-ratelimit-reset-tokens").or_else(|| get("x-ratelimit-reset-requests")).as_deref().and_then(in_seconds);
+        }
+    }
+    l.any().then_some(l)
 }
 
 /// Sends a request; a reply that isn't a success becomes an error carrying
@@ -500,6 +598,11 @@ async fn request(a: &Ask<'_>, history: &mut Vec<Value>, stripped: &mut bool, sto
         };
         let failure = match sent {
             Ok(resp) => {
+                // What the provider's headers say is left of its limits, for
+                // this request: the page shows the newest.
+                if let Some(l) = limits(&resp, a.ep.kind) {
+                    send_ev(AiEvent::Limits { limits: l });
+                }
                 let mut emit = |e: AiEvent| send_ev(e);
                 return match stream(resp, a.ep.kind, stop.clone(), &mut emit).await {
                     Ok(r) => Ok(Got::Reply(r)),
@@ -580,6 +683,21 @@ async fn answer(
     })
     .await?;
     let Prepared { row, settings, system, server_uuid, tools, facts, mut history, target, strip, members, called } = p;
+    // The chat can ask the user a question. A chat made before the tool
+    // existed gains it here, once, and keeps it from then on; one that sends
+    // no tools at all keeps none and asks in its reply text instead.
+    let tools = match super::ask::with_tool(&tools) {
+        list if list == tools => tools,
+        list => {
+            let save = list.clone();
+            with_store_at(generation, move |s| {
+                s.set_chat_tools(chat_id, None, &save)?;
+                s.save()
+            })
+            .await?;
+            list
+        }
+    };
     if strip && target == Target::Anthropic {
         strip_thinking(&mut history);
     }
@@ -690,17 +808,18 @@ async fn answer(
             // refuse a history with an empty answer in it, so every later
             // message in the chat would fail. The chat says what happened,
             // and Retry asks again.
-            let note = if reply.stop == Stop::CutOff {
-                "The reply reached the output limit before any answer."
-            } else {
-                "The model sent an empty reply."
+            let note = match reply.stop {
+                Stop::CutOff => format!("The reply reached the output limit ({}) before any answer.", out_limit(ep.kind, &settings, caps.as_ref())),
+                Stop::ContextFull => CONTEXT_FULL_NOTE.to_string(),
+                _ => "The model sent an empty reply.".to_string(),
             };
+            let tag = if reply.stop == Stop::ContextFull { "context_full" } else { "empty" };
             with_store_at(generation, move |s| {
-                s.add_note(chat_id, "empty", note)?;
+                s.add_note(chat_id, tag, &note)?;
                 s.save()
             })
             .await?;
-            return Ok("empty".into());
+            return Ok(if reply.stop == Stop::ContextFull { "context_full".into() } else { "empty".into() });
         }
         let calls: Vec<(String, String, Value)> = reply
             .turn
@@ -713,6 +832,7 @@ async fn answer(
             .collect();
         let stop_name = match reply.stop {
             Stop::CutOff => "cut_off",
+            Stop::ContextFull => "context_full",
             _ => "end",
         };
         let thinking: Vec<String> = reply
@@ -751,6 +871,13 @@ async fn answer(
         if !pending.is_empty() {
             ui["calls"] = Value::Array(pending);
         }
+        // A reply that stopped early says why, so the chat doesn't read as a
+        // whole answer: an output limit and a full context want different things.
+        let cut_note: Option<(&str, String)> = match reply.stop {
+            Stop::CutOff => Some(("cut_off", format!("The reply reached the output limit ({}) and was cut off.", out_limit(ep.kind, &settings, caps.as_ref())))),
+            Stop::ContextFull => Some(("context_full", CONTEXT_FULL_NOTE.to_string())),
+            _ => None,
+        };
         debug_assert_eq!(reply.turn.role, Role::Assistant);
         let (turn, wire, model, k, ui2) = (reply.turn.clone(), reply.wire.clone(), reply.model.clone(), key.clone(), ui.clone());
         let assistant_seq = with_store_at(generation, move |s| {
@@ -758,8 +885,8 @@ async fn answer(
             if let Some(c) = &context {
                 s.set_meta(&format!("context:{chat_id}"), c)?;
             }
-            if stop_name == "cut_off" {
-                s.add_note(chat_id, "cut_off", "The reply reached the output limit and was cut off.")?;
+            if let Some((tag, text)) = &cut_note {
+                s.add_note(chat_id, tag, text)?;
             }
             s.save()?;
             Ok(seq)
@@ -771,8 +898,12 @@ async fn answer(
         }
 
         // Every call gets its answer before anything else is sent.
-        let records = if reply.stop == Stop::CutOff {
-            calls.iter().map(|(id, name, input)| act::unanswered(id, name, input, "not run: the reply was cut off by the output limit")).collect()
+        let records = if let Some(why) = match reply.stop {
+            Stop::CutOff => Some("not run: the reply was cut off by the output limit"),
+            Stop::ContextFull => Some("not run: the chat filled the model's context window"),
+            _ => None,
+        } {
+            calls.iter().map(|(id, name, input)| act::unanswered(id, name, input, why)).collect()
         } else if let Some(crew) = crew.as_mut() {
             let step = act::Step { app, run_id, stop: stop.clone(), emit: send_ev };
             act::run_calls(&step, crew, &calls).await
@@ -807,8 +938,10 @@ async fn answer(
         .await?;
         history.extend(entries);
         *last_user = seq;
-        if stop_name == "cut_off" {
-            return Ok("cut_off".into());
+        // Cut off by the output limit, or by a full context: the calls of such
+        // a turn were not run, and asking again would end the same way.
+        if stop_name != "end" {
+            return Ok(stop_name.into());
         }
         if *stop.borrow() {
             finish_failed(generation, chat_id, seq, None, true).await?;
@@ -842,6 +975,21 @@ fn context_used(kind: Kind, u: &provider::Usage) -> u64 {
         Kind::Anthropic => u.input + u.cache_read + u.cache_write,
         Kind::OpenAi | Kind::Compat => u.input,
     }
+}
+
+/// What the chat says when the model's context window is full: raising the
+/// output limit does nothing against this, so it says what does help.
+const CONTEXT_FULL_NOTE: &str = "This chat no longer fits in the model's context window, so the reply was cut off. \
+Continue in a new chat, which starts from a summary of this one, or pick a model with a larger context window.";
+
+/// How many tokens the model may write in one reply, as the request says it:
+/// what the chat asks for, capped by what the model takes. Anthropic sends a
+/// default when the chat asks for nothing; the others leave it to the provider.
+fn out_limit(kind: Kind, settings: &provider::Settings, caps: Option<&ModelCaps>) -> String {
+    if kind != Kind::Anthropic && settings.max_tokens.is_none() {
+        return "the provider's default".to_string();
+    }
+    format!("{} tokens", provider::anthropic::output_limit(settings, caps))
 }
 
 /// The model's input limit, when it is known: Anthropic says it in its models
@@ -990,9 +1138,10 @@ pub async fn summarize(app: &tauri::AppHandle, chat_id: i64, generation: u64, st
             let t = r.turn.text();
             if t.trim().is_empty() {
                 Err("[AI] EMPTY_SUMMARY: the model sent no summary; try again".into())
-            } else if r.stop == Stop::CutOff {
+            } else if matches!(r.stop, Stop::CutOff | Stop::ContextFull) {
                 // Said, so the new chat doesn't take half a summary for all of it.
-                Ok(format!("{}\n\n[The summary was cut off here by the output limit.]", t.trim_end()))
+                let why = if r.stop == Stop::ContextFull { "the chat filled the model's context window" } else { "the output limit" };
+                Ok(format!("{}\n\n[The summary was cut off here by {why}.]", t.trim_end()))
             } else {
                 Ok(t)
             }
@@ -1019,6 +1168,48 @@ async fn finish_failed(generation: u64, chat_id: i64, user_seq: i64, failure: Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_providers_rate_limits_come_from_its_headers() {
+        let from = |kind, pairs: &[(&str, &str)]| {
+            let map: std::collections::HashMap<String, String> = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            limits_from(kind, |n| map.get(n).cloned())
+        };
+        // Anthropic: input and output counted apart, the tighter one shown.
+        let l = from(
+            Kind::Anthropic,
+            &[
+                ("anthropic-ratelimit-requests-remaining", "49"),
+                ("anthropic-ratelimit-requests-limit", "50"),
+                ("anthropic-ratelimit-input-tokens-remaining", "38000"),
+                ("anthropic-ratelimit-input-tokens-limit", "40000"),
+                ("anthropic-ratelimit-output-tokens-remaining", "7000"),
+                ("anthropic-ratelimit-output-tokens-limit", "8000"),
+                ("anthropic-ratelimit-input-tokens-reset", "12s"),
+            ],
+        )
+        .unwrap();
+        assert_eq!((l.requests, l.requests_limit), (Some(49), Some(50)));
+        assert_eq!((l.tokens, l.tokens_limit, l.reset), (Some(7000), Some(8000), Some(12)));
+        // The plain token counters win where they are sent.
+        let l = from(Kind::Anthropic, &[("anthropic-ratelimit-tokens-remaining", "100"), ("anthropic-ratelimit-input-tokens-remaining", "9")]).unwrap();
+        assert_eq!(l.tokens, Some(100));
+        // OpenAI's names, for its kind and for the servers that copy it.
+        for kind in [Kind::OpenAi, Kind::Compat] {
+            let l = from(kind, &[("x-ratelimit-remaining-tokens", "1999"), ("x-ratelimit-limit-tokens", "2000"), ("x-ratelimit-reset-tokens", "1m30s")]).unwrap();
+            assert_eq!((l.tokens, l.tokens_limit, l.reset, l.requests), (Some(1999), Some(2000), Some(90), None));
+        }
+        // Nothing to show: no event at all. Each kind reads only its own names.
+        assert_eq!(from(Kind::Compat, &[]), None);
+        assert_eq!(from(Kind::Compat, &[("anthropic-ratelimit-tokens-remaining", "5")]), None);
+        assert_eq!(from(Kind::Anthropic, &[("x-ratelimit-remaining-tokens", "5")]), None);
+        // A reset as a time, as seconds, and as nothing it understands.
+        let soon = chrono::Utc::now() + chrono::Duration::seconds(40);
+        assert!((38..=40).contains(&in_seconds(&soon.to_rfc3339()).unwrap()));
+        assert_eq!(in_seconds(&(chrono::Utc::now() - chrono::Duration::hours(2)).to_rfc3339()), Some(0));
+        assert_eq!((in_seconds("6.5s"), in_seconds("1h2m3s"), in_seconds("0")), (Some(7), Some(3723), Some(0)));
+        assert_eq!((in_seconds("soon"), in_seconds(""), in_seconds("12 s")), (None, None, None));
+    }
 
     #[test]
     fn an_empty_or_thinking_only_reply_is_no_answer() {
