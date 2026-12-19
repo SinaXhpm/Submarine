@@ -20,3 +20,12 @@ Its tests are left out.
 4. `src/packet_io.rs`, `build_rdg_request`: a `User-Agent: MS-RDGateway/1.0` header, as Windows' Remote Desktop
    Connection and FreeRDP send; a gateway (or a proxy in front of it) may drop requests without it (#475: a
    gateway reset the connection at the first request).
+5. `src/packet_io.rs`, `open_gateway_transport`: the whole attempt is made again on fresh connections without
+   the WebSocket upgrade headers when the gateway leaves a request of the first attempt unanswered, so the
+   dual HTTP channels older clients use are tried too (#475). Upstream only falls back when the gateway
+   *answers* the upgrade request with 200, but the headers ride on every `RDG_OUT_DATA` request of the login,
+   and a gateway that ends the connection instead of answering one looks like a reset in the middle of the
+   login. `RdgRequestContext` therefore carries an `answered` flag, cleared before each request and set when
+   its answer arrives; only an attempt that ends with that flag down is tried again. An answer of any kind (an
+   HTTP status, a gateway code, a declined consent notice) is taken as the outcome, so a login the gateway
+   turns down is never offered to it twice.

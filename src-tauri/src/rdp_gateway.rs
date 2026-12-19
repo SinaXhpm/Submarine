@@ -185,14 +185,40 @@ mod connect_part {
             | GwErrorKind::UnsupportedExtendedAuthentication(GwExtendedAuthentication::PluggableAuthentication) => {
                 "The RD Gateway asks for a smart card or another sign-in this client doesn't support.".into()
             }
-            GwErrorKind::Connect | GwErrorKind::PacketEof => format!("The connection to the RD Gateway failed: {detail}"),
             // The gateway (or something in front of it) dropped the sign-in
-            // request itself (#475): where to look, on the gateway.
+            // request itself (#475). Both transports were tried by then: such
+            // an error is what sends the connection back for a plain HTTP try
+            // (packet_io::open_gateway_transport). Where to look, on the gateway.
             _ if detail.contains("send rdg authentication request") => format!(
-                "The RD Gateway closed the connection when asked to sign in. A proxy or firewall in front of it may drop such requests. On the gateway, the HTTPERR log (C:\\Windows\\System32\\LogFiles\\HTTPERR) and the TerminalServices-Gateway log in Event Viewer say why. ({detail})"
+                "The RD Gateway closed the connection when asked to sign in, over its WebSocket transport and over plain HTTP both. A proxy or firewall in front of it may drop such requests. On the gateway, the HTTPERR log (C:\\Windows\\System32\\LogFiles\\HTTPERR) and the TerminalServices-Gateway log in Event Viewer say why. ({detail})"
             ),
-            _ => format!("RD Gateway: {detail}"),
+            GwErrorKind::Connect | GwErrorKind::PacketEof => match failing_step(detail) {
+                Some(step) => format!("The connection to the RD Gateway failed at {step}: {detail}"),
+                None => format!("The connection to the RD Gateway failed: {detail}"),
+            },
+            _ => match failing_step(detail) {
+                Some(step) => format!("RD Gateway, at {step}: {detail}"),
+                None => format!("RD Gateway: {detail}"),
+            },
         }
+    }
+
+    /// The step IronRDP's report names, in a few words, for a message that says
+    /// how far the connection got. None when the report names no known step.
+    fn failing_step(detail: &str) -> Option<&'static str> {
+        const STEPS: &[(&str, &str)] = &[
+            ("proxy", "the proxy"),
+            ("tcp connect", "opening the connection"),
+            ("tls connect", "the TLS handshake"),
+            ("http/1 out handshake", "the start of the HTTP session"),
+            ("send rdg authentication request", "the sign-in request"),
+            ("rdg authentication rounds exceeded", "the sign-in"),
+            ("websocket upgrade", "the WebSocket upgrade"),
+            ("rdg out data", "the gateway's outgoing channel"),
+            ("read rdg out seed", "the gateway's outgoing channel"),
+            ("rdg in data", "the gateway's incoming channel"),
+        ];
+        STEPS.iter().find(|(context, _)| detail.contains(context)).map(|&(_, step)| step)
     }
 }
 
@@ -229,10 +255,208 @@ mod tests {
         assert!(said(GwErrorKind::ConsentDeclined).contains("wasn't accepted"));
         assert!(said(GwErrorKind::GatewayCode(0x8007_59DA)).contains("0x800759da"));
         assert!(said(GwErrorKind::Connect).contains("failed: detail"));
-        // #475: the gateway closed the connection at the sign-in request.
+        // #475: the gateway closed the connection at the sign-in request, both ways.
         let reset = error_text(&GwErrorKind::Custom, "[send rdg authentication request] custom, caused by: connection error, caused by: connection reset (os error 10054)");
-        assert!(reset.starts_with("The RD Gateway closed the connection when asked to sign in."), "{reset}");
+        assert!(reset.starts_with("The RD Gateway closed the connection when asked to sign in, over its WebSocket transport and over plain HTTP both."), "{reset}");
         assert!(reset.contains("HTTPERR") && reset.contains("os error 10054"), "{reset}");
         assert_eq!(error_text(&GwErrorKind::Custom, "something else"), "RD Gateway: something else");
+        // The step the connection got to is in the message.
+        assert!(error_text(&GwErrorKind::Connect, "[tcp connect] custom").contains("failed at opening the connection"));
+        assert!(error_text(&GwErrorKind::Custom, "[tls connect] custom").contains("at the TLS handshake"));
+        assert!(error_text(&GwErrorKind::Connect, "[rdg authentication rounds exceeded] connection error").contains("failed at the sign-in"));
+    }
+}
+
+/// The transport of the gateway (#475): the fallback from its WebSocket
+/// upgrade to the dual HTTP channels older clients use, against a mock gateway
+/// on 127.0.0.1.
+#[cfg(all(test, desktop))]
+mod transport_tests {
+    use std::io::{Read, Write as _};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    use ironrdp_mstsgu::GwConnectTarget;
+    use ironrdp_mstsgu::test_support::GatewayTransport;
+    use ironrdp_tls::{CertificateValidation, CertificateValidationCallback};
+    use tokio_rustls::rustls;
+
+    /// A throwaway self-signed certificate (P-256, CN rdp-gateway-test) and its
+    /// key, made for these tests only. A gateway's own is often one the
+    /// computer doesn't trust either; the callback takes it.
+    const CERT: &str = "MIIBnzCCAUSgAwIBAgIUfruSLACJjmwWzjqXBvICK2sK0dowCgYIKoZIzj0EAwIwGzEZMBcGA1UEAwwQcmRwLWdhdGV3YXktdGVzdDAgFw0yNjEyMTkxNDE2MzFaGA8yMTI2MTEyNTE0MTYzMVowGzEZMBcGA1UEAwwQcmRwLWdhdGV3YXktdGVzdDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABAk6baUJPv0qzdXjpSk89nnyUXff14xhGrUy62N2l/emVowghurerHjwusdqFe0c6E3kid9R2UZGPLliHhbiBkajZDBiMB0GA1UdDgQWBBSppnoFQ4CpBOUGgSmMZH3ranIRRDAfBgNVHSMEGDAWgBSppnoFQ4CpBOUGgSmMZH3ranIRRDAPBgNVHRMBAf8EBTADAQH/MA8GA1UdEQQIMAaHBH8AAAEwCgYIKoZIzj0EAwIDSQAwRgIhANaMmXODWQhf5Nbg5fX6SiusnguL81VaS9HubvmHTaGSAiEAjpApw/MdCixthGFBU0x4jiZI56f6VFrea/UhFXKaDVk=";
+    const KEY: &str = "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgTzGDJo4q2boA2PYWRXyKmcBS+xj31EZeUAu7yBbDAIWhRANCAAQJOm2lCT79Ks3V46UpPPZ58lF339eMYRq1Mutjdpf3plaMIIbq3qx48LrHahXtHOhN5InfUdlGRjy5Yh4W4gZG";
+
+    fn der(b64: &str) -> Vec<u8> {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.decode(b64).unwrap()
+    }
+
+    /// What the mock gateway does with a request that asks for a WebSocket
+    /// upgrade.
+    #[derive(Clone, Copy, PartialEq)]
+    enum OnUpgrade {
+        /// Ends the connection without a word, as the gateway in #475 does.
+        Silence,
+        /// Answers it like every other request, with an empty 200.
+        Accept,
+        /// Turns it down with a 403 — a verdict, not a silence.
+        Refuse,
+    }
+
+    /// A mock RD Gateway on 127.0.0.1 that answers every request with an empty
+    /// 200, bar what `on_upgrade` says about a WebSocket upgrade. Returns its
+    /// address, the switch that stops it, and the heads it read.
+    fn serve_gateway(on_upgrade: OnUpgrade) -> (String, Arc<AtomicBool>, std::thread::JoinHandle<Vec<String>>) {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![rustls::pki_types::CertificateDer::from(der(CERT))],
+                    rustls::pki_types::PrivateKeyDer::Pkcs8(der(KEY).into()),
+                )
+                .unwrap(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let done = Arc::clone(&stop);
+        let served = std::thread::spawn(move || {
+            let mut heads = Vec::new();
+            // The answered connections are kept open: the client's channels
+            // live on them.
+            let mut open = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !done.load(Ordering::Relaxed) && Instant::now() < deadline {
+                let tcp = match listener.accept() {
+                    Ok((tcp, _)) => tcp,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                tcp.set_nonblocking(false).unwrap();
+                tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let conn = rustls::ServerConnection::new(Arc::clone(&config)).unwrap();
+                let mut tls = rustls::StreamOwned::new(conn, tcp);
+                let Some(head) = read_head(&mut tls) else { continue };
+                let upgrade = head.contains("upgrade: websocket");
+                heads.push(head);
+                if upgrade && on_upgrade == OnUpgrade::Silence {
+                    continue;
+                }
+                let answer: &[u8] = if upgrade && on_upgrade == OnUpgrade::Refuse {
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"
+                } else {
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+                };
+                let _ = tls.write_all(answer);
+                let _ = tls.flush();
+                open.push(tls);
+            }
+            heads
+        });
+        (addr, stop, served)
+    }
+
+    /// One HTTP request head, up to its blank line, lowercased. None at the end
+    /// of the connection.
+    fn read_head(tls: &mut impl Read) -> Option<String> {
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            match tls.read(&mut byte) {
+                Ok(1) => head.push(byte[0]),
+                _ => return None,
+            }
+            if head.len() > 16 * 1024 {
+                return None;
+            }
+        }
+        Some(String::from_utf8_lossy(&head).to_ascii_lowercase())
+    }
+
+    /// The value of a header of a request head.
+    fn header(head: &str, name: &str) -> String {
+        head.lines()
+            .find_map(|line| line.strip_prefix(&format!("{name}: ")))
+            .unwrap_or_default()
+            .trim()
+            .to_owned()
+    }
+
+    /// Opens the gateway transport the way the app does, certificate callback
+    /// and all, and stops the mock when it is through.
+    fn connect(addr: &str, stop: &AtomicBool) -> Result<(), String> {
+        let target = GwConnectTarget {
+            gw_endpoint: addr.to_owned(),
+            gw_user: "gw-user".to_owned(),
+            gw_pass: "gw-pass".to_owned(),
+            smart_card: None,
+            server: "server.test".to_owned(),
+        };
+        // The mock's certificate is self-signed: taken, as an accepted one is.
+        let callback: CertificateValidationCallback = Arc::new(|_der: &[u8], _endpoint: &str, _reason: &str| true);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let opened = rt.block_on(GatewayTransport::connect_tls(&target, CertificateValidation::Strict, Some(callback)));
+        let out = opened.map(|_| ()).map_err(|e| e.report().to_string());
+        stop.store(true, Ordering::Relaxed);
+        // The listener is waiting on accept: a connection of no one's lets it see the switch.
+        let _ = TcpStream::connect(addr);
+        out
+    }
+
+    #[test]
+    fn a_gateway_that_ends_the_websocket_attempt_is_asked_again_over_plain_http() {
+        let (addr, stop, served) = serve_gateway(OnUpgrade::Silence);
+        let opened = connect(&addr, &stop);
+        let heads = served.join().unwrap();
+        assert!(opened.is_ok(), "the transport didn't open: {opened:?}");
+        assert_eq!(heads.len(), 3, "a WebSocket try, then the plain OUT and IN channels: {heads:?}");
+        assert!(heads[0].starts_with("rdg_out_data /remotedesktopgateway/ "), "{:?}", heads[0]);
+        assert!(heads[0].contains("upgrade: websocket"), "the first try asks for the upgrade");
+        assert!(!heads[1].contains("upgrade:"), "the second try asks for none: {:?}", heads[1]);
+        assert!(heads[1].starts_with("rdg_out_data /remotedesktopgateway/ "), "{:?}", heads[1]);
+        assert!(heads[2].starts_with("rdg_in_data /remotedesktopgateway/ "), "{:?}", heads[2]);
+        // The second try is a connection of its own: its two channels belong
+        // together, and not to the first.
+        let ids: Vec<String> = heads.iter().map(|head| header(head, "rdg-connection-id")).collect();
+        assert_eq!(ids[1], ids[2], "the plain channels share one connection id");
+        assert_ne!(ids[0], ids[1], "the second try has a connection id of its own");
+        assert!(!ids[1].is_empty());
+        // The password is in none of it (the mock never asked for a login).
+        assert!(heads.iter().all(|head| !head.contains("gw-pass")), "{heads:?}");
+    }
+
+    #[test]
+    fn a_gateway_that_answers_the_websocket_request_is_asked_only_once() {
+        let (addr, stop, served) = serve_gateway(OnUpgrade::Accept);
+        let opened = connect(&addr, &stop);
+        let heads = served.join().unwrap();
+        assert!(opened.is_ok(), "the transport didn't open: {opened:?}");
+        assert_eq!(heads.len(), 2, "the OUT channel of the first try, then the IN channel: {heads:?}");
+        assert!(heads[0].contains("upgrade: websocket"));
+        assert!(heads[1].starts_with("rdg_in_data /remotedesktopgateway/ "), "{:?}", heads[1]);
+        assert_eq!(header(&heads[0], "rdg-connection-id"), header(&heads[1], "rdg-connection-id"));
+    }
+
+    #[test]
+    fn a_gateway_that_turns_the_login_down_is_asked_only_once() {
+        let (addr, stop, served) = serve_gateway(OnUpgrade::Refuse);
+        let opened = connect(&addr, &stop);
+        let heads = served.join().unwrap();
+        let report = opened.unwrap_err();
+        assert!(report.contains("403"), "the verdict belongs in the message: {report}");
+        // A gateway that gave a verdict gets no second try, so a login it
+        // turned down is never offered to it twice.
+        assert_eq!(heads.len(), 1, "the login goes out once: {heads:?}");
+        assert!(heads[0].contains("upgrade: websocket"));
     }
 }

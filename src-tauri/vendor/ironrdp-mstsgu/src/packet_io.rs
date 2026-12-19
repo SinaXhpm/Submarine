@@ -4,6 +4,7 @@ use core::convert::Infallible;
 use core::fmt;
 use core::net::IpAddr;
 use core::pin::Pin;
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Context, Poll};
 use std::collections::BTreeMap;
 
@@ -15,7 +16,7 @@ use http_body_util::{BodyExt as _, Empty};
 use hyper::body::{Bytes, Incoming};
 use ironrdp_core::{Decode as _, ReadCursor};
 use ironrdp_tls::{CertificateValidation, CertificateValidationCallback};
-use log::error;
+use log::{error, warn};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
@@ -141,6 +142,11 @@ struct RdgRequestContext<'a> {
     connection_id: &'a str,
     target: &'a GwConnectTarget,
     websocket_upgrade: bool,
+    /// Whether the request that went out last was answered: cleared before each
+    /// request, set when its answer arrives. When the attempt ends it tells a
+    /// connection the gateway dropped mid-request from one it gave a verdict
+    /// on (see `open_gateway_transport`).
+    answered: &'a AtomicBool,
 }
 
 /// Session cookies returned by an RD Gateway or its load balancer.
@@ -287,16 +293,68 @@ impl PacketIo {
 }
 
 /// Open a TLS transport to the gateway, preferring a WebSocket upgrade and falling back to dual HTTP.
+///
+/// The WebSocket upgrade headers ride on every `RDG_OUT_DATA` request of the
+/// login, the first unauthenticated one included. Some gateways (or a filter in
+/// front of one) end the connection instead of answering such a request, which
+/// looks like a reset in the middle of the login (#475). When a request is left
+/// unanswered like that, the whole attempt is made again on fresh connections
+/// without those headers, so the gateway answers with the dual HTTP channels
+/// older clients use.
+///
+/// A request the gateway *does* answer settles the attempt, whatever the answer
+/// is: a refused login, a gateway error code, a declined consent notice are all
+/// returned as they are. Only an answer that never came is retried, so a login
+/// the gateway turns down is never offered to it twice.
 pub(crate) async fn open_gateway_transport(
     target: &GwConnectTarget,
     certificate_validation: CertificateValidation,
     certificate_validation_callback: Option<CertificateValidationCallback>,
 ) -> Result<(GatewayTransport, core::net::SocketAddr), Error> {
     let gateway = parse_gateway_endpoint(&target.gw_endpoint)?;
-    let gw_host = gateway.host.clone();
     let proxy = proxy_from_environment(&gateway)?;
 
-    let (stream, client_addr) = open_gateway_tcp(&gateway, proxy.as_ref()).await?;
+    let first = open_gateway_attempt(
+        &gateway,
+        proxy.as_ref(),
+        target,
+        certificate_validation,
+        certificate_validation_callback.clone(),
+        true,
+    )
+    .await;
+    let unanswered = match first {
+        Ok(transport) => return Ok(transport),
+        Err(attempt) if attempt.websocket_may_be_blocked() => attempt.error,
+        Err(attempt) => return Err(attempt.error),
+    };
+    warn!(
+        "RD Gateway left the WebSocket attempt unanswered ({}); trying the dual HTTP transport",
+        unanswered.report()
+    );
+    open_gateway_attempt(
+        &gateway,
+        proxy.as_ref(),
+        target,
+        certificate_validation,
+        certificate_validation_callback,
+        false,
+    )
+    .await
+    .map_err(|attempt| attempt.error)
+}
+
+/// One attempt at the gateway transport, with or without the WebSocket upgrade.
+async fn open_gateway_attempt(
+    gateway: &GatewayEndpoint,
+    proxy: Option<&ProxyConfig>,
+    target: &GwConnectTarget,
+    certificate_validation: CertificateValidation,
+    certificate_validation_callback: Option<CertificateValidationCallback>,
+    websocket_upgrade: bool,
+) -> Result<(GatewayTransport, core::net::SocketAddr), AttemptError> {
+    let gw_host = gateway.host.clone();
+    let (stream, client_addr) = open_gateway_tcp(gateway, proxy).await.map_err(AttemptError::reaching)?;
     let stream = upgrade_gateway_tls(
         stream,
         &gw_host,
@@ -304,26 +362,66 @@ pub(crate) async fn open_gateway_transport(
         certificate_validation,
         certificate_validation_callback.clone(),
     )
-    .await?;
+    .await
+    .map_err(AttemptError::reaching)?;
 
     let in_gw_host = gw_host.clone();
     let in_gateway = GatewayEndpoint {
-        host: gateway.host,
+        host: gateway.host.clone(),
         port: gateway.port,
-        endpoint: gateway.endpoint,
+        endpoint: gateway.endpoint.clone(),
     };
-    open_transport_with_out_stream(stream, client_addr, &gw_host, target, move || async move {
-        let (stream, _) = open_gateway_tcp(&in_gateway, proxy.as_ref()).await?;
-        upgrade_gateway_tls(
-            stream,
-            &in_gw_host,
-            &target.gw_endpoint,
-            certificate_validation,
-            certificate_validation_callback,
-        )
-        .await
-    })
+    let answered = AtomicBool::new(false);
+    open_transport_with_out_stream(
+        stream,
+        client_addr,
+        &gw_host,
+        target,
+        websocket_upgrade,
+        &answered,
+        move || async move {
+            let (stream, _) = open_gateway_tcp(&in_gateway, proxy).await?;
+            upgrade_gateway_tls(
+                stream,
+                &in_gw_host,
+                &target.gw_endpoint,
+                certificate_validation,
+                certificate_validation_callback,
+            )
+            .await
+        },
+    )
     .await
+    .map_err(|error| AttemptError::talking(error, answered.load(Ordering::Relaxed)))
+}
+
+/// Why one attempt stopped, and how far it got.
+struct AttemptError {
+    error: Error,
+    /// TLS was up, so it was the gateway itself that the attempt stopped at.
+    after_tls: bool,
+    /// The request that went out last was answered.
+    answered: bool,
+}
+
+impl AttemptError {
+    /// The gateway wasn't reached at all (TCP, the proxy, or TLS).
+    fn reaching(error: Error) -> Self {
+        Self { error, after_tls: false, answered: false }
+    }
+
+    /// The HTTP exchange with the gateway failed.
+    fn talking(error: Error, answered: bool) -> Self {
+        Self { error, after_tls: true, answered }
+    }
+
+    /// Whether the WebSocket upgrade headers could be what ended it, which a
+    /// plain dual HTTP attempt would then get past: the gateway took the TLS
+    /// connection and then left a request of ours unanswered. An answer of any
+    /// kind means it read the request, so it is kept as the outcome.
+    fn websocket_may_be_blocked(&self) -> bool {
+        self.after_tls && !self.answered
+    }
 }
 
 async fn upgrade_gateway_tls(
@@ -824,6 +922,8 @@ async fn open_transport_with_out_stream<F, Fut>(
     client_addr: core::net::SocketAddr,
     gw_host: &str,
     target: &GwConnectTarget,
+    websocket_upgrade: bool,
+    answered: &AtomicBool,
     open_in_stream: F,
 ) -> Result<(GatewayTransport, core::net::SocketAddr), Error>
 where
@@ -859,7 +959,8 @@ where
         gw_host,
         connection_id: &connection_id,
         target,
-        websocket_upgrade: true,
+        websocket_upgrade,
+        answered,
     };
     let authenticated = authenticated_rdg_request(&mut out_sender, &context, &spn, &mut cookies, None).await?;
     let session_authentication = authenticated.session_authentication;
@@ -932,11 +1033,14 @@ pub(crate) async fn open_test_transport(
     let client_addr = "127.0.0.1:0"
         .parse()
         .map_err(|e| custom_err!("parse test client address", e))?;
+    let answered = AtomicBool::new(false);
     open_transport_with_out_stream(
         Box::new(out_stream),
         client_addr,
         "gateway.test",
         &target,
+        true,
+        &answered,
         move || async move {
             let stream: GatewayStream = Box::new(in_stream);
             Ok(stream)
@@ -973,12 +1077,17 @@ async fn open_in_channel(
         }
     });
 
+    // The IN channel is only opened once the gateway has answered the OUT
+    // request with a plain 200, so nothing here can call for the fallback to
+    // the dual HTTP transport — this channel is that transport.
+    let answered = AtomicBool::new(true);
     let context = RdgRequestContext {
         method: "RDG_IN_DATA",
         gw_host,
         connection_id,
         target,
         websocket_upgrade: false,
+        answered: &answered,
     };
     let authenticated =
         authenticated_rdg_request(&mut in_sender, &context, spn, cookies, Some(session_authentication)).await?;
@@ -1040,10 +1149,12 @@ async fn authenticated_rdg_request(
             empty_rdg_body(),
             false,
         )?;
+        context.answered.store(false, Ordering::Relaxed);
         let response = sender
             .send_request(request)
             .await
             .map_err(|e| custom_err!("send rdg authentication request", e))?;
+        context.answered.store(true, Ordering::Relaxed);
         cookies.capture(response.headers());
 
         if response.status() != http::StatusCode::UNAUTHORIZED {
