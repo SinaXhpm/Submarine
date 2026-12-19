@@ -3,6 +3,7 @@
 //! call gets a result, one that was skipped, denied or stopped too: every API
 //! needs an answer to each call before the next request.
 
+use super::ask;
 use super::canon::Block;
 use super::exec::{self, Facts, Stream};
 use super::files::{self, Fs, Stamp};
@@ -87,6 +88,10 @@ pub enum Answer {
     },
     Edit {
         command: String,
+    },
+    /// The answer to a question card (`ask_user`), in the user's own words.
+    Reply {
+        text: String,
     },
 }
 
@@ -400,6 +405,10 @@ const NO_SERVER: &str = "this chat has no server; only the workspace tools that 
 const MAX_SESSIONS_HELP: &str = "The server refused another session on this connection (its MaxSessions limit). Close a terminal of this tab, or turn on Dedicated session for files.";
 pub const SKIPPED: &str = "skipped: the user denied an earlier call in this step";
 pub const REPEATED_ID: &str = "not run: an earlier call had the same id";
+/// A question card was answered as if it were an approval card, or the other
+/// way round: only the page sends these, so it means a mix-up there.
+const ONLY_REPLY: &str = "not run: a question is answered in words";
+pub const NOT_A_QUESTION: &str = "not run: this call isn't a question";
 
 /// What becomes of a step's next call before the gate sees it.
 #[derive(Debug, PartialEq, Eq)]
@@ -516,6 +525,12 @@ pub async fn run_calls(step: &Step<'_>, crew: &mut Crew, calls: &[(String, Strin
     // Per server: each one's limit is its own.
     let mut told_max_sessions: HashSet<usize> = HashSet::new();
     for (id, name, input) in calls {
+        if ask::is_tool(name) {
+            let r = ask_call(step, &mut crew.ids, id, input, &mut skip_rest).await;
+            (step.emit)(AiEvent::ToolResult { call_id: r.id.clone(), record: r.clone() });
+            out.push(r);
+            continue;
+        }
         if workspace::is_tool(name) {
             let r = ws_call(step, crew, id, name, input, &mut skip_rest).await;
             (step.emit)(AiEvent::ToolResult { call_id: r.id.clone(), record: r.clone() });
@@ -592,6 +607,60 @@ pub fn results(records: &[CallRecord]) -> Vec<Block> {
         .iter()
         .map(|r| Block::ToolResult { id: r.id.clone(), text: shape::strip_tags(&r.result), is_error: r.state != "done" })
         .collect()
+}
+
+/// The chat's question for the user: its card waits for an answer, which
+/// becomes the call's result. Nothing on a server or on this computer is
+/// touched, so there is no level, no gate and no log entry.
+async fn ask_call(step: &Step<'_>, ids: &mut HashSet<String>, id: &str, input: &Value, skip_rest: &mut bool) -> CallRecord {
+    let base = record(id, ask::NAME, input);
+    let stop_now = *step.stop.borrow();
+    let card = |r: &CallRecord, needs: &str| {
+        (step.emit)(AiEvent::ToolCall { call_id: r.id.clone(), tool: r.tool.clone(), input: r.input.clone(), needs: needs.into(), reason: None, red: None, path: None, preview: None, server: None });
+    };
+    match next(ids, id, stop_now, *skip_rest) {
+        Next::Stopped => unrun(base, "stopped", STOPPED),
+        Next::Skipped => unrun(base, "skipped", SKIPPED),
+        Next::Repeated => {
+            card(&base, "none");
+            unrun(base, "failed", REPEATED_ID)
+        }
+        Next::Run => {
+            let q = match ask::parse(input) {
+                Ok(q) => q,
+                Err(e) => {
+                    card(&base, "none");
+                    return unrun(base, "failed", &e);
+                }
+            };
+            // The card carries the cleaned question, and keeps it: after a
+            // reload the question and the answer come from the record.
+            let mut r = base;
+            r.input = ask::card_input(&q);
+            card(&r, "question");
+            match wait_answer(step.run_id, &r.id, &step.stop).await {
+                None => unrun(r, "stopped", STOPPED),
+                Some(Answer::Reply { text }) => {
+                    let text = ask::answer_text(&text);
+                    if text.is_empty() {
+                        return unrun(r, "denied", ask::SKIPPED);
+                    }
+                    r.state = "done".into();
+                    r.summary = shape::one_line(shape::cut(&text, 200));
+                    r.result = text;
+                    r
+                }
+                // Answered with nothing: the rest of the step is skipped too,
+                // as it is after a denied call. The model asked first for a
+                // reason.
+                Some(Answer::Deny { .. }) => {
+                    *skip_rest = true;
+                    unrun(r, "denied", ask::SKIPPED)
+                }
+                Some(Answer::Allow { .. }) | Some(Answer::Edit { .. }) => unrun(r, "failed", ONLY_REPLY),
+            }
+        }
+    }
 }
 
 async fn one(step: &Step<'_>, server: &mut Server, mut r: CallRecord, undo: &mut Option<Undo>) -> CallRecord {
@@ -715,6 +784,7 @@ async fn one(step: &Step<'_>, server: &mut Server, mut r: CallRecord, undo: &mut
                 }
                 Some(Answer::Allow { always }) => (always, None),
                 Some(Answer::Edit { command }) => (false, Some(command)),
+                Some(Answer::Reply { .. }) => return unrun(r, "failed", NOT_A_QUESTION),
             };
             // The level may have changed while the card waited.
             let now = match level_now(server).await {
@@ -1187,6 +1257,7 @@ async fn ws_one(step: &Step<'_>, servers: &mut [Server], ws: &mut Option<Workspa
                 None => return (unrun(r, "stopped", STOPPED), log_on),
                 Some(Answer::Deny { note }) => return (unrun(r, "denied", &denied(note)), log_on),
                 Some(Answer::Edit { .. }) => return (unrun(r, "failed", "only a command can be changed"), log_on),
+                Some(Answer::Reply { .. }) => return (unrun(r, "failed", NOT_A_QUESTION), log_on),
                 Some(Answer::Allow { .. }) => {}
             }
             // The level may have changed while the card waited.

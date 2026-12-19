@@ -5,6 +5,8 @@ import { useIsCompact } from "../../hooks/useViewport";
 import { ChatPanel } from "./ChatPanel";
 import { ActivityView } from "./ActivityView";
 import { AiSettings } from "./AiSettings";
+import { useChatMenu } from "./ChatMenu";
+import { useChatActions } from "./useChatActions";
 import { ai, errText, AI_OPEN_EVENT, AI_OPEN_SERVER_EVENT, type AiEvent, type AiOpenDetail, type AiOpenServerDetail, type ChatSummary, type ProviderView } from "../../util/aiApi";
 
 // The AI page: every chat, saved on this device, in one list. Kept mounted
@@ -60,6 +62,8 @@ export const AiPage = ({ active, openSessions, serverNames }: Props) => {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [activity, setActivity] = useState(false);
+  // The activity of one chat, from its row menu: null is every server's.
+  const [activityChat, setActivityChat] = useState<{ id: number; title: string } | null>(null);
   // The providers and their keys, over the page: the same as Settings → AI
   // assistant, without leaving it.
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -86,7 +90,8 @@ export const AiPage = ({ active, openSessions, serverNames }: Props) => {
     const calls = p.get(id) ?? new Set<string>();
     if (!p.has(id)) p.set(id, calls);
     if (e.type === "run_started") calls.clear();
-    if (e.type === "tool_call" && e.needs === "approval") calls.add(e.call_id);
+    // An approval and a question both wait for the user.
+    if (e.type === "tool_call" && e.needs !== "none") calls.add(e.call_id);
     if (e.type === "tool_running" || e.type === "tool_result") calls.delete(e.call_id);
     if (e.type === "run_finished") p.delete(id);
     const counts: Record<number, number> = {};
@@ -168,6 +173,20 @@ export const AiPage = ({ active, openSessions, serverNames }: Props) => {
     window.dispatchEvent(new CustomEvent<AiOpenServerDetail>(AI_OPEN_SERVER_EVENT, { detail: { serverUuid, chatId } }));
   };
 
+  // The menu of a chat's row: rename, copy, continue, folder, activity, stop
+  // and delete, the same as in a session's AI tab.
+  const { actions, busy, flash } = useChatActions({
+    chats,
+    sessions: openSessions ?? {},
+    open: (id) => void switchTo(id),
+    reload: () => void reloadChats(),
+    onError: setError,
+  });
+  const chatMenu = useChatMenu({
+    ...actions,
+    activity: (c) => { setActivityChat({ id: c.id, title: c.title }); setActivity(true); },
+  });
+
   const deleteAll = async () => {
     const ok = await confirm({
       title: "Delete every chat?",
@@ -211,6 +230,14 @@ export const AiPage = ({ active, openSessions, serverNames }: Props) => {
   // there they show in the chat, under its bar: "Open the server" turned
   // down, say, says why.
   const errorNote = error && <div className="shrink-0 m-2 text-[11.5px] text-rose-300 bg-rose-500/10 border border-rose-500/20 rounded-lg px-3 py-2">{error}</div>;
+  // A row menu's action under way, and what it did: a copy and a summary take
+  // a moment, and a folder picked in the system's dialog shows nowhere else.
+  const workNote = (busy || flash) && (
+    <div className="shrink-0 m-2 text-[11.5px] text-zinc-300 bg-white/[0.03] border border-white/10 rounded-lg px-3 py-2 flex items-start gap-2">
+      {busy && <Loader2 size={11} className="animate-spin text-primary shrink-0 mt-0.5" />}
+      <span className="flex-1 min-w-0 break-words" dir="auto">{busy ?? flash}</span>
+    </div>
+  );
 
   // The chats still answering while another one is open. They keep going;
   // this says so, and opens them, so an answer or a call waiting for you is
@@ -224,7 +251,7 @@ export const AiPage = ({ active, openSessions, serverNames }: Props) => {
         {away.length === 1
           ? `${chats.find((c) => c.id === away[0])?.title ?? "Another chat"} is still answering.`
           : `${away.length} other chats are still answering.`}
-        {awayWaiting > 0 && <span className="text-amber-300"> {awayWaiting === 1 ? "A call waits for you." : `${awayWaiting} calls wait for you.`}</span>}
+        {awayWaiting > 0 && <span className="text-amber-300"> {awayWaiting === 1 ? "One thing waits for you there." : `${awayWaiting} things wait for you there.`}</span>}
       </span>
       {away.length === 1 && (
         <button type="button" onClick={() => switchTo(away[0])} className="shrink-0 h-7 px-2 rounded-lg border border-white/10 text-[11px] text-zinc-300 hover:bg-white/5">Open it</button>
@@ -252,7 +279,7 @@ export const AiPage = ({ active, openSessions, serverNames }: Props) => {
           onRunEvent={(e) => runEvent(id, e)}
           onBusy={(on) => onChatBusy(id, on)}
           elsewhere={!answering.includes(id) && chats.find((c) => c.id === id)?.state === "running"}
-          banner={shown && !showList ? <>{awayNote}{errorNote}</> : undefined}
+          banner={shown && !showList ? <>{awayNote}{workNote}{errorNote}</> : undefined}
         />
       </div>
     );
@@ -281,6 +308,8 @@ export const AiPage = ({ active, openSessions, serverNames }: Props) => {
             serverUuid={null}
             serverNames={{ ...Object.fromEntries(servers), ...serverNames }}
             sessions={openSessions}
+            chat={activityChat}
+            onShowAll={() => setActivityChat(null)}
             onOpenChat={(id) => { if (switchTo(id)) setActivity(false); }}
             onClose={() => setActivity(false)}
           />
@@ -297,7 +326,7 @@ export const AiPage = ({ active, openSessions, serverNames }: Props) => {
                 className={`${compact ? "h-10 w-10" : "h-8 w-8"} rounded-lg border border-white/10 text-zinc-400 hover:text-zinc-100 hover:bg-white/5 flex items-center justify-center`}>
                 <Settings size={14} />
               </button>
-              <button type="button" aria-label="Activity" title="What the assistant did on your servers" onClick={() => setActivity(true)}
+              <button type="button" aria-label="Activity" title="What the assistant did on your servers" onClick={() => { setActivityChat(null); setActivity(true); }}
                 className={`${compact ? "h-10 w-10" : "h-8 w-8"} rounded-lg border border-white/10 text-zinc-400 hover:text-zinc-100 hover:bg-white/5 flex items-center justify-center`}>
                 <History size={14} />
               </button>
@@ -325,6 +354,7 @@ export const AiPage = ({ active, openSessions, serverNames }: Props) => {
           </div>
           {notice && <div className="m-2 text-[11.5px] text-amber-300 bg-amber-500/10 border border-amber-500/20 rounded-lg px-3 py-2">{notice}</div>}
           {awayNote}
+          {workNote}
           {errorNote}
           <div className="flex-1 min-h-0 overflow-y-auto p-2 space-y-1">
             {chats.length === 0 && <p className="text-[12px] text-zinc-500 text-center mt-6">No chats yet.</p>}
@@ -333,6 +363,7 @@ export const AiPage = ({ active, openSessions, serverNames }: Props) => {
                 type="button"
                 key={c.id}
                 onClick={() => switchTo(c.id)}
+                {...chatMenu.onRow(c, c.state === "running" || answering.includes(c.id))}
                 className={`w-full text-left px-3 py-2 rounded-xl border transition-all ${open === c.id ? "bg-primary/10 border-primary/20" : "border-transparent hover:bg-white/[0.04]"}`}
               >
                 <div className="flex items-center gap-1.5">
@@ -361,6 +392,7 @@ export const AiPage = ({ active, openSessions, serverNames }: Props) => {
       {!compact && open === null && (
         <div className="flex-1 flex items-center justify-center text-[13px] text-zinc-500">Pick a chat, or start a new one.</div>
       )}
+      {chatMenu.node}
       </div>
     </div>
   );

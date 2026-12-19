@@ -5,7 +5,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { DEFAULT_FONT_STACK, readFontSize } from "../../util/terminalFont";
 import { readScheme } from "../../util/terminalTheme";
-import { ai, type AiEvent, type CallRecord } from "../../util/aiApi";
+import { ai, ASK_TOOL, type AiEvent, type CallRecord } from "../../util/aiApi";
 import type { AiFeed } from "../../util/aiEvents";
 import { segments } from "../../util/hiddenChars";
 
@@ -217,6 +217,9 @@ export const AiTerminal = ({ feed, active, onStop }: Props) => {
       term.write(`${DIM(`[${exactLine(r.summary || r.state)}]`)}\r\n`);
     };
     const onEvent = (e: AiEvent) => {
+      // A question for the user ran on no server: it belongs to the chat, not
+      // to this terminal.
+      if (e.type === "tool_call" ? e.tool === ASK_TOOL : e.type === "tool_result" && e.record.tool === ASK_TOOL) return;
       switch (e.type) {
         case "tool_call": {
           const line = lineFor(e.tool, e.input, e.path);
@@ -286,7 +289,7 @@ export const AiTerminal = ({ feed, active, onStop }: Props) => {
       // A chat with several servers: this session's server's commands only (a
       // call that named no server of the chat ran nowhere).
       const own = feed.server();
-      const mine = (r: CallRecord) => (r.server ? r.server === own : r.input?.server === undefined);
+      const mine = (r: CallRecord) => r.tool !== ASK_TOOL && (r.server ? r.server === own : r.input?.server === undefined);
       const earlier = records.filter((r) => !inRun.has(r.id) && mine(r));
       if (earlier.length) {
         term.write(`${DIM("── earlier in this chat ──")}\r\n`);

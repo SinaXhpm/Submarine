@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Check, ChevronDown, Copy, Download, FileEdit, FileText, Folder, ShieldAlert, Square, TerminalSquare, Trash2, Undo2, Upload, X, Pencil } from "lucide-react";
+import { Check, ChevronDown, Copy, Download, FileEdit, FileText, Folder, HelpCircle, ShieldAlert, Square, TerminalSquare, Trash2, Undo2, Upload, X, Pencil } from "lucide-react";
 import { ExactSegments, ExactText, HiddenWarnings } from "./ExactText";
 import { LineDiff } from "./LineDiff";
 import { inspect, segments } from "../../util/hiddenChars";
-import type { Answer, CallRecord, Preview } from "../../util/aiApi";
+import { ASK_TOOL, type Answer, type CallRecord, type Needs, type Preview } from "../../util/aiApi";
 import { copyText } from "../../util/clipboard";
 
 // One tool call in the chat: what it does, exactly; the buttons
@@ -15,7 +15,7 @@ export interface LiveCall {
   id: string;
   tool: string;
   input: Record<string, unknown>;
-  needs: "none" | "approval";
+  needs: Needs;
   reason: string | null;
   red: string | null;
   path: string | null;
@@ -106,6 +106,80 @@ const ServerMark = ({ name }: { name: string }) => (
   </span>
 );
 
+/** What the assistant asked, and what you answered. While it waits, the run
+ *  waits with it: the answer goes back as the call's result. Nothing is
+ *  approved here, so Enter sends the answer and nothing else. */
+const QuestionCard = ({ call, live, onDecide }: { call: LiveCall; live: boolean; onDecide: (answer: Answer) => Promise<void> }) => {
+  const r = call.record;
+  const waiting = live && call.needs === "question" && !r;
+  const question = str(call.input.question);
+  const choices = Array.isArray(call.input.choices) ? (call.input.choices as unknown[]).filter((c): c is string => typeof c === "string" && !!c) : [];
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState(false);
+  const found = useMemo(() => inspect(question), [question]);
+  // The question's own language is the user's: letters outside ASCII are
+  // expected here, hidden characters are not.
+  const warn = { ...found, nonAsciiLetters: false };
+  const answer = async (a: Answer) => {
+    setBusy(true);
+    try { await onDecide(a); } finally { setBusy(false); }
+  };
+  const reply = (v: string) => {
+    const said = v.trim();
+    if (said) void answer({ decision: "reply", text: said });
+  };
+  const answered = r?.state === "done" ? r.result : null;
+  const border = waiting ? "border-sky-500/40" : "border-white/10";
+  return (
+    <div data-waiting={waiting || undefined} className={`rounded-xl border ${border} bg-white/[0.02] text-[12.5px] overflow-hidden`}>
+      <div className="flex items-center gap-2 px-3 py-2 border-b border-white/5">
+        <HelpCircle size={14} className={waiting ? "text-sky-300" : "text-zinc-400"} />
+        <span className="font-semibold text-zinc-200">Question for you</span>
+        {r && r.state !== "done" && <span className="text-[10.5px] px-1.5 py-0.5 rounded bg-white/5 text-zinc-400">{r.state === "denied" ? "not answered" : r.state}</span>}
+      </div>
+      <div className="px-3 py-2 space-y-2">
+        {question && <p className="text-[13px] text-zinc-100 whitespace-pre-wrap break-words" dir="auto">{question}</p>}
+        <HiddenWarnings found={warn} what="question" className="" />
+        {waiting && (
+          <div className="space-y-2">
+            {choices.length > 0 && (
+              <div className="flex flex-wrap gap-2">
+                {choices.map((c, i) => (
+                  <button key={i} type="button" disabled={busy} onClick={() => reply(c)} dir="auto"
+                    className="h-10 sm:h-8 max-w-full px-3 rounded-lg text-[12px] font-semibold border border-sky-500/40 text-sky-200 hover:bg-sky-500/10 truncate disabled:opacity-40">
+                    {c}
+                  </button>
+                ))}
+              </div>
+            )}
+            <div className="flex flex-wrap gap-2">
+              <input aria-label="Your answer" value={text} onChange={(e) => setText(e.target.value)} dir="auto"
+                onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); reply(text); } }}
+                placeholder={choices.length > 0 ? "Or answer in your own words" : "Your answer"}
+                className="flex-1 min-w-[12rem] h-10 sm:h-9 bg-zinc-950 border border-white/10 rounded-lg px-2 text-[12.5px] text-zinc-100 focus:outline-none focus:border-primary/50" />
+              <button type="button" disabled={busy || !text.trim()} onClick={() => reply(text)}
+                className="h-10 sm:h-9 px-3 rounded-lg text-[12px] font-semibold border border-primary/40 text-primary hover:bg-primary/10 flex items-center gap-1.5 disabled:opacity-40">
+                <Check size={12} /> Answer
+              </button>
+              <button type="button" disabled={busy} onClick={() => void answer({ decision: "deny", note: null })}
+                className="h-10 sm:h-9 px-3 rounded-lg text-[12px] font-semibold border border-white/10 text-zinc-300 hover:bg-white/5 flex items-center gap-1.5 disabled:opacity-40">
+                <X size={12} /> Don't answer
+              </button>
+            </div>
+          </div>
+        )}
+        {answered !== null && (
+          <div className="text-[12.5px] text-zinc-300">
+            <span className="text-zinc-500">You answered: </span>
+            <span className="whitespace-pre-wrap break-words" dir="auto">{answered}</span>
+          </div>
+        )}
+        {r && r.state !== "done" && <div className="text-[11.5px] text-zinc-400" dir="auto">{r.summary}</div>}
+      </div>
+    </div>
+  );
+};
+
 /** What each tool's card is called. */
 const LABELS: Record<string, string> = {
   list_directory: "List folder",
@@ -119,7 +193,10 @@ const LABELS: Record<string, string> = {
   copy_from_workspace: "Copy to server",
 };
 
-export const ToolCard = ({ call, live, canAlways, onDecide, onStop, onUndo, undone, serverName }: Props) => {
+/** A question is no call on a server: its own card, with no gate buttons. */
+export const ToolCard = (p: Props) => (p.call.tool === ASK_TOOL ? <QuestionCard call={p.call} live={p.live} onDecide={p.onDecide} /> : <ActCard {...p} />);
+
+const ActCard = ({ call, live, canAlways, onDecide, onStop, onUndo, undone, serverName }: Props) => {
   const waiting = live && call.needs === "approval" && !call.how && !call.record;
   const running = live && !!call.how && !call.record;
   const r = call.record;

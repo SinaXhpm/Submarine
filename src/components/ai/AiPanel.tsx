@@ -1,6 +1,8 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ChevronDown, History, LayoutList, Loader2, Plus, Settings, Sparkles, TerminalSquare, X } from "lucide-react";
 import { ChatPanel, Toggle, barIcon } from "./ChatPanel";
+import { useChatMenu } from "./ChatMenu";
+import { useChatActions } from "./useChatActions";
 import { LevelPicker, FullAccessBanner } from "./LevelPicker";
 import { ActivityView } from "./ActivityView";
 import { AiSettings } from "./AiSettings";
@@ -54,6 +56,8 @@ export const AiPanel = ({ sessionId, serverUuid, serverName, connected, active, 
   const [picked, setPicked] = useState(false);
   const [chatMenu, setChatMenu] = useState(false);
   const [activity, setActivity] = useState(false);
+  // The activity of one chat, from its row menu: null is the whole server's.
+  const [activityChat, setActivityChat] = useState<{ id: number; title: string } | null>(null);
   // The providers and their keys, over the chat: the same as Settings → AI
   // assistant, without leaving the tab.
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -190,7 +194,8 @@ export const AiPanel = ({ sessionId, serverUuid, serverName, connected, active, 
     const calls = p.get(id) ?? new Set<string>();
     if (!p.has(id)) p.set(id, calls);
     if (e.type === "run_started") { calls.clear(); opened.current.delete(id); }
-    if (e.type === "tool_call" && e.needs === "approval") calls.add(e.call_id);
+    // An approval and a question both wait for the user.
+    if (e.type === "tool_call" && e.needs !== "none") calls.add(e.call_id);
     if (e.type === "tool_running" || e.type === "tool_result") calls.delete(e.call_id);
     // A run's saves may have left a notice (the store nearly full).
     if (e.type === "run_finished") { p.delete(id); readNotice(); void refreshChats(); }
@@ -230,6 +235,22 @@ export const AiPanel = ({ sessionId, serverUuid, serverName, connected, active, 
   // The level picker turns on Full access through this session, when it is up.
   const liveSession = connected ? sessionId : null;
 
+  // A chat's row menu: rename, copy, continue, folder, activity, stop and
+  // delete, the same as on the AI page. The tab works through its own
+  // session, so that is the one a copy of a chat starts with.
+  const sessions = useMemo(() => (serverUuid && liveSession ? { [serverUuid]: liveSession } : {}), [serverUuid, liveSession]);
+  const { actions, busy: working, flash } = useChatActions({
+    chats,
+    sessions,
+    open: setChatId,
+    reload: () => void refreshChats(),
+    onError: setError,
+  });
+  const rowMenu = useChatMenu({
+    ...actions,
+    activity: (c) => { setActivityChat({ id: c.id, title: c.title }); setActivity(true); },
+  });
+
   // The chat picker: the open chat's title, opening this server's chats.
   const picker = (
     <div ref={menuRef} className="relative flex-1 min-w-0 flex items-center gap-1.5">
@@ -251,7 +272,9 @@ export const AiPanel = ({ sessionId, serverUuid, serverName, connected, active, 
           </button>
           {chats.length === 0 && <div className="px-3 py-2 text-zinc-500">No chats about {serverName} yet.</div>}
           {chats.map((c) => (
-            <button key={c.id} type="button" onClick={() => { setChatId(c.id); setChatMenu(false); }} className={`w-full text-left px-3 py-3 sm:py-2 rounded-lg hover:bg-white/5 ${c.id === chatId ? "text-primary" : "text-zinc-200"}`}>
+            <button key={c.id} type="button" onClick={() => { setChatId(c.id); setChatMenu(false); }}
+              {...rowMenu.onRow(c, c.state === "running" || answering.includes(c.id))}
+              className={`w-full text-left px-3 py-3 sm:py-2 rounded-lg hover:bg-white/5 ${c.id === chatId ? "text-primary" : "text-zinc-200"}`}>
               <div className="flex items-center gap-1.5">
                 {(c.state === "running" || answering.includes(c.id)) && <Loader2 size={11} className="animate-spin text-primary shrink-0" />}
                 {!!waiting[c.id] && <span className="shrink-0 text-[10px] text-amber-300">waits for you</span>}
@@ -264,7 +287,7 @@ export const AiPanel = ({ sessionId, serverUuid, serverName, connected, active, 
             </button>
           ))}
           <div className="mt-1 pt-1 border-t border-white/5">
-            <button type="button" onClick={() => { setChatMenu(false); setActivity(true); }} className="w-full text-left px-3 py-3 sm:py-2 rounded-lg hover:bg-white/5 text-zinc-300 flex items-center gap-2">
+            <button type="button" onClick={() => { setChatMenu(false); setActivityChat(null); setActivity(true); }} className="w-full text-left px-3 py-3 sm:py-2 rounded-lg hover:bg-white/5 text-zinc-300 flex items-center gap-2">
               <History size={12} /> Activity on {serverName}
             </button>
             <button type="button" onClick={showAllChats} className="w-full text-left px-3 py-3 sm:py-2 rounded-lg hover:bg-white/5 text-zinc-300 flex items-center gap-2">
@@ -317,7 +340,7 @@ export const AiPanel = ({ sessionId, serverUuid, serverName, connected, active, 
             }} />
           </>
         )}
-        <button type="button" onClick={() => setActivity(true)} className="h-10 sm:h-8 px-3 rounded-lg text-[11.5px] border border-white/10 text-zinc-300 hover:bg-white/5 flex items-center gap-1.5">
+        <button type="button" onClick={() => { setActivityChat(null); setActivity(true); }} className="h-10 sm:h-8 px-3 rounded-lg text-[11.5px] border border-white/10 text-zinc-300 hover:bg-white/5 flex items-center gap-1.5">
           <History size={13} /> Activity and always-run commands
         </button>
       </div>
@@ -339,7 +362,7 @@ export const AiPanel = ({ sessionId, serverUuid, serverName, connected, active, 
         {away.length === 1
           ? `${chats.find((c) => c.id === away[0])?.title ?? "Another chat"} is still answering.`
           : `${away.length} other chats are still answering.`}
-        {awayWaiting > 0 && <span className="text-amber-300"> {awayWaiting === 1 ? "A call waits for you." : `${awayWaiting} calls wait for you.`}</span>}
+        {awayWaiting > 0 && <span className="text-amber-300"> {awayWaiting === 1 ? "One thing waits for you there." : `${awayWaiting} things wait for you there.`}</span>}
       </span>
       {away.length === 1 && (
         <button type="button" onClick={() => setChatId(away[0])} className="shrink-0 h-7 px-2 rounded-lg border border-white/10 text-[11px] text-zinc-300 hover:bg-white/5">Open it</button>
@@ -347,9 +370,19 @@ export const AiPanel = ({ sessionId, serverUuid, serverName, connected, active, 
     </div>
   );
 
+  // A row menu's action under way, and what it did: a copy and a summary take
+  // a moment, and a folder picked in the system's dialog shows nowhere else.
+  const workNote = (working || flash) && (
+    <div className="shrink-0 mx-3 mt-2 text-[11.5px] text-zinc-300 bg-white/[0.03] border border-white/10 rounded-lg px-3 py-2 flex items-start gap-2">
+      {working && <Loader2 size={11} className="animate-spin text-primary shrink-0 mt-0.5" />}
+      <span className="flex-1 min-w-0 break-words" dir="auto">{working ?? flash}</span>
+    </div>
+  );
+
   const banner = (
     <>
       {awayNote}
+      {workNote}
       {serverUuid && info?.level === "full" && (
         <FullAccessBanner serverName={currentName} serverUuid={serverUuid} sessionId={sessionId} info={info} onChanged={setInfo} />
       )}
@@ -374,6 +407,8 @@ export const AiPanel = ({ sessionId, serverUuid, serverName, connected, active, 
         serverUuid={serverUuid}
         serverName={serverName}
         sessionId={liveSession}
+        chat={activityChat}
+        onShowAll={() => setActivityChat(null)}
         onOpenChat={(id) => { setChatId(id); setActivity(false); }}
         onClose={() => setActivity(false)}
       />
@@ -485,6 +520,7 @@ export const AiPanel = ({ sessionId, serverUuid, serverName, connected, active, 
       </div>
       {activityView}
       {settingsView}
+      {rowMenu.node}
     </div>
   );
 };

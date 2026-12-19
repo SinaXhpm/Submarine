@@ -9,9 +9,9 @@ import { effortChoices, effortLabel } from "./AiSettings";
 import { FullAccessBanner } from "./LevelPicker";
 import { ServerBar, ServerPicker, CONVERT_NOTE, type ChatServer } from "./ServerBar";
 import {
-  ai, consentNeeded, consentNote, errText, undoChangedQuestion, CONTEXT_WARN, AI_CHATS_DELETED_EVENT, AI_LEVEL_EVENT,
-  type AiChatsDeletedDetail, type AiEvent, type AiLevelDetail, type Answer, type CallRecord, type ChatItem, type ChatSettings, type ChatView, type ContextUse, type Level, type LevelInfo,
-  type ModelInfo, type ProviderView, type Usage,
+  ai, consentNeeded, consentNote, errText, undoChangedQuestion, CONTEXT_WARN, AI_CHAT_CHANGED_EVENT, AI_CHATS_DELETED_EVENT, AI_LEVEL_EVENT,
+  type AiChatChangedDetail, type AiChatsDeletedDetail, type AiEvent, type AiLevelDetail, type Answer, type CallRecord, type ChatItem, type ChatSettings, type ChatView, type ContextUse, type Level, type LevelInfo,
+  type Limits, type ModelInfo, type ProviderView, type Usage,
 } from "../../util/aiApi";
 import { feedOf, type AiFeed } from "../../util/aiEvents";
 import { useAiServers, sessionsOf, connectServer } from "../../util/aiServers";
@@ -45,6 +45,29 @@ interface Live {
 const fresh = (model: string): Live => ({ runId: null, segs: [], calls: {}, cards: {}, model, notices: [], usage: null, context: null });
 
 const fmt = (n: number) => (n >= 10000 ? `${Math.round(n / 1000)}k` : n.toLocaleString());
+
+/** A wait in seconds, as a provider's reset header gives it. */
+const after = (s: number) => {
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  return m < 60 ? `${m}m ${s % 60}s` : `${Math.floor(m / 60)}h ${m % 60}m`;
+};
+
+/** What the provider's headers said was left of its own limits at the last
+ *  request. Nothing shows for a provider that sends no such headers. */
+const LimitsNote = ({ limits }: { limits: Limits }) => {
+  const parts: string[] = [];
+  const of = (left: number, cap: number | null) => `${fmt(left)}${cap ? ` of ${fmt(cap)}` : ""}`;
+  if (limits.tokens !== null) parts.push(`${of(limits.tokens, limits.tokens_limit)} tokens`);
+  if (limits.requests !== null) parts.push(`${of(limits.requests, limits.requests_limit)} requests`);
+  if (!parts.length) return null;
+  return (
+    <span className="text-[11px] text-zinc-500 shrink-0" title="What the provider said was left of its own limits when it answered last. The figure is for your key, not for this chat.">
+      provider left {parts.join(" · ")}
+      {limits.reset ? ` · full again in ${after(limits.reset)}` : ""}
+    </span>
+  );
+};
 
 /** How much of a reply a report quotes, in code points: the feedback form
  *  takes 4,000 (MESSAGE_MAX), and the person's own words need room. */
@@ -357,6 +380,10 @@ export const ChatPanel = ({
     return () => { alive.current = false; };
   }, []);
   const [live, setLive] = useState<Live | null>(null);
+  // What the provider's headers last said is left of its own limits. It
+  // outlives the run (`live` ends with it) so the drawer keeps showing it,
+  // and it isn't saved: it is a figure for the key, not for the chat.
+  const [limits, setLimits] = useState<Limits | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [text, setText] = useState("");
   // Messages written while the assistant answers, sent one at a time.
@@ -421,6 +448,8 @@ export const ChatPanel = ({
   useEffect(() => {
     setView(null);
     setLive(null);
+    // Another chat can be on another provider: its limits are its own.
+    setLimits(null);
     setText("");
     setQueue([]);
     stick.current = true;
@@ -440,6 +469,16 @@ export const ChatPanel = ({
     window.addEventListener(AI_CHATS_DELETED_EVENT, onGone);
     return () => window.removeEventListener(AI_CHATS_DELETED_EVENT, onGone);
   }, [chatId]);
+
+  // Renamed, or given a folder, from a list's row menu: the chat shows it
+  // here too, title and all.
+  useEffect(() => {
+    const onChanged = (e: Event) => {
+      if ((e as CustomEvent<AiChatChangedDetail>).detail?.chatId === chatId) void load();
+    };
+    window.addEventListener(AI_CHAT_CHANGED_EVENT, onChanged);
+    return () => window.removeEventListener(AI_CHAT_CHANGED_EVENT, onChanged);
+  }, [chatId, load]);
 
   // Queued messages hold the view too: between two answers nothing runs.
   const busyHere = !!live || continuing || queue.length > 0;
@@ -602,6 +641,7 @@ export const ChatPanel = ({
       runFeed.current?.emit(e, chatId);
     }
     setLive((cur) => reduce(cur ?? fresh(""), e));
+    if (e.type === "limits") setLimits(e.limits);
     if (e.type === "run_finished") {
       // A failed run marks its message ("No answer: …"), which the reload
       // shows; the error isn't repeated in a box of its own.
@@ -837,6 +877,8 @@ export const ChatPanel = ({
   const pickProvider = (id: number) => {
     const p = providers.find((x) => x.id === id);
     if (!p) return;
+    // The limits on screen are the old provider's.
+    setLimits(null);
     // A provider saved without a model keeps the chat's: it can be changed next.
     void change({ provider_id: id, model: p.model || settings?.model || "", effort: p.defaults.effort, max_tokens: p.defaults.max_tokens, show_reasoning: p.defaults.show_reasoning, fallback: p.defaults.fallback });
   };
@@ -1191,6 +1233,7 @@ export const ChatPanel = ({
                   {totals.input + totals.output > 0 && <>in {fmt(totals.input)}{totals.cached > 0 && ` (${fmt(totals.cached)} cached)`} · out {fmt(totals.output)}</>}
                   {totals.cost !== null && <> · ${totals.cost.toFixed(4)}</>}
                 </span>
+                {limits && <LimitsNote limits={limits} />}
                 <button type="button" aria-label="Close options" onClick={() => setDrawer(false)} className="h-10 sm:h-7 px-2 rounded-lg text-[11px] text-zinc-400 border border-white/10 hover:bg-white/5 flex items-center gap-1 shrink-0">
                   <ChevronUp size={12} /> Close
                 </button>
@@ -1533,6 +1576,41 @@ const Failed = ({ failed }: { failed: NonNullable<ChatItem["failed"]> }) => (
 /** A small icon button under a message: as tall as a finger on a phone. */
 const msgIcon = "h-10 w-10 -my-3 sm:h-auto sm:w-auto sm:my-0 sm:p-1 flex items-center justify-center rounded hover:bg-white/5 hover:text-zinc-300";
 
+/** The numbers behind one answer, folded away until asked for: which model
+ *  wrote it, what it used, what it cost and why it ended. Only what the
+ *  provider reported shows; providers that send no usage show none. */
+const AnswerDetails = ({ item }: { item: ChatItem }) => {
+  const u = item.usage;
+  const rows: [string, string][] = [];
+  if (item.model) rows.push(["Model", item.model]);
+  if (item.answered_by) rows.push(["Answered by", item.answered_by]);
+  if (u) {
+    rows.push(["Input tokens", u.input.toLocaleString()]);
+    if (u.cache_read > 0) rows.push(["Read from the provider's cache", u.cache_read.toLocaleString()]);
+    if (u.cache_write > 0) rows.push(["Written to the provider's cache", u.cache_write.toLocaleString()]);
+    rows.push(["Output tokens", u.output.toLocaleString()]);
+    if (typeof u.cost === "number") rows.push(["Cost, as the provider counts it", `$${u.cost.toFixed(4)}`]);
+  }
+  if (item.stop === "cut_off") rows.push(["Ended", "at the output limit"]);
+  else if (item.stop === "context_full") rows.push(["Ended", "with the model's context full"]);
+  if (!rows.length) return null;
+  return (
+    <details className="group/det -mt-0.5">
+      <summary className="cursor-pointer select-none list-none inline-flex items-center gap-1 h-10 sm:h-auto text-[10.5px] text-zinc-600 hover:text-zinc-400">
+        <ChevronDown size={10} className="transition-transform group-open/det:rotate-0 -rotate-90" /> Details
+      </summary>
+      <dl className="mt-1 mb-1 grid grid-cols-[auto_auto] justify-start gap-x-3 gap-y-0.5 text-[10.5px] text-zinc-500">
+        {rows.map(([k, v]) => (
+          <div key={k} className="contents">
+            <dt className="text-zinc-600">{k}</dt>
+            <dd className="font-mono text-zinc-400" dir="ltr">{v}</dd>
+          </div>
+        ))}
+      </dl>
+    </details>
+  );
+};
+
 const Item = ({ item, onOpenLink, onInsert, onReport, undoFor, nameOf, undone }: {
   item: ChatItem;
   onOpenLink: (url: string) => void;
@@ -1587,6 +1665,7 @@ const Item = ({ item, onOpenLink, onInsert, onReport, undoFor, nameOf, undone }:
           </button>
         </span>
       </div>
+      <AnswerDetails item={item} />
     </div>
   );
 };

@@ -341,6 +341,8 @@ pub async fn facts(hub: &Hub, connection: u64, access: &str, stop: watch::Receiv
             None => return unrun(hub, &grant, record, "stopped", STOPPED).await,
             Some(Answer::Deny { note }) => return unrun(hub, &grant, record, "denied", &denied(note)).await,
             Some(Answer::Allow { .. }) | Some(Answer::Edit { .. }) => record.how = Some("approved".into()),
+            // An agent's card never asks a question: only the assistant's does.
+            Some(Answer::Reply { .. }) => return unrun(hub, &grant, record, "failed", act::NOT_A_QUESTION).await,
         }
         // The user may have taken a while: is the grant still there?
         if let Err(why) = hub.grant(connection, access) {
@@ -449,6 +451,7 @@ pub async fn run(hub: &Hub, connection: u64, access: &str, command: String, time
                     record.command = Some(ran.clone());
                     "edited"
                 }
+                Some(Answer::Reply { .. }) => return unrun(hub, &grant, record, "failed", act::NOT_A_QUESTION).await,
             };
             // The user may have taken a while to answer: the grant again.
             if let Err(why) = hub.grant(connection, access) {
@@ -662,6 +665,7 @@ pub async fn file(hub: &Hub, connection: u64, access: &str, tool: FileTool, stop
                 Some(Answer::Allow { .. }) => {}
                 // Only a command can be changed on its card.
                 Some(Answer::Edit { .. }) => return unrun(hub, &grant, record, "failed", "only a command can be changed").await,
+                Some(Answer::Reply { .. }) => return unrun(hub, &grant, record, "failed", act::NOT_A_QUESTION).await,
             }
             // The user may have taken a while to answer: the grant again.
             if let Err(why) = hub.grant(connection, access) {
