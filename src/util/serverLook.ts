@@ -28,6 +28,12 @@ export const avatarStyle = (color?: string | null): CSSProperties => {
   const lift = (v: number) => `calc(${v} + (var(--lift-to) - ${v}) * 0.35)`;
   return { background: `rgba(${r}, ${g}, ${b}, 0.16)`, borderColor: `rgba(${r}, ${g}, ${b}, 0.4)`, color: `rgb(${lift(r)}, ${lift(g)}, ${lift(b)})` };
 };
+// The same colour for a glyph standing on its own, with no avatar around it
+// (the Library's folder rows and chips): nothing when it has none, so the
+// glyph keeps the colour of the text it sits in.
+export const glyphStyle = (color?: string | null): CSSProperties | undefined =>
+  (hexRgb(color) ? { color: avatarStyle(color).color } : undefined);
+
 // The server's own colour as a solid line (the open tab's top edge); the accent without one.
 export const accentOf = (color?: string | null): string => (hexRgb(color) ? (color as string).trim() : "rgb(var(--primary))");
 

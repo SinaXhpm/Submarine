@@ -19,7 +19,8 @@ import { StartFolderFields } from "./StartFolderFields";
 import { DEFAULT_SERIAL, type SerialSettings } from "../util/serialSettings";
 import { DEFAULT_VNC_OPTIONS, normalizeVncOptions, type VncOptions } from "../util/vncOptions";
 import { IS_ANDROID, IS_IOS, IS_MAC, IS_MOBILE, IS_WINDOWS } from "../util/platform";
-import { TAG_COLOURS, customTagColour, pickerValue } from "../util/tagColours";
+import { LookFields } from "./LookPicker";
+import { PROTOCOL_ICON, protocolOf } from "../util/serverLook";
 import { USUAL_PORTS, isFtp, type FtpProtocol, type ServerProtocol } from "../util/serverProtocol";
 import { startupChoice, startupFields, type StartupChoice } from "../util/startupChoice";
 import { t, tn, tx, useT } from "../i18n";
@@ -867,46 +868,14 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
               )}
             </div>
 
-            <div className="space-y-1.5">
-              <label className="text-[11px] font-bold text-zinc-400 ml-1">{t("Tag colour")}</label>
-              <div className="flex items-center gap-2 flex-wrap">
-                {TAG_COLOURS.map((p) => {
-                  const selected = (newNode.color ?? null) === p.value;
-                  return (
-                    <button
-                      key={p.name}
-                      type="button"
-                      title={t(p.name)}
-                      aria-label={t(p.name)}
-                      aria-pressed={selected}
-                      onClick={() => setNewNode({ ...newNode, color: p.value })}
-                      className={`w-6 h-6 rounded-full ${p.value ? "" : "bg-zinc-500"} ring-2 ring-transparent hover:ring-white/30 transition-all ${selected ? "ring-white" : ""}`}
-                      style={p.value ? { background: p.value } : undefined}
-                    />
-                  );
-                })}
-                {/* Any other colour: the system's colour picker, as a swatch of its own
-                    (it shows the colour once one is chosen). */}
-                {(() => {
-                  const custom = customTagColour(newNode.color);
-                  return (
-                    <label
-                      title={t("Another colour…")}
-                      className={`relative w-6 h-6 rounded-full cursor-pointer ring-2 ring-transparent hover:ring-white/30 transition-all ${custom ? "ring-white" : ""}`}
-                      style={{ background: custom ?? "conic-gradient(#ef4444, #eab308, #22c55e, #06b6d4, #3b82f6, #a855f7, #ef4444)" }}
-                    >
-                      <input
-                        type="color"
-                        aria-label={t("Another colour")}
-                        value={pickerValue(newNode.color ?? null)}
-                        onChange={(e) => setNewNode({ ...newNode, color: e.target.value })}
-                        className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
-                      />
-                    </label>
-                  );
-                })()}
-              </div>
-            </div>
+            {/* Its colour and glyph where it is listed (components/LookPicker). */}
+            <LookFields
+              color={newNode.color ?? null}
+              icon={newNode.icon ?? null}
+              fallback={PROTOCOL_ICON[protocolOf(newNode)]}
+              onColor={(color) => setNewNode({ ...newNode, color })}
+              onIcon={(icon) => setNewNode({ ...newNode, icon })}
+            />
 
             {isSerial ? (() => {
               const s: SerialSettings = newNode.serial || DEFAULT_SERIAL;
