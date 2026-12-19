@@ -45,12 +45,12 @@
   },
   "home": {
     "title": "Submarine – 無料のSSH・SFTP・FTPクライアント（RDP・VNC対応）",
-    "description": "Windows・Mac・Linux・Android用の無料オープンソースSSH・SFTP・FTPクライアント。RDP・VNC・Telnet対応。データは暗号化され、AIアシスタントも任意で使えます。",
+    "description": "Windows・Mac・Linux・Android・iPhone・iPad用の無料オープンソースSSH・SFTP・FTPクライアント。RDP・VNC・Telnet対応。データは暗号化され、AIアシスタントも任意で使えます。",
     "hero": {
       "pillTag": "0.5",
       "pill": "リモートデスクトップ、FTP、AIアシスタント",
       "title": "すべてのサーバーを、<em>暗号化された1つのアプリ</em>に",
-      "lede": "Submarineは、Windows、macOS、Linux、Androidで使えるSSH・SFTP・FTP・RDP・VNC・Telnetクライアントです。サーバー、パスワード、鍵はデバイス上で暗号化され、デバイス間で同期されるのは、あなたが望んだ場合だけです。",
+      "lede": "Submarineは、Windows、macOS、Linux、Android、iPhone、iPadで使えるSSH・SFTP・FTP・RDP・VNC・Telnetクライアントです。サーバー、パスワード、鍵はデバイス上で暗号化され、デバイス間で同期されるのは、あなたが望んだ場合だけです。",
       "download": "ダウンロード",
       "security": "データを守るしくみ",
       "trust": [
@@ -409,7 +409,7 @@
           "detail": "Android 7.0以降 · .apk"
         }
       ],
-      "betaNote": "「ダウンロード」ボタンを押すと、<a href=\"{releasesUrl}\">GitHub</a>の最新リリースが開きます。iPhone、iPad、Mac向けには、Submarineを<a href=\"https://testflight.apple.com/join/TmefAPrY\">TestFlight</a>でも配布しています。",
+      "betaNote": "「ダウンロード」ボタンを押すと、<a href=\"{releasesUrl}\">GitHub</a>の最新リリースが開きます。iPhone、iPad、Mac向けには、Submarineを<a href=\"{appStoreUrl}\">App Store</a>でも配布しています。",
       "verifyTitle": "ダウンロードしたファイルの確認",
       "verify": [
         "バージョン0.5以降、各リリースには、すべてのダウンロードファイルのチェックサムを記載したSHA256SUMSファイルが含まれます。",
@@ -460,7 +460,7 @@
         },
         {
           "q": "どのOSで使えますか？",
-          "a": "Windows 10と11、macOS（M1以降のApple Silicon、バージョン0.5からはIntel Macにも対応）、Linux（.deb、.rpm、Arch、AppImage）、Android 7.0以降です。iPhoneとiPad（iOS 15以降）向けには、<a href=\"https://testflight.apple.com/join/TmefAPrY\">TestFlight</a>でベータ版を配布しています。"
+          "a": "Windows 10と11、macOS（M1以降のApple Silicon、バージョン0.5からはIntel Macにも対応）、Linux（.deb、.rpm、Arch、AppImage）、Android 7.0以降です。iPhoneとiPad（iOS 15以降）向けには、Submarineを<a href=\"{appStoreUrl}\">App Store</a>で配布しています。Mac版もApp Storeにあります。"
         },
         {
           "q": "アプリはどの言語に対応していますか？",

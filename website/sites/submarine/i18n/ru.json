@@ -45,12 +45,12 @@
   },
   "home": {
     "title": "Submarine — бесплатный клиент SSH, SFTP и FTP с RDP и VNC",
-    "description": "Бесплатный клиент SSH, SFTP, FTP, RDP, VNC и Telnet с открытым кодом для Windows, macOS, Linux и Android. Шифрование и необязательный ИИ-помощник.",
+    "description": "Бесплатный клиент SSH, SFTP, FTP, RDP, VNC и Telnet с открытым кодом для Windows, macOS, Linux, Android, iPhone и iPad. Шифрование и необязательный ИИ-помощник.",
     "hero": {
       "pillTag": "0.5",
       "pill": "Удалённые рабочие столы, FTP и ИИ-помощник",
       "title": "Все ваши серверы в <em>одном зашифрованном приложении</em>",
-      "lede": "Submarine — клиент SSH, SFTP, FTP, RDP, VNC и Telnet для Windows, macOS, Linux и Android. Ваши серверы, пароли и ключи шифруются на вашем устройстве и синхронизируются между вашими устройствами, только если вы этого хотите.",
+      "lede": "Submarine — клиент SSH, SFTP, FTP, RDP, VNC и Telnet для Windows, macOS, Linux, Android, iPhone и iPad. Ваши серверы, пароли и ключи шифруются на вашем устройстве и синхронизируются между вашими устройствами, только если вы этого хотите.",
       "download": "Скачать",
       "security": "Как защищены ваши данные",
       "trust": [
@@ -409,7 +409,7 @@
           "detail": "Android 7.0 и новее · .apk"
         }
       ],
-      "betaNote": "Кнопки «Скачать» открывают последний выпуск на <a href=\"{releasesUrl}\">GitHub</a>. Для iPhone, iPad и Mac Submarine также доступен в <a href=\"https://testflight.apple.com/join/TmefAPrY\">TestFlight</a>.",
+      "betaNote": "Кнопки «Скачать» открывают последний выпуск на <a href=\"{releasesUrl}\">GitHub</a>. Для iPhone, iPad и Mac Submarine также доступен в <a href=\"{appStoreUrl}\">App Store</a>.",
       "verifyTitle": "Проверьте скачанный файл",
       "verify": [
         "Начиная с версии 0.5, в каждом релизе есть файл SHA256SUMS с контрольной суммой каждого скачиваемого файла.",
@@ -460,7 +460,7 @@
         },
         {
           "q": "На каких системах работает приложение?",
-          "a": "Windows 10 и 11, macOS на Apple Silicon (M1 и новее) и, начиная с версии 0.5, на Mac с Intel, Linux (.deb, .rpm, Arch, AppImage) и Android 7.0 или новее. Для iPhone и iPad (iOS 15 или новее) есть бета-версия в <a href=\"https://testflight.apple.com/join/TmefAPrY\">TestFlight</a>."
+          "a": "Windows 10 и 11, macOS на Apple Silicon (M1 и новее) и, начиная с версии 0.5, на Mac с Intel, Linux (.deb, .rpm, Arch, AppImage) и Android 7.0 или новее. Для iPhone и iPad (iOS 15 или новее) Submarine есть в <a href=\"{appStoreUrl}\">App Store</a>, там же есть версия для Mac."
         },
         {
           "q": "На каких языках доступно приложение?",

@@ -45,12 +45,12 @@
   },
   "home": {
     "title": "Submarine – ücretsiz SSH, SFTP, FTP, RDP ve VNC istemcisi",
-    "description": "Ücretsiz ve açık kaynaklı SSH, SFTP, FTP, RDP, VNC ve Telnet istemcisi. Windows, macOS, Linux ve Android için. Şifreli; yapay zekâ asistanı isteğe bağlı.",
+    "description": "Ücretsiz ve açık kaynaklı SSH, SFTP, FTP, RDP, VNC ve Telnet istemcisi. Windows, macOS, Linux, Android, iPhone ve iPad için. Şifreli; yapay zekâ asistanı isteğe bağlı.",
     "hero": {
       "pillTag": "0.5",
       "pill": "Uzak masaüstleri, FTP ve yapay zekâ asistanı",
       "title": "Tüm sunucularınız <em>tek bir şifreli uygulamada</em>",
-      "lede": "Submarine; Windows, macOS, Linux ve Android için bir SSH, SFTP, FTP, RDP, VNC ve Telnet istemcisidir. Sunucularınız, parolalarınız ve anahtarlarınız cihazınızda şifrelenir ve yalnızca siz isterseniz cihazlarınız arasında eşitlenir.",
+      "lede": "Submarine; Windows, macOS, Linux, Android, iPhone ve iPad için bir SSH, SFTP, FTP, RDP, VNC ve Telnet istemcisidir. Sunucularınız, parolalarınız ve anahtarlarınız cihazınızda şifrelenir ve yalnızca siz isterseniz cihazlarınız arasında eşitlenir.",
       "download": "İndir",
       "security": "Verileriniz nasıl korunuyor",
       "trust": [
@@ -409,7 +409,7 @@
           "detail": "Android 7.0 ve üzeri · .apk"
         }
       ],
-      "betaNote": "İndir düğmeleri, <a href=\"{releasesUrl}\">GitHub</a>'daki en son sürümü açar. iPhone, iPad ve Mac için Submarine ayrıca <a href=\"https://testflight.apple.com/join/TmefAPrY\">TestFlight</a>'ta sunulur.",
+      "betaNote": "İndir düğmeleri, <a href=\"{releasesUrl}\">GitHub</a>'daki en son sürümü açar. iPhone, iPad ve Mac için Submarine ayrıca <a href=\"{appStoreUrl}\">App Store</a>'da sunulur.",
       "verifyTitle": "İndirdiğiniz dosyayı doğrulayın",
       "verify": [
         "0.5 sürümünden itibaren her sürümde, indirilebilen her dosyanın sağlama toplamını içeren bir SHA256SUMS dosyası bulunur.",
@@ -460,7 +460,7 @@
         },
         {
           "q": "Hangi sistemlerde çalışıyor?",
-          "a": "Windows 10 ve 11, Apple Silicon (M1 ve sonrası) üzerinde ve 0.5 sürümünden itibaren Intel Mac'lerde macOS, Linux (.deb, .rpm, Arch, AppImage) ve Android 7.0 veya üzeri. iPhone ve iPad (iOS 15 veya üzeri) için <a href=\"https://testflight.apple.com/join/TmefAPrY\">TestFlight</a>'ta bir beta sürümü var."
+          "a": "Windows 10 ve 11, Apple Silicon (M1 ve sonrası) üzerinde ve 0.5 sürümünden itibaren Intel Mac'lerde macOS, Linux (.deb, .rpm, Arch, AppImage) ve Android 7.0 veya üzeri. iPhone ve iPad (iOS 15 veya üzeri) için Submarine <a href=\"{appStoreUrl}\">App Store</a>'da; Mac sürümü de orada."
         },
         {
           "q": "Uygulama hangi dillerde kullanılabiliyor?",

@@ -45,12 +45,12 @@
   },
   "home": {
     "title": "Submarine – client SSH, SFTP et FTP gratuit avec RDP et VNC",
-    "description": "Client SSH, SFTP et FTP gratuit et open source avec RDP, VNC et Telnet, sur Windows, macOS, Linux et Android. Chiffré, avec un assistant IA facultatif.",
+    "description": "Client SSH, SFTP et FTP gratuit et open source avec RDP, VNC et Telnet, sur Windows, macOS, Linux, Android, iPhone et iPad. Chiffré, avec un assistant IA facultatif.",
     "hero": {
       "pillTag": "0.5",
       "pill": "Bureaux à distance, FTP et un assistant IA",
       "title": "Tous vos serveurs dans <em>une seule application chiffrée</em>",
-      "lede": "Submarine est un client SSH, SFTP, FTP, RDP, VNC et Telnet pour Windows, macOS, Linux et Android. Vos serveurs, mots de passe et clés sont chiffrés sur votre appareil, et ne sont synchronisés entre vos appareils que si vous le souhaitez.",
+      "lede": "Submarine est un client SSH, SFTP, FTP, RDP, VNC et Telnet pour Windows, macOS, Linux, Android, iPhone et iPad. Vos serveurs, mots de passe et clés sont chiffrés sur votre appareil, et ne sont synchronisés entre vos appareils que si vous le souhaitez.",
       "download": "Télécharger",
       "security": "Comment vos données sont protégées",
       "trust": [
@@ -409,7 +409,7 @@
           "detail": "Android 7.0 ou version ultérieure · .apk"
         }
       ],
-      "betaNote": "Les boutons Télécharger ouvrent la dernière version sur <a href=\"{releasesUrl}\">GitHub</a>. Pour iPhone, iPad et Mac, Submarine est aussi proposé sur <a href=\"https://testflight.apple.com/join/TmefAPrY\">TestFlight</a>.",
+      "betaNote": "Les boutons Télécharger ouvrent la dernière version sur <a href=\"{releasesUrl}\">GitHub</a>. Pour iPhone, iPad et Mac, Submarine est aussi proposé sur l’<a href=\"{appStoreUrl}\">App Store</a>.",
       "verifyTitle": "Vérifiez votre téléchargement",
       "verify": [
         "À partir de la version 0.5, chaque version publiée comporte un fichier SHA256SUMS avec la somme de contrôle de chaque téléchargement.",
@@ -460,7 +460,7 @@
         },
         {
           "q": "Sur quels systèmes fonctionne-t-il ?",
-          "a": "Windows 10 et 11, macOS sur Apple Silicon (M1 ou plus récent) et, à partir de la version 0.5, sur les Mac Intel, Linux (.deb, .rpm, Arch, AppImage) et Android 7.0 ou version ultérieure. Pour iPhone et iPad (iOS 15 ou version ultérieure), une bêta est proposée sur <a href=\"https://testflight.apple.com/join/TmefAPrY\">TestFlight</a>."
+          "a": "Windows 10 et 11, macOS sur Apple Silicon (M1 ou plus récent) et, à partir de la version 0.5, sur les Mac Intel, Linux (.deb, .rpm, Arch, AppImage) et Android 7.0 ou version ultérieure. Pour iPhone et iPad (iOS 15 ou version ultérieure), Submarine est sur l’<a href=\"{appStoreUrl}\">App Store</a>, qui propose aussi la version Mac."
         },
         {
           "q": "En quelles langues l’application est-elle disponible ?",
