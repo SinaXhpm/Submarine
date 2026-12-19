@@ -675,49 +675,107 @@ impl Serve {
         }
     }
 
-    /// The answer to the server's request for one of the files: its length,
-    /// or a part of it.
-    pub fn answer(&mut self, req: &FileContentsRequest) -> FileContentsResponse<'static> {
-        let fail = FileContentsResponse::new_error(req.stream_id);
+    /// What the server's request for one of the files comes to: its length,
+    /// or a part of it. The reading itself is a [`Job`], to be run away from
+    /// the session loop; only a request that can't be served at all is
+    /// answered here and now.
+    pub fn answer(&mut self, req: &FileContentsRequest) -> Answer {
+        let fail = Answer::Now(FileContentsResponse::new_error(req.stream_id));
         let files = req.data_id.and_then(|id| self.locked.get(&id)).or(self.offered.as_ref());
         let Some(local) = files.and_then(|f| usize::try_from(req.index).ok().and_then(|i| f.get(i))) else { return fail };
         if local.dir {
             return fail;
         }
-        let path = local.path.clone();
-        if req.flags.contains(FileContentsFlags::SIZE) {
-            return match std::fs::metadata(&path) {
-                Ok(meta) => FileContentsResponse::new_size_response(req.stream_id, meta.len()),
-                Err(_) => fail,
-            };
-        }
-        if req.requested_size == 0 || req.requested_size > MAX_SERVE_CHUNK {
+        let size = req.flags.contains(FileContentsFlags::SIZE);
+        if !size && (req.requested_size == 0 || req.requested_size > MAX_SERVE_CHUNK) {
             return fail;
         }
-        match self.read(path, req.position, req.requested_size) {
-            Ok(data) => FileContentsResponse::new_data_response(req.stream_id, data),
-            Err(_) => fail,
-        }
+        Answer::Job(Job {
+            stream_id: req.stream_id,
+            path: local.path.clone(),
+            part: (!size).then_some((req.position, req.requested_size)),
+            // The file open from the part before goes with the job and comes
+            // back with it, so the next part costs no second open.
+            open: self.reading.take(),
+        })
     }
 
-    /// Up to `len` bytes of `path` from `at`. The file stays open for the
-    /// next part, until its end is read.
-    fn read(&mut self, path: PathBuf, at: u64, len: u32) -> std::io::Result<Vec<u8>> {
-        let (path, mut file) = match self.reading.take() {
-            Some((open, file, _)) if open == path => (open, file),
-            _ => {
-                let file = File::open(&path)?;
-                (path, file)
-            }
-        };
-        file.seek(SeekFrom::Start(at))?;
-        let mut data = Vec::with_capacity(len as usize);
-        (&mut file).take(u64::from(len)).read_to_end(&mut data)?;
-        if data.len() == len as usize {
-            self.reading = Some((path, file, Instant::now()));
+    /// The answer of a job that has run, with the file it kept open back in
+    /// hand.
+    pub fn served(&mut self, served: Served) -> FileContentsResponse<'static> {
+        if let Some(open) = served.open {
+            self.reading = Some(open);
         }
-        Ok(data)
+        served.answer
     }
+}
+
+/// The file read last, kept open for its next part, and when it was read.
+type Open = (PathBuf, File, Instant);
+
+/// What to do about the server's request for one of this device's files.
+pub enum Answer {
+    /// Send this, and nothing more to do.
+    Now(FileContentsResponse<'static>),
+    /// Run this away from the session loop, then [`Serve::served`].
+    Job(Job),
+}
+
+/// One read of a file of this device's for the server. Reading blocks, and on
+/// a slow disk (a network share, a disk that has to spin up) it blocked the
+/// session loop with it: the picture, the keyboard, even Close waited on the
+/// file. So a job is handed to a thread of its own instead.
+pub struct Job {
+    stream_id: u32,
+    path: PathBuf,
+    /// `None` asks how long the file is; `Some((at, len))` for that part of it.
+    part: Option<(u64, u32)>,
+    open: Option<Open>,
+}
+
+/// A [`Job`] that has run.
+pub struct Served {
+    answer: FileContentsResponse<'static>,
+    open: Option<Open>,
+}
+
+impl Job {
+    /// Opens, seeks and reads, so this belongs on a blocking thread.
+    pub fn run(self) -> Served {
+        let Job { stream_id, path, part, open } = self;
+        let Some((at, len)) = part else {
+            let answer = match std::fs::metadata(&path) {
+                Ok(meta) => FileContentsResponse::new_size_response(stream_id, meta.len()),
+                Err(_) => FileContentsResponse::new_error(stream_id),
+            };
+            return Served { answer, open };
+        };
+        match read_part(&path, at, len, open) {
+            Ok((data, open)) => Served { answer: FileContentsResponse::new_data_response(stream_id, data), open },
+            Err(_) => Served { answer: FileContentsResponse::new_error(stream_id), open: None },
+        }
+    }
+}
+
+impl Served {
+    /// The answer, for a session that has no [`Serve`] left to hand it to.
+    pub fn answer(self) -> FileContentsResponse<'static> {
+        self.answer
+    }
+}
+
+/// Up to `len` bytes of `path` from `at`. The file stays open for the next
+/// part, until its end is read.
+fn read_part(path: &Path, at: u64, len: u32, open: Option<Open>) -> std::io::Result<(Vec<u8>, Option<Open>)> {
+    let mut file = match open {
+        Some((had, file, _)) if had == path => file,
+        _ => File::open(path)?,
+    };
+    file.seek(SeekFrom::Start(at))?;
+    let mut data = Vec::with_capacity(len as usize);
+    (&mut file).take(u64::from(len)).read_to_end(&mut data)?;
+    let keep = (data.len() == len as usize).then(|| (path.to_path_buf(), file, Instant::now()));
+    Ok((data, keep))
 }
 
 /// A set of the server's files brought here.
@@ -1024,6 +1082,15 @@ mod tests {
         FileContentsRequest { stream_id, index, flags, position, requested_size, data_id }
     }
 
+    /// The whole answer: what the session loop does over two turns of the
+    /// loop, in one go here.
+    fn served(serve: &mut Serve, req: &FileContentsRequest) -> FileContentsResponse<'static> {
+        match serve.answer(req) {
+            Answer::Now(response) => response,
+            Answer::Job(job) => serve.served(job.run()),
+        }
+    }
+
     #[test]
     fn the_server_reads_only_what_it_was_offered() {
         let dir = test_dir("serve");
@@ -1032,28 +1099,58 @@ mod tests {
         std::fs::write(dir.join("b"), b"bee").unwrap();
         let mut serve = Serve::default();
         let size = request(1, 0, FileContentsFlags::SIZE, 0, 8, None);
-        assert!(serve.answer(&size).is_error(), "nothing offered yet");
+        assert!(served(&mut serve, &size).is_error(), "nothing offered yet");
         serve.offer(Arc::new(vec![Local { path: dir.clone(), dir: true }, Local { path: dir.join("a"), dir: false }]));
-        assert!(serve.answer(&size).is_error(), "a folder has no contents");
+        assert!(served(&mut serve, &size).is_error(), "a folder has no contents");
         let size = request(2, 1, FileContentsFlags::SIZE, 0, 8, None);
-        assert_eq!(serve.answer(&size).data_as_size().unwrap(), 10);
+        assert_eq!(served(&mut serve, &size).data_as_size().unwrap(), 10);
         let part = request(3, 1, FileContentsFlags::RANGE, 4, 3, None);
-        assert_eq!(serve.answer(&part).data(), b"456");
+        assert_eq!(served(&mut serve, &part).data(), b"456");
+        assert!(serve.reading.is_some(), "open for the next part");
         let end = request(4, 1, FileContentsFlags::RANGE, 8, 100, None);
-        assert_eq!(serve.answer(&end).data(), b"89", "the end of the file");
-        assert!(serve.answer(&request(5, 2, FileContentsFlags::RANGE, 0, 1, None)).is_error(), "past the list");
-        assert!(serve.answer(&request(6, -1, FileContentsFlags::RANGE, 0, 1, None)).is_error());
-        assert!(serve.answer(&request(7, 1, FileContentsFlags::RANGE, 0, MAX_SERVE_CHUNK + 1, None)).is_error());
-        assert!(serve.answer(&request(8, 1, FileContentsFlags::RANGE, 0, 0, None)).is_error());
+        assert_eq!(served(&mut serve, &end).data(), b"89", "the end of the file");
+        assert!(serve.reading.is_none(), "let go at the end of the file");
+        assert!(served(&mut serve, &request(5, 2, FileContentsFlags::RANGE, 0, 1, None)).is_error(), "past the list");
+        assert!(served(&mut serve, &request(6, -1, FileContentsFlags::RANGE, 0, 1, None)).is_error());
+        assert!(served(&mut serve, &request(7, 1, FileContentsFlags::RANGE, 0, MAX_SERVE_CHUNK + 1, None)).is_error());
+        assert!(served(&mut serve, &request(8, 1, FileContentsFlags::RANGE, 0, 0, None)).is_error());
         // Locked, then something else pasted: the lock still reads the old list.
         serve.lock(9);
         serve.offer(Arc::new(vec![Local { path: dir.join("b"), dir: false }]));
-        assert_eq!(serve.answer(&request(10, 1, FileContentsFlags::RANGE, 0, 2, Some(9))).data(), b"01");
-        assert_eq!(serve.answer(&request(11, 0, FileContentsFlags::RANGE, 0, 3, None)).data(), b"bee");
+        assert_eq!(served(&mut serve, &request(10, 1, FileContentsFlags::RANGE, 0, 2, Some(9))).data(), b"01");
+        assert_eq!(served(&mut serve, &request(11, 0, FileContentsFlags::RANGE, 0, 3, None)).data(), b"bee");
         serve.withdraw();
-        assert!(serve.answer(&request(12, 0, FileContentsFlags::RANGE, 0, 3, None)).is_error(), "text pasted since");
+        assert!(served(&mut serve, &request(12, 0, FileContentsFlags::RANGE, 0, 3, None)).is_error(), "text pasted since");
         serve.unlock(9);
-        assert!(serve.answer(&request(13, 1, FileContentsFlags::RANGE, 0, 2, Some(9))).is_error());
+        assert!(served(&mut serve, &request(13, 1, FileContentsFlags::RANGE, 0, 2, Some(9))).is_error());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_read_of_a_file_runs_away_from_the_session_loop() {
+        let dir = test_dir("job");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a"), b"0123456789").unwrap();
+        let mut serve = Serve::default();
+        serve.offer(Arc::new(vec![Local { path: dir.join("a"), dir: false }]));
+        // Nothing is read while the loop holds the answer: the job carries the
+        // file with it, and the loop only sends what comes back.
+        let Answer::Job(first) = serve.answer(&request(1, 0, FileContentsFlags::RANGE, 0, 4, None)) else {
+            panic!("a file is read off the loop");
+        };
+        let Answer::Job(second) = serve.answer(&request(2, 0, FileContentsFlags::RANGE, 4, 4, None)) else {
+            panic!("a file is read off the loop");
+        };
+        assert!(serve.reading.is_none(), "both jobs are out");
+        assert_eq!(serve.served(first.run()).data(), b"0123");
+        assert!(serve.reading.is_some(), "the file came back open");
+        assert_eq!(serve.served(second.run()).data(), b"4567");
+        // A request that can't be served at all needs no job.
+        serve.withdraw();
+        let Answer::Now(no) = serve.answer(&request(3, 0, FileContentsFlags::RANGE, 0, 4, None)) else {
+            panic!("nothing to read");
+        };
+        assert!(no.is_error());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
