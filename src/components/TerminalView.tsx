@@ -1603,7 +1603,7 @@ const TerminalView = ({
     term.textarea?.addEventListener("compositionupdate", onCompositionUpdate);
     term.textarea?.addEventListener("compositionend", onCompositionEnd);
 
-    // Android (#314): a keyboard app that types a key without a composition
+    // Android: a keyboard app that types a key without a composition
     // (Gboard committing a key at once, keys that come in a fast burst) sends a
     // keydown with keyCode 229, then the key as an input event. xterm answers
     // that keydown by comparing its field's text before and after a zero-delay
