@@ -51,8 +51,12 @@ pub async fn run_pump(
         watcher.close();
         let _ = ended_tx.send(code);
     });
-    // Keys: written by a thread of their own, in order.
-    let (key_tx, mut key_rx) = mpsc::channel::<Vec<u8>>(64);
+    // Keys: written by a thread of their own, in order. The queue has no
+    // limit: the pipe to the console blocks while a program there doesn't
+    // read what it's given, and waiting for it here would stop the output
+    // below — which is what lets that program read on — so keys would have to
+    // be dropped instead, and typing would go missing without a word.
+    let (key_tx, mut key_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     std::thread::spawn(move || {
         while let Some(keys) = key_rx.blocking_recv() {
             if writer.write_all(&keys).and_then(|_| writer.flush()).is_err() {
@@ -97,7 +101,7 @@ pub async fn run_pump(
             cmd = rx.recv() => match cmd {
                 Some(TerminalCommand::Data(keys)) => {
                     page.keys(&keys);
-                    let _ = key_tx.try_send(keys);
+                    let _ = key_tx.send(keys);
                     continue;
                 }
                 // The tab closed its terminal.
