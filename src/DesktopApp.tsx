@@ -26,6 +26,7 @@ import { useSlideOverFocus } from "./ui/slideOverFocus";
 import { RenameInput } from "./ui/renameInput";
 import { forgetServerBookmarks } from "./util/sftpBookmarks";
 import { forgetStartFolderHere, readStartFolderHere, writeStartFolderHere } from "./util/startFolders";
+import { forgetSerialPortHere, readSerialPortHere, writeSerialPortHere } from "./util/serialPortHere";
 import { SHOW_RECENT_KEY, forgetAllRecent, readPinned, readRecent, readShowRecent, withPin, withRecent, writePinned, writeRecent, type RecentServer } from "./util/recentServers";
 import { SHOW_THIS_PC_KEY, listLocalShells, localShellLabel, readShowThisPc, type LocalShell } from "./util/localShells";
 import { useIsNarrow } from "./hooks/useViewport";
@@ -508,6 +509,8 @@ function DesktopApp() {
     // on this computer, this device's own (util/startFolders).
     startDir: "" as string,
     startDirHere: "" as string,
+    // A serial port's name on this computer (#479), this device's own.
+    serialPortHere: "" as string,
     color: null as string | null,
     // Free-form per-node description / runbook text. Lives on the server row
     // in the encrypted vault. Empty string by default — the textarea in the
@@ -1175,6 +1178,7 @@ function DesktopApp() {
       forgetServerLogChoice(s.uuid);
       forgetVncOptions(s.uuid);
       forgetStartFolderHere(s.uuid);
+      forgetSerialPortHere(s.uuid);
     }
   };
 
@@ -1776,6 +1780,7 @@ function DesktopApp() {
       mirrors: parseObjectList(server.mirrors).map(normalizeMirror),
       startDir: server.start_dir || "",
       startDirHere: readStartFolderHere(server.uuid),
+      serialPortHere: readSerialPortHere(server.uuid),
       color: server.color ?? null,
       notes: server.notes || "",
       runOnConnect: server.run_on_connect || "",
@@ -4392,6 +4397,15 @@ function DesktopApp() {
                 if (uuid) writeStartFolderHere(uuid, newNode.startDirHere || "");
               } catch (e) {
                 addLog(`SAVE_START_FOLDER_FAILED: ${e}`, "error");
+              }
+            }
+            // A serial port's name on this computer (#479): this device's own; none for anything else.
+            if (!IS_MOBILE) {
+              try {
+                const uuid = (await invoke<any[]>("get_servers")).find((s) => s.id === savedId)?.uuid;
+                if (uuid) writeSerialPortHere(uuid, isSerial ? newNode.serialPortHere || "" : "");
+              } catch (e) {
+                addLog(`SAVE_SERIAL_PORT_FAILED: ${e}`, "error");
               }
             }
             // An SSH or telnet server's session log: the same, this device's own.

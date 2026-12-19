@@ -9,7 +9,10 @@
 //! end. The port is read and written by two threads, bridged into the same
 //! kind of byte stream a telnet connection is, so the tab's terminal runs on
 //! `telnet::run_pump` with `telnet::Kind::Serial`: what comes in goes to the
-//! terminal as it is, and what is typed goes out as it is.
+//! terminal as it is, and what is typed goes out as it is, but for Enter
+//! (CR, LF or both) and a local echo when the settings ask (#479, `typed`).
+//! The port's name may be this computer's own (the tab passes it), else the
+//! node's host.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -40,8 +43,20 @@ pub enum Flow {
     Hardware,
 }
 
+/// What the Enter key sends (#479): CR (what a terminal sends, the default),
+/// LF, or both.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Enter {
+    #[default]
+    Cr,
+    Lf,
+    Crlf,
+}
+
 /// A port's line settings. The usual console setting is the default:
-/// 9600 baud, 8 data bits, no parity, 1 stop bit, no flow control (9600 8N1).
+/// 9600 baud, 8 data bits, no parity, 1 stop bit, no flow control (9600 8N1),
+/// Enter as CR, no local echo (the device echoes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
@@ -50,12 +65,56 @@ pub struct Settings {
     pub parity: Parity,
     pub stop_bits: u8,
     pub flow: Flow,
+    /// Show what is typed, for a device that doesn't send it back (#479).
+    pub local_echo: bool,
+    pub enter: Enter,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { baud: DEFAULT_BAUD, data_bits: 8, parity: Parity::None, stop_bits: 1, flow: Flow::None }
+        Self { baud: DEFAULT_BAUD, data_bits: 8, parity: Parity::None, stop_bits: 1, flow: Flow::None, local_echo: false, enter: Enter::Cr }
     }
+}
+
+/// How typed keys go to a port (#479): Enter as the settings say, and a copy
+/// to the terminal when the device doesn't echo.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Typing {
+    pub local_echo: bool,
+    pub enter: Enter,
+}
+
+/// The terminal's keys as they go out, and what is shown here for them
+/// (empty without local echo). Enter (CR from the terminal) becomes what the
+/// settings say. Shown: text, a new line for Enter, a rub-out for Backspace;
+/// not a key's escape sequence (an arrow, F1), which the device answers.
+pub fn typed(keys: &[u8], t: Typing) -> (Vec<u8>, Vec<u8>) {
+    let enter: &[u8] = match t.enter {
+        Enter::Cr => b"\r",
+        Enter::Lf => b"\n",
+        Enter::Crlf => b"\r\n",
+    };
+    let mut out = Vec::with_capacity(keys.len() + 1);
+    for &b in keys {
+        if b == b'\r' {
+            out.extend_from_slice(enter);
+        } else {
+            out.push(b);
+        }
+    }
+    let mut echo = Vec::new();
+    if t.local_echo && keys.first() != Some(&0x1b) {
+        for &b in keys {
+            match b {
+                b'\r' => echo.extend_from_slice(b"\r\n"),
+                0x7f | 0x08 => echo.extend_from_slice(b"\x08 \x08"),
+                b'\t' => echo.push(b),
+                b if b >= 0x20 => echo.push(b),
+                _ => {}
+            }
+        }
+    }
+    (out, echo)
 }
 
 impl Settings {
@@ -84,7 +143,18 @@ impl Settings {
                 Some("hardware") => Flow::Hardware,
                 _ => d.flow,
             },
+            local_echo: value.get("localEcho").and_then(Value::as_bool).unwrap_or(d.local_echo),
+            enter: match text("enter").as_deref() {
+                Some("lf") => Enter::Lf,
+                Some("crlf") => Enter::Crlf,
+                _ => d.enter,
+            },
         }
+    }
+
+    /// How typed keys go to the port.
+    pub fn typing(&self) -> Typing {
+        Typing { local_echo: self.local_echo, enter: self.enter }
     }
 
     /// As the `serial` column keeps it.
@@ -469,12 +539,36 @@ mod tests {
 
     #[test]
     fn settings_round_trip() {
-        let s = Settings { baud: 115_200, data_bits: 7, parity: Parity::Even, stop_bits: 2, flow: Flow::Hardware };
+        let s = Settings { baud: 115_200, data_bits: 7, parity: Parity::Even, stop_bits: 2, flow: Flow::Hardware, ..Settings::default() };
         assert_eq!(Settings::parse(Some(&s.to_json())), s);
         assert_eq!(s.summary(), "115200 7E2 RTS/CTS");
         let x = Settings { flow: Flow::Software, parity: Parity::Odd, ..Settings::default() };
         assert_eq!(x.summary(), "9600 8O1 XON/XOFF");
-        assert_eq!(s.to_json(), r#"{"baud":115200,"dataBits":7,"parity":"even","stopBits":2,"flow":"hardware"}"#);
+        assert_eq!(s.to_json(), r#"{"baud":115200,"dataBits":7,"parity":"even","stopBits":2,"flow":"hardware","localEcho":false,"enter":"cr"}"#);
+        // #479: local echo and Enter go with them; settings saved before them read as before.
+        let e = Settings { local_echo: true, enter: Enter::Crlf, ..s };
+        assert_eq!(Settings::parse(Some(&e.to_json())), e);
+        assert_eq!(Settings::parse(Some(r#"{"baud":115200,"dataBits":7,"parity":"even","stopBits":2,"flow":"hardware"}"#)), s);
+        assert_eq!(Settings::parse(Some(r#"{"enter":"LF","localEcho":"yes"}"#)), Settings { enter: Enter::Lf, ..Settings::default() });
+    }
+
+    #[test]
+    fn typed_keys_go_out_with_the_chosen_enter_and_echo_when_asked() {
+        let t = |local_echo, enter| Typing { local_echo, enter };
+        // As before: what is typed goes out as it is, nothing is shown here.
+        assert_eq!(typed(b"ls\r", t(false, Enter::Cr)), (b"ls\r".to_vec(), Vec::new()));
+        assert_eq!(typed(b"ls\r", t(false, Enter::Lf)).0, b"ls\n");
+        assert_eq!(typed(b"ls\r", t(false, Enter::Crlf)).0, b"ls\r\n");
+        assert_eq!(typed(b"a\rb\r", t(false, Enter::Crlf)).0, b"a\r\nb\r\n", "a paste of several lines");
+        // Echo: the text, a new line for Enter, a rub-out for Backspace (both kinds).
+        assert_eq!(typed(b"ab\r", t(true, Enter::Lf)), (b"ab\n".to_vec(), b"ab\r\n".to_vec()));
+        assert_eq!(typed(b"\x7f", t(true, Enter::Cr)).1, b"\x08 \x08");
+        assert_eq!(typed(b"\x08", t(true, Enter::Cr)).1, b"\x08 \x08");
+        assert_eq!(typed("é\t".as_bytes(), t(true, Enter::Cr)).1, "é\t".as_bytes(), "UTF-8 and Tab");
+        // A key's escape sequence and other controls go out, but aren't shown.
+        assert_eq!(typed(b"\x1b[A", t(true, Enter::Cr)), (b"\x1b[A".to_vec(), Vec::new()));
+        assert_eq!(typed(b"\x03", t(true, Enter::Cr)), (b"\x03".to_vec(), Vec::new()));
+        assert_eq!(Settings { local_echo: true, enter: Enter::Lf, ..Settings::default() }.typing(), t(true, Enter::Lf));
     }
 
     #[test]

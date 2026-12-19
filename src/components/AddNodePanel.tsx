@@ -911,6 +911,8 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
               return (
                 <div className="space-y-4">
                   <SerialPortField open={isOpen} port={newNode.host || ""} onPort={(host) => setNewNode({ ...newNode, host })} />
+                  {/* This computer's own name for it (#479), kept on this device only. */}
+                  {!IS_MOBILE && <SerialPortField here open={isOpen} port={newNode.serialPortHere || ""} onPort={(serialPortHere) => setNewNode({ ...newNode, serialPortHere })} />}
                   <SerialLineFields s={s} set={(patch) => setNewNode({ ...newNode, serial: { ...s, ...patch } })} />
                 </div>
               );
