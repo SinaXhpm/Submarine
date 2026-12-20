@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
-import { ChevronRight, Download, Edit2, Folder, FolderMinus, GripVertical, Pencil, Lock, MoreVertical, Server, TerminalSquare, Trash2, Upload, X } from "lucide-react";
+import { ChevronRight, Download, Edit2, Folder, FolderMinus, GripVertical, Palette, Pencil, Lock, MoreVertical, Server, TerminalSquare, Trash2, Upload, X } from "lucide-react";
 import { useBackdropClose } from "../ui/backdrop";
 import { useConfirm, useFocusTrap, useTextPrompt } from "../ui/confirm";
 import { useShowMore } from "../hooks/useShowMore";
@@ -11,6 +11,10 @@ import { describeScope, parseCommandScope } from "../util/commandScope";
 import { splitTags, tagsProblem } from "../util/commandTags";
 import { NO_FOLDER, commandFolders, folderKey, folderParts, inFolder, movedTags, parentPath, renamedTags, type CommandFolder } from "../util/commandFolders";
 import { CommandFileError, MAX_FILE_COMMANDS, commandsToCsv, commandsToJson, decodeText, newCommands, readCommands, type CommandFormat } from "../util/commandFiles";
+import { folderLook, moveFolderLooks, setFolderLook, useFolderLooks } from "../util/commandFolderLooks";
+import { nodeIcon } from "../util/nodeIcons";
+import { glyphStyle } from "../util/serverLook";
+import { LookPopover } from "./LookPicker";
 import { IS_MOBILE } from "../util/platform";
 
 // The Library page's commands (#456): their folders, which are their tags
@@ -60,6 +64,7 @@ const Card = memo(function Card({ command, scope, lifted, onGrab, onEdit, onDele
   onDelete: (command: LibraryCommand) => void;
 }) {
   const t = useT();
+  const looks = useFolderLooks();
   return (
     <div data-library-command={command.id} className={`bg-shade-16161a border border-white/5 rounded-2xl p-4 flex flex-col group relative overflow-hidden shadow-inner h-[150px] transition-opacity ${lifted ? "opacity-40" : ""}`}>
       <div className="flex justify-between items-start mb-2">
@@ -82,11 +87,15 @@ const Card = memo(function Card({ command, scope, lifted, onGrab, onEdit, onDele
       </div>
       {command.tags && (
         <div className="mt-2 flex flex-wrap gap-1">
-          {splitTags(command.tags).map((tag) => (
-            <span key={tag} className="inline-flex items-center gap-1 h-4 px-1.5 max-w-full rounded-full bg-white/5 border border-white/10 text-[9px] font-semibold text-zinc-400">
-              <Folder size={8} className="shrink-0" /> <span className="truncate">{tag}</span>
-            </span>
-          ))}
+          {splitTags(command.tags).map((tag) => {
+            const look = folderLook(looks, folderKey(tag));
+            const Glyph = nodeIcon(look.icon) ?? Folder;
+            return (
+              <span key={tag} className="inline-flex items-center gap-1 h-4 px-1.5 max-w-full rounded-full bg-white/5 border border-white/10 text-[9px] font-semibold text-zinc-400">
+                <Glyph size={8} className="shrink-0" style={glyphStyle(look.color)} /> <span className="truncate">{tag}</span>
+              </span>
+            );
+          })}
         </div>
       )}
       {scope && (
@@ -101,6 +110,7 @@ const Card = memo(function Card({ command, scope, lifted, onGrab, onEdit, onDele
 
 export function LibraryCommands({ commands, search, folder, onFolder, unfolded, onUnfolded, servers, serverFolders, onEdit, onDelete, onChanged }: Props) {
   const t = useT();
+  const looks = useFolderLooks();
   const confirm = useConfirm();
   const textPrompt = useTextPrompt();
   // The same two functions for the cards at every draw of the page, which
@@ -166,6 +176,7 @@ export function LibraryCommands({ commands, search, folder, onFolder, unfolded, 
     });
     const path = typed === null ? "" : folderParts(typed).join("/");
     if (!path || path === f.path || !(await changeFolder(f, path))) return;
+    moveFolderLooks(f.key, path);
     if (here && (here === f.key || here.startsWith(`${f.key}/`))) onFolder(folderKey(path) + here.slice(f.key.length));
   };
   const remove = async (f: CommandFolder) => {
@@ -175,7 +186,12 @@ export function LibraryCommands({ commands, search, folder, onFolder, unfolded, 
       message: tn(f.count, "Its {count} command stays in the Library.", "Its {count} commands stay in the Library."),
       okLabel: t("Remove folder"),
     });
-    if (ok && (await changeFolder(f, up)) && here && (here === f.key || here.startsWith(`${f.key}/`))) onFolder(up ? folderKey(up) : null);
+    if (!ok || !(await changeFolder(f, up))) return;
+    // Its own look goes with it; a folder that was inside it keeps its look
+    // where it lands (under the folder above, or at the top level).
+    setFolderLook(f.key, {});
+    moveFolderLooks(f.key, up);
+    if (here && (here === f.key || here.startsWith(`${f.key}/`))) onFolder(up ? folderKey(up) : null);
   };
   const toggle = (key: string) => {
     const next = new Set(unfolded);
@@ -184,6 +200,23 @@ export function LibraryCommands({ commands, search, folder, onFolder, unfolded, 
   };
 
   const [menu, setMenu] = useState<{ folder: CommandFolder; x: number; y: number; from: HTMLElement } | null>(null);
+  // The colour-and-icon panel, opened from a folder's menu and put where the
+  // menu was (components/LookPicker). Named apart from a row's own look.
+  const [lookPanel, setLookPanel] = useState<{ folder: CommandFolder; x: number; y: number } | null>(null);
+  const chooseLook = (f: CommandFolder) => {
+    const at = menu && menu.folder.key === f.key ? menu : null;
+    // The panel is wider and taller than the menu: keep it in the window.
+    setLookPanel({
+      folder: f,
+      x: Math.max(8, Math.min(at ? at.x : 16, window.innerWidth - 288)),
+      y: Math.max(8, Math.min(at ? at.y : 72, window.innerHeight - 272)),
+    });
+  };
+  // A folder gone (its last command left it, here or on another device)
+  // takes its panel with it.
+  useEffect(() => {
+    if (lookPanel && !tree.byKey.has(lookPanel.folder.key)) setLookPanel(null);
+  }, [tree, lookPanel]);
   const menuRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     if (!menu) return;
@@ -325,6 +358,9 @@ export function LibraryCommands({ commands, search, folder, onFolder, unfolded, 
   const row = (key: string | null, name: string, count: number, depth: number, f?: CommandFolder) => {
     const at = here === key;
     const isOpen = !!f && unfolded.has(f.key);
+    // The folder's own colour and glyph, kept on this device (commandFolderLooks).
+    const look = f ? folderLook(looks, f.key) : {};
+    const RowGlyph = nodeIcon(look.icon) ?? Folder;
     return (
       <li key={key === null ? "all" : `in ${key}`}>
         <div
@@ -353,7 +389,7 @@ export function LibraryCommands({ commands, search, folder, onFolder, unfolded, 
             onClick={() => open(key)}
             className="flex-1 min-w-0 h-full flex items-center gap-2 text-left text-[12.5px] font-medium outline-none focus-visible:underline"
           >
-            {key === null ? <TerminalSquare size={13} className="shrink-0 opacity-70" /> : <Folder size={13} className={`shrink-0 ${key === NO_FOLDER ? "opacity-40" : "opacity-70"}`} />}
+            {key === null ? <TerminalSquare size={13} className="shrink-0 opacity-70" /> : <RowGlyph size={13} className={`shrink-0 ${key === NO_FOLDER ? "opacity-40" : "opacity-70"}`} style={glyphStyle(look.color)} />}
             <span className="truncate" title={f?.path}>{name}</span>
             <span className="ml-auto pl-1 text-[10.5px] tabular-nums text-zinc-500">{count}</span>
           </button>
@@ -395,7 +431,11 @@ export function LibraryCommands({ commands, search, folder, onFolder, unfolded, 
         <div className="flex items-center gap-2 min-w-0">
           {hasFolders && compact ? (
             <button type="button" aria-expanded={pickerOpen} onClick={() => setPickerOpen((v) => !v)} className={`${TOOL_BUTTON} flex-1 min-w-0 shrink`}>
-              <Folder size={13} className="shrink-0" />
+              {(() => {
+                const look = here ? folderLook(looks, here) : {};
+                const Glyph = nodeIcon(look.icon) ?? Folder;
+                return <Glyph size={13} className="shrink-0" style={glyphStyle(look.color)} />;
+              })()}
               <span className="truncate">{hereName}</span>
               <span className="text-[10.5px] text-zinc-500">{inHere.length}</span>
               <ChevronRight size={13} className={`ml-auto shrink-0 transition-transform ${pickerOpen ? "rotate-90" : ""}`} />
@@ -465,6 +505,7 @@ export function LibraryCommands({ commands, search, folder, onFolder, unfolded, 
         <div ref={menuRef} role="menu" aria-label={t("Actions for {name}", { name: menu.folder.path })} style={{ top: menu.y, left: menu.x }} className="fixed z-[9998] w-44 bg-shade-0c0c0e border border-white/10 rounded-lg shadow-2xl p-1 text-[12px] text-zinc-200">
           {([
             [Pencil, t("Rename…"), rename],
+            [Palette, t("Colour and icon…"), chooseLook],
             [FolderMinus, t("Remove folder"), remove],
           ] as const).map(([Icon, label, run]) => (
             <button key={label} type="button" role="menuitem" onClick={() => { setMenu(null); void run(menu.folder); }} className="w-full flex items-center gap-2 h-10 sm:h-8 px-2 rounded hover:bg-white/10 focus:bg-white/10 outline-none text-left">
@@ -473,6 +514,19 @@ export function LibraryCommands({ commands, search, folder, onFolder, unfolded, 
           ))}
         </div>,
         document.body,
+      )}
+      {lookPanel && (
+        <LookPopover
+          key={lookPanel.folder.key}
+          name={lookPanel.folder.path}
+          at={lookPanel}
+          color={folderLook(looks, lookPanel.folder.key).color ?? null}
+          icon={folderLook(looks, lookPanel.folder.key).icon ?? null}
+          fallback={Folder}
+          onColor={(color) => setFolderLook(lookPanel.folder.key, { ...folderLook(looks, lookPanel.folder.key), color })}
+          onIcon={(icon) => setFolderLook(lookPanel.folder.key, { ...folderLook(looks, lookPanel.folder.key), icon })}
+          onClose={() => setLookPanel(null)}
+        />
       )}
       {exporting && (
         <ExportDialog

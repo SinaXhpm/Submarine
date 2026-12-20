@@ -7,6 +7,9 @@ import { writeToTerminal } from "../util/pasteText";
 import SecretTextarea from "./SecretTextarea";
 import { splitTags, tagsProblem } from "../util/commandTags";
 import { commandFolders, inFolder } from "../util/commandFolders";
+import { folderLook, useFolderLooks } from "../util/commandFolderLooks";
+import { nodeIcon } from "../util/nodeIcons";
+import { glyphStyle } from "../util/serverLook";
 import { useShowMore } from "../hooks/useShowMore";
 import { serverRowChanged } from "../util/serverJson";
 import { useT } from "../i18n";
@@ -60,6 +63,7 @@ const cutOnCard = (button: HTMLElement) => {
 export const CmdsPanel = ({ activeTab, onClose, headerActions, serverId, serverName, sessionId, connected = false }: { activeTab: string; onClose: () => void; headerActions?: React.ReactNode; serverId?: number; serverName?: string; sessionId?: string; connected?: boolean }) => {
   const t = useT();
   const confirm = useConfirm();
+  const looks = useFolderLooks();
   const [tab, setTab] = useState<Tab>("commands");
   const [commands, setCommands] = useState<CommandItem[]>([]);
   const [notes, setNotes] = useState<NoteItem[]>([]);
@@ -723,6 +727,9 @@ export const CmdsPanel = ({ activeTab, onClose, headerActions, serverId, serverN
               )}
               {[...chain, ...inside].map((f, i) => {
                 const open = i < chain.length;
+                // The folder's own colour and glyph, as the Library page shows them.
+                const look = folderLook(looks, f.key);
+                const Glyph = nodeIcon(look.icon) ?? Folder;
                 return (
                   <button
                     key={f.key}
@@ -732,7 +739,7 @@ export const CmdsPanel = ({ activeTab, onClose, headerActions, serverId, serverN
                     onClick={() => setFolder(f !== here ? f.key : chain[chain.length - 2]?.key ?? null)}
                     className={`shrink-0 h-6 px-2.5 rounded-full border text-[10px] font-bold transition-all flex items-center gap-1 ${open ? "bg-primary/15 text-primary border-primary/40" : "bg-white/5 border-white/10 text-zinc-400 hover:text-white"}`}
                   >
-                    <Folder size={10} /> {f.name} <span className="font-medium opacity-60">{f.count}</span>
+                    <Glyph size={10} style={open ? undefined : glyphStyle(look.color)} /> {f.name} <span className="font-medium opacity-60">{f.count}</span>
                   </button>
                 );
               })}
