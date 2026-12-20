@@ -387,10 +387,14 @@ function DesktopApp() {
   }, [sessions, tabOrder]);
   // A closed tab leaves the order: opened again, it goes at the end, and the
   // next profile, whose tabs are numbered the same way, doesn't get its places.
+  // A tab in a window of its own stays: it is away, not closed, and it takes
+  // its place again when it is handed back. The lock empties both, so no place
+  // is carried into the next profile.
   useEffect(() => {
     const open = new Set(sessions.map((s) => s.id));
+    for (const d of Object.values(detached)) open.add(d.session.id);
     setTabOrder((prev) => (prev.every((id) => open.has(id)) ? prev : prev.filter((id) => open.has(id))));
-  }, [sessions]);
+  }, [sessions, detached]);
   // The tab being dragged along the strip, once it has moved.
   const [draggingTab, setDraggingTab] = useState<string | null>(null);
   // The + after the tabs: its menu opens under it.
@@ -2077,6 +2081,10 @@ function DesktopApp() {
           [label]: { label, session: sess, status: sessionStatuses[sid] ?? "connecting", prompt: promptSessions.has(sid) },
         }));
       }
+      // The strip as it stands now, so the tab finds its place again when it
+      // is handed back: until a tab has been dragged there is no order to
+      // keep, and the tab would land at the end.
+      setTabOrder((prev) => (prev.includes(sid) ? prev : orderedSessions.map((s) => s.id)));
       setSessions((prev) => prev.filter((s) => s.id !== sid));
       setSessionStatuses((prev) => { const { [sid]: _, ...rest } = prev; return rest; });
       broadcast.removeSession(sid);
@@ -2314,7 +2322,17 @@ function DesktopApp() {
       const at = others.filter((el) => { const r = el.getBoundingClientRect(); return r.left + r.width / 2 < e.clientX; }).length;
       const next = others.map((el) => el.dataset.tabId as string);
       next.splice(at, 0, d.id);
-      if (next.join("\n") !== now.join("\n")) setTabOrder(next);
+      if (next.join("\n") === now.join("\n")) return;
+      // A tab in a window of its own is on no strip: it keeps the place it
+      // had, counted from the front, or a drag here while it is away would
+      // send it to the end when it is handed back.
+      setTabOrder((prev) => {
+        const out = [...next];
+        for (const id of prev.filter((i) => !out.includes(i))) {
+          out.splice(Math.min(prev.indexOf(id), out.length), 0, id);
+        }
+        return out;
+      });
     };
     // `dropped`: let go (not cancelled); off the bar, the tab moves out.
     const finish = (dropped: boolean) => {
