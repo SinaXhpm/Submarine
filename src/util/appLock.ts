@@ -39,17 +39,21 @@ let lock: Lock = {
   covered: false, closeAsked: 0,
 };
 const listeners = new Set<() => void>();
+const subscribe = (f: () => void) => { listeners.add(f); return () => { listeners.delete(f); }; };
 const update = (next: Partial<Lock>) => {
   lock = { ...lock, ...next };
   if (!lock.locked) lock.closeAsked = 0;
   listeners.forEach((f) => f());
 };
 
-export const useAppLock = (): Lock =>
-  useSyncExternalStore((f) => { listeners.add(f); return () => listeners.delete(f); }, () => lock);
+export const useAppLock = (): Lock => useSyncExternalStore(subscribe, () => lock);
 
 /** The lock screen is up. */
 export const appLocked = (): boolean => lock.locked;
+
+/** The same, for a component that needs no more: it isn't drawn again when
+ *  something else changes. */
+export const useAppLocked = (): boolean => useSyncExternalStore(subscribe, appLocked);
 
 /** The window was asked to close with sessions open: the lock screen says so. */
 export const closeAskedWhileLocked = (sessions: number) => update({ closeAsked: sessions });
