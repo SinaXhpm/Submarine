@@ -239,11 +239,24 @@ impl Pool {
     }
 }
 
+/// What the server said about it, with a path it echoed back dropped. In
+/// "550 /srv/permission-notes/x: Operation failed" the word is in the name,
+/// not in the answer, and the whole line read as "permission denied". Only a
+/// path at the front goes: some servers put theirs at the end ("Permission
+/// denied: /srv/x") and an answer can hold a colon of its own.
+fn reason_of(said: &str) -> &str {
+    match said.split_once(": ") {
+        Some((head, rest)) if head.contains('/') || head.contains('\\') => rest,
+        _ => said,
+    }
+}
+
 /// An SFTP status from what the server said.
 fn to_status(e: &ftp::Error) -> StatusReply {
     match e {
         ftp::Error::Refused(r) => {
-            let t = r.said().to_ascii_lowercase();
+            let said = r.said();
+            let t = reason_of(&said).to_ascii_lowercase();
             let code = match r.code {
                 450 | 550 => {
                     // "Not a folder" is "no such file", as OpenSSH answers it: a
@@ -313,6 +326,19 @@ fn split(path: &str) -> (String, String) {
         Some((dir, name)) => (dir.to_string(), name.to_string()),
         None => ("/".to_string(), path.to_string()),
     }
+}
+
+/// Takes out of a path cache what `path` having changed makes untrue: the
+/// path itself, whatever was below it (a folder renamed or removed), and its
+/// folder, whose own time and size go with what is in it. What sits next to
+/// it didn't change and is kept: in an upload of many files, clearing the
+/// whole cache meant a listing per file.
+fn forget(cache: &mut HashMap<String, Cached>, path: &str) {
+    cache.remove(path);
+    let below = format!("{}/", path.trim_end_matches('/'));
+    cache.retain(|k, _| !k.starts_with(&below));
+    let (dir, _) = split(path);
+    cache.remove(&dir);
 }
 
 fn child(dir: &str, name: &str) -> String {
@@ -556,13 +582,15 @@ impl FtpSftp {
         })
     }
 
-    /// A connection for a transfer: the pool's, else (a server that allows
-    /// only so many) the handler's own.
+    /// A connection for a transfer: the pool's, else the handler's own. A
+    /// server that allows only so many says so (`Ok(None)`); another just
+    /// refuses the second connection, and the one in hand does the transfer
+    /// either way. Only with none in hand does the refusal end it.
     async fn transfer_conn(&mut self) -> Result<Pooled, StatusReply> {
         match self.pool.take().await {
             Ok(Some(c)) => Ok(c),
             Ok(None) => self.main.take().ok_or_else(|| failure(BUSY)),
-            Err(e) => Err(to_status(&e)),
+            Err(e) => self.main.take().ok_or_else(|| to_status(&e)),
         }
     }
 
@@ -576,8 +604,8 @@ impl FtpSftp {
         Ok(h)
     }
 
-    fn changed(&mut self) {
-        self.cache.clear();
+    fn changed(&mut self, path: &str) {
+        forget(&mut self.cache, path);
     }
 
     fn path(&self, p: &str) -> Result<String, StatusReply> {
@@ -676,7 +704,7 @@ impl FtpSftp {
         if attrs.uid.is_some() || attrs.gid.is_some() {
             return Err(unsupported("FTP can't change who owns a file"));
         }
-        self.changed();
+        self.changed(path);
         if let Some(m) = attrs.permissions {
             once!(self, c => c.chmod(path, m))?;
         }
@@ -721,20 +749,24 @@ impl russh_sftp::server::Handler for FtpSftp {
     async fn open(&mut self, id: u32, filename: String, pflags: OpenFlags, _attrs: FileAttributes) -> Result<Handle, StatusReply> {
         let path = self.path(&filename)?;
         let open = if pflags.intersects(OpenFlags::WRITE | OpenFlags::APPEND) {
-            let existing = self.entry(&path).await.ok();
+            let append = pflags.contains(OpenFlags::APPEND);
+            // A plain replace doesn't ask what is there: STOR writes over it,
+            // and a server answers for itself when the name is a folder's.
+            // Asking was a listing per file in an upload of many.
+            let plain = !append && pflags.contains(OpenFlags::TRUNCATE) && !pflags.contains(OpenFlags::EXCLUDE);
+            let existing = if plain { None } else { self.entry(&path).await.ok() };
             if pflags.contains(OpenFlags::EXCLUDE) && existing.is_some() {
                 return Err(failure("A file with that name is already there"));
             }
             if existing.as_ref().is_some_and(|e| e.kind == Kind::Dir) {
                 return Err(failure("That's a folder"));
             }
-            let append = pflags.contains(OpenFlags::APPEND);
             // FTP writes a whole file from its start (STOR), or adds to its end
             // (APPE); an existing file can't be written into in place.
             if !append && !pflags.contains(OpenFlags::TRUNCATE) && existing.is_some() {
                 return Err(unsupported("FTP can only replace a whole file or add to its end"));
             }
-            self.changed();
+            self.changed(&path);
             let mut conn = self.transfer_conn().await?;
             let command = if append { format!("APPE {path}") } else { format!("STOR {path}") };
             let start = if append { existing.as_ref().and_then(|e| e.size).unwrap_or(0) } else { 0 };
@@ -761,8 +793,8 @@ impl russh_sftp::server::Handler for FtpSftp {
 
     async fn close(&mut self, id: u32, handle: String) -> Result<Status, StatusReply> {
         match self.handles.remove(&handle) {
-            Some(Open::Write { w: Some(mut w), .. }) => {
-                self.changed();
+            Some(Open::Write { w: Some(mut w), path }) => {
+                self.changed(&path);
                 let shut = tokio::time::timeout(IDLE, w.data.shutdown()).await;
                 let Writer { mut conn, data, .. } = w;
                 drop(data);
@@ -861,7 +893,7 @@ impl russh_sftp::server::Handler for FtpSftp {
 
     async fn fstat(&mut self, id: u32, handle: String) -> Result<Attrs, StatusReply> {
         let path = self.handle_path(&handle)?;
-        self.changed();
+        self.changed(&path);
         Ok(Attrs { id, attrs: self.attrs(&path, true).await? })
     }
 
@@ -909,14 +941,14 @@ impl russh_sftp::server::Handler for FtpSftp {
 
     async fn remove(&mut self, id: u32, filename: String) -> Result<Status, StatusReply> {
         let path = self.path(&filename)?;
-        self.changed();
+        self.changed(&path);
         once!(self, c => c.delete(&path))?;
         Ok(ok_status(id))
     }
 
     async fn mkdir(&mut self, id: u32, path: String, attrs: FileAttributes) -> Result<Status, StatusReply> {
         let path = self.path(&path)?;
-        self.changed();
+        self.changed(&path);
         once!(self, c => c.mkdir(&path))?;
         if let Some(m) = attrs.permissions {
             // Where the server takes SITE CHMOD; a folder made is made anyway.
@@ -927,7 +959,7 @@ impl russh_sftp::server::Handler for FtpSftp {
 
     async fn rmdir(&mut self, id: u32, path: String) -> Result<Status, StatusReply> {
         let path = self.path(&path)?;
-        self.changed();
+        self.changed(&path);
         once!(self, c => c.rmdir(&path))?;
         Ok(ok_status(id))
     }
@@ -942,13 +974,15 @@ impl russh_sftp::server::Handler for FtpSftp {
 
     async fn rename(&mut self, id: u32, oldpath: String, newpath: String) -> Result<Status, StatusReply> {
         let (from, to) = (self.path(&oldpath)?, self.path(&newpath)?);
-        self.changed();
         // As SFTP's rename: never over something that is there (most FTP
-        // servers would replace it).
+        // servers would replace it), asked of the server, not the cache.
+        self.changed(&to);
         if self.entry(&to).await.is_ok() {
             return Err(failure("A file with that name is already there"));
         }
-        self.changed();
+        // That look listed the folder, which put the old name back in.
+        self.changed(&from);
+        self.changed(&to);
         once!(self, c => c.rename(&from, &to))?;
         Ok(ok_status(id))
     }
@@ -1074,6 +1108,12 @@ mod tests {
         assert_eq!(to_status(&r(452, "Disk full")).status_code, StatusCode::Failure);
         assert_eq!(to_status(&r(550, "Can't remove directory: Not a directory")).status_code, StatusCode::NoSuchFile);
         assert_eq!(to_status(&r(550, "Directory not empty")).status_code, StatusCode::Failure);
+        // A path the server echoes back isn't the reason: a folder named
+        // "permission-notes" doesn't make a plain failure a refusal.
+        assert_eq!(to_status(&r(550, "/srv/permission-notes/x: Operation failed")).status_code, StatusCode::Failure);
+        // The reason can stand before the path, or hold a colon of its own.
+        assert_eq!(to_status(&r(550, "Permission denied: /srv/x")).status_code, StatusCode::PermissionDenied);
+        assert_eq!(to_status(&r(550, "Rename: no such file")).status_code, StatusCode::NoSuchFile);
         assert!(too_many(&r(421, "Too many connections from this IP")));
         assert!(too_many(&r(530, "Sorry, the maximum number of clients is reached")));
         assert!(!too_many(&r(530, "Login incorrect")));
@@ -1099,6 +1139,25 @@ mod tests {
         gauge.up();
         assert!(!gauge.closed(Duration::from_millis(300)).await);
         assert_eq!(gauge.open(), 1);
+    }
+
+    /// A path that changed is forgotten, with what was below it and its own
+    /// folder; a name that only starts the same stays.
+    #[test]
+    fn what_changed_is_forgotten_and_what_sits_next_to_it_stays() {
+        let file = |name: &str| Cached {
+            at: Instant::now(),
+            entry: Entry { name: name.into(), kind: Kind::File, size: Some(1), mtime: None, mode: None, exact: false },
+        };
+        let paths = ["/srv", "/srv/a", "/srv/a/deep", "/srv/ab", "/srv/b", "/other"];
+        let mut cache: HashMap<String, Cached> = paths.iter().map(|p| ((*p).to_string(), file(p))).collect();
+        forget(&mut cache, "/srv/a");
+        let mut left: Vec<&str> = cache.keys().map(String::as_str).collect();
+        left.sort_unstable();
+        assert_eq!(left, ["/other", "/srv/ab", "/srv/b"]);
+        // A file right under the root: the root itself is its folder.
+        forget(&mut cache, "/other");
+        assert_eq!(cache.keys().count(), 2);
     }
 
     #[test]
