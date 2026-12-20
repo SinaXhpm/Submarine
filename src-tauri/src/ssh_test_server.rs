@@ -81,6 +81,8 @@ pub(crate) struct TestServer {
     pub asks: Arc<AtomicUsize>,
     /// Every `exec` command line, in the order they came.
     pub commands: Arc<std::sync::Mutex<Vec<String>>>,
+    /// Every public key is accepted.
+    accept_any_key: bool,
 }
 
 /// How a request is answered on a channel whose command has ended.
@@ -151,6 +153,11 @@ impl TestServer {
     /// A server that turns every channel open down.
     pub(crate) fn refusing_opens() -> Self {
         Self { refuse_opens: true, ..Self::default() }
+    }
+
+    /// A server whose `publickey` auth accepts every key.
+    pub(crate) fn accepting_any_key() -> Self {
+        Self { accept_any_key: true, ..Self::default() }
     }
 
     /// A server that answers every command with what the client sends on
@@ -251,7 +258,7 @@ impl TestServer {
     }
 
     fn accepts(&self, key: &russh::keys::PublicKey) -> bool {
-        self.accept_key.as_ref().is_some_and(|k| k.key_data() == key.key_data())
+        self.accept_any_key || self.accept_key.as_ref().is_some_and(|k| k.key_data() == key.key_data())
     }
 }
 

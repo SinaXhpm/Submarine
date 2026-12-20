@@ -32,6 +32,7 @@ use russh::keys::agent::client::{AgentClient, AgentStream};
 use russh::keys::agent::AgentIdentity;
 use russh::keys::{Algorithm, HashAlg, PublicKey};
 use russh::{AgentAuthError, MethodKind, MethodSet, Signer};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// How long an agent may take to answer while we look for one (connect and
 /// list its keys). A missing agent fails at once; this only bounds a hung one.
@@ -45,6 +46,11 @@ pub(crate) const AGENT_SIGN_TIMEOUT: Duration = Duration::from_secs(120);
 /// against its `MaxAuthTries` (6 by default), so three leaves room for the
 /// password prompt that may follow (up to three tries).
 pub(crate) const AGENT_MAX_ATTEMPTS: usize = 3;
+
+/// The same for a server set to log in with an ssh-agent's keys. Nothing else
+/// is meant to follow there, so the tries are the keys', but for one: with
+/// three, the fourth key of an agent was never offered, where `ssh` gets to it.
+pub(crate) const AGENT_SERVER_ATTEMPTS: usize = 5;
 
 type AgentConn = AgentClient<Box<dyn AgentStream + Send + Unpin + 'static>>;
 
@@ -87,28 +93,106 @@ pub(crate) struct AgentSession {
     /// Wire blobs of the keys already offered on this connection, by any route
     /// (the node's own key file included), so none is offered twice.
     offered: Vec<Vec<u8>>,
-    /// Agent keys offered so far on this connection.
+    /// Tries used up so far on this connection, and how many there are.
     attempts: usize,
+    budget: usize,
+    /// Keys the agent lists that can't be read here (`list_identities`).
+    pub(crate) unreadable: usize,
+}
+
+/// The keys the agent on `stream` lists, and how many more that can't be read
+/// here (an Ed448 key in Pageant, say). russh gives up on the whole list at
+/// the first of those, or at a comment in an old Windows code page, and the
+/// agent then counted as one that holds no key at all. Each key is read by
+/// russh on its own here.
+async fn list_identities<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S) -> Result<(Vec<AgentIdentity>, usize), russh::keys::Error> {
+    use russh::keys::Error;
+    const REQUEST_IDENTITIES: u8 = 11;
+    const IDENTITIES_ANSWER: u8 = 12;
+    /// As OpenSSH's own client: longer isn't an agent's answer.
+    const MAX_ANSWER: u32 = 256 * 1024;
+    fn text<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
+        let (len, after) = rest.split_first_chunk::<4>()?;
+        let (text, after) = after.split_at_checked(u32::from_be_bytes(*len) as usize)?;
+        *rest = after;
+        Some(text)
+    }
+    stream.write_all(&[0, 0, 0, 1, REQUEST_IDENTITIES]).await?;
+    stream.flush().await?;
+    let len = stream.read_u32().await?;
+    if len == 0 || len > MAX_ANSWER {
+        return Err(Error::AgentProtocolError);
+    }
+    let mut answer = vec![0u8; len as usize];
+    stream.read_exact(&mut answer).await?;
+    let Some((&IDENTITIES_ANSWER, mut rest)) = answer.split_first() else { return Ok((Vec::new(), 0)) };
+    let Some((_count, entries)) = rest.split_first_chunk::<4>() else { return Err(Error::AgentProtocolError) };
+    rest = entries;
+    let (mut found, mut unreadable) = (Vec::new(), 0);
+    while !rest.is_empty() {
+        let (Some(blob), Some(comment)) = (text(&mut rest), text(&mut rest)) else { return Err(Error::AgentProtocolError) };
+        let comment = String::from_utf8_lossy(comment);
+        let mut alone = vec![IDENTITIES_ANSWER, 0, 0, 0, 1];
+        for part in [blob, comment.as_bytes()] {
+            alone.extend((part.len() as u32).to_be_bytes());
+            alone.extend(part);
+        }
+        let said = [&(alone.len() as u32).to_be_bytes()[..], &alone].concat();
+        let canned = tokio::io::join(std::io::Cursor::new(said), tokio::io::sink());
+        match AgentClient::connect(canned).request_identities().await {
+            Ok(one) => found.extend(one),
+            Err(_) => unreadable += 1,
+        }
+    }
+    Ok((found, unreadable))
 }
 
 impl AgentSession {
-    /// Wrap a connected agent and list its keys. `None` if it holds no key or
-    /// doesn't answer in time.
-    async fn new(mut client: AgentConn, source: &'static str) -> Option<Self> {
-        match tokio::time::timeout(AGENT_LOOKUP_TIMEOUT, client.request_identities()).await {
-            Ok(Ok(identities)) if !identities.is_empty() => Some(Self {
-                client,
+    /// Wrap a connected agent and list its keys. `None` if it holds no key
+    /// that can be used here or doesn't answer in time.
+    async fn new(client: AgentConn, source: &'static str) -> Option<Self> {
+        let mut stream = client.into_inner();
+        match tokio::time::timeout(AGENT_LOOKUP_TIMEOUT, list_identities(&mut stream)).await {
+            Ok(Ok((identities, unreadable))) if !identities.is_empty() => Some(Self {
+                client: AgentClient::connect(stream),
                 identities,
                 source,
                 offered: Vec::new(),
                 attempts: 0,
+                budget: AGENT_MAX_ATTEMPTS,
+                unreadable,
             }),
-            _ => None,
+            answer => {
+                let why = match answer {
+                    Ok(Ok((_, 0))) => return None,
+                    // Nobody there: a stream to Pageant opens all the same, and
+                    // ends at the first question.
+                    Ok(Err(russh::keys::Error::IO(e))) if e.kind() == std::io::ErrorKind::UnexpectedEof => return None,
+                    Ok(Ok((_, n))) => format!("lists {n} key(s), none of a kind that can be used here"),
+                    Ok(Err(e)) => format!("couldn't be asked for its keys: {e}"),
+                    Err(_) => "didn't say which keys it holds in time".to_string(),
+                };
+                eprintln!("[ssh-agent] {source} {why}");
+                None
+            }
         }
     }
 
     pub(crate) fn key_count(&self) -> usize {
         self.identities.len()
+    }
+
+    /// This login is meant to be done with the agent's keys (a server set to
+    /// log in with them): more of them may be tried.
+    pub(crate) fn for_an_agent_server(&mut self) {
+        self.budget = AGENT_SERVER_ATTEMPTS;
+    }
+
+    /// Counts `tries` the server turned down before the agent's turn (key
+    /// files from ~/.ssh/config), which its `MaxAuthTries` counts as well. The
+    /// agent keeps one.
+    pub(crate) fn count_tries(&mut self, tries: usize) {
+        self.attempts = (self.attempts + tries).min(self.budget.saturating_sub(1)).max(self.attempts);
     }
 
     /// Record that `key` was offered already (as the node's own key file), so
@@ -330,7 +414,8 @@ pub(crate) enum Offer<'a> {
     /// holds unlocked, so no passphrase has to be asked for, or a security key
     /// whose file can't sign.
     Only(&'a PublicKey),
-    /// The keys not offered yet, within `AGENT_MAX_ATTEMPTS` per connection.
+    /// The keys not offered yet, within the tries there are per connection
+    /// (`AGENT_MAX_ATTEMPTS`, `AGENT_SERVER_ATTEMPTS`).
     Rest,
     /// Like `Rest`, but without security keys: for a login nobody watches
     /// (monitoring), where the touch or PIN such a key waits for never comes.
@@ -349,6 +434,9 @@ pub(crate) enum AgentOutcome {
     /// Keys were offered and none was accepted. The session is untouched, so
     /// other methods can still be tried on it.
     NotAccepted,
+    /// The server would have taken the one key offered (`Offer::Only`), and
+    /// the agent didn't sign with it. The session can go on here too.
+    NotSigned,
     /// No key was left to offer: none matching, all offered already, or the
     /// connection's attempt budget used up.
     NothingToOffer,
@@ -359,10 +447,14 @@ pub(crate) enum AgentOutcome {
 /// accept that key, so a hardware key asks for a PIN or a touch only for the
 /// key that's actually used.
 ///
+/// A key the agent doesn't sign with (a declined confirmation, a stick that
+/// isn't plugged in) isn't the end of the login: the next key is offered, as
+/// `ssh` does, and other methods can follow. Except in a login nobody watches
+/// (`Offer::Unattended`), where the next key would ask again.
+///
 /// An `Err` is FATAL for this session. Once the server has accepted a key,
 /// russh's session task waits for the signature and drops every other message
-/// until it arrives. If the agent then fails to sign (a declined
-/// confirmation, a removed card, a touch never given) or takes longer than
+/// until it arrives or the agent says no. If the agent does neither within
 /// `AGENT_SIGN_TIMEOUT`, no other method can run on that session; the caller
 /// must give up on it.
 pub(crate) async fn offer_keys<H: client::Handler>(
@@ -373,7 +465,9 @@ pub(crate) async fn offer_keys<H: client::Handler>(
     mut log: impl FnMut(String) + Send,
 ) -> Result<AgentOutcome, russh::Error> {
     let only = matches!(which, Offer::Only(_));
-    let (picked, skipped) = pick(&agent.identities, &agent.offered, &which, agent.attempts);
+    let unattended = matches!(which, Offer::Unattended);
+    let mut not_signed = false;
+    let (picked, skipped) = pick(&agent.identities, &agent.offered, &which, agent.budget.saturating_sub(agent.attempts));
     if picked.is_empty() {
         return Ok(AgentOutcome::NothingToOffer);
     }
@@ -443,14 +537,24 @@ pub(crate) async fn offer_keys<H: client::Handler>(
                 return Err(russh::Error::Keys(russh::keys::Error::AgentFailure));
             }
             Ok(Err(AgentAuthError::Send(_))) => return Err(russh::Error::SendError),
+            Ok(Err(AgentAuthError::Key(e))) if unattended => {
+                log(format!("{} would not sign with the {} ({}).", capitalized(agent.source), label, e));
+                return Err(russh::Error::Keys(e));
+            }
             Ok(Err(AgentAuthError::Key(e))) => {
                 log(format!(
-                    "{} would not sign with the {} ({}). This login stops here: unlock the agent, insert the key or approve the request, then connect again.",
+                    "{} would not sign with the {} ({}), so this key is passed over. To use it, unlock the agent, insert the key or approve the request, then connect again.",
                     capitalized(agent.source),
                     label,
                     e
                 ));
-                return Err(russh::Error::Keys(e));
+                if session.is_closed() {
+                    return Err(russh::Error::Disconnect);
+                }
+                // The server saw no failed try: it was only asked about the key.
+                agent.attempts -= 1;
+                not_signed = true;
+                continue;
             }
             Ok(Ok(result)) => result,
         };
@@ -505,7 +609,7 @@ pub(crate) async fn offer_keys<H: client::Handler>(
             how
         ));
     }
-    Ok(AgentOutcome::NotAccepted)
+    Ok(if only && not_signed { AgentOutcome::NotSigned } else { AgentOutcome::NotAccepted })
 }
 
 /// Whether the server turned a key down after asking for its signature: not a
@@ -532,12 +636,12 @@ fn interpret(result: AuthResult) -> Option<AgentOutcome> {
 }
 
 /// The identities to offer now (indices, in the agent's order) and the fresh
-/// ones the attempt budget left out.
+/// ones left out, for there being `room` for so many tries only.
 fn pick(
     identities: &[AgentIdentity],
     offered: &[Vec<u8>],
     which: &Offer<'_>,
-    attempts: usize,
+    room: usize,
 ) -> (Vec<usize>, Vec<usize>) {
     let fresh = |i: usize| identity_blob(&identities[i]).is_some_and(|blob| !offered.contains(&blob));
     match which {
@@ -550,7 +654,6 @@ fn pick(
             let mut fresh: Vec<usize> = (0..identities.len())
                 .filter(|&i| fresh(i) && !(unattended && is_security_key(&identities[i].public_key().algorithm())))
                 .collect();
-            let room = AGENT_MAX_ATTEMPTS.saturating_sub(attempts);
             let skipped = fresh.split_off(room.min(fresh.len()));
             (fresh, skipped)
         }
@@ -631,20 +734,21 @@ pub(crate) mod tests {
         PrivateKey::new(KeypairData::SkEd25519(keypair), "").unwrap()
     }
 
-    /// russh's own agent server; `refuse_signing` makes it turn down every
-    /// signature, like a declined confirmation or a removed card, and
+    /// russh's own agent server; `refuse_signing` makes it turn down that many
+    /// signatures, like a declined confirmation or a removed card, and
     /// `never_sign` leaves every signature request unanswered, like an agent
     /// waiting on an approval nobody gives.
     #[derive(Clone)]
     struct TestAgent {
-        refuse_signing: bool,
+        refuse_signing: Arc<AtomicUsize>,
         never_sign: bool,
     }
 
     impl Agent for TestAgent {
         fn confirm_request(&self, msg: MessageType) -> impl std::future::Future<Output = bool> + Send {
             let sign = matches!(msg, MessageType::Sign);
-            let allowed = !(self.refuse_signing && sign);
+            let refused = sign && self.refuse_signing.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok();
+            let allowed = !refused;
             let hang = self.never_sign && sign;
             async move {
                 if hang {
@@ -656,12 +760,17 @@ pub(crate) mod tests {
     }
 
     pub(crate) async fn agent_holding(keys: &[PrivateKey], refuse_signing: bool) -> AgentSession {
-        agent_with(keys, TestAgent { refuse_signing, never_sign: false }).await
+        agent_refusing(keys, if refuse_signing { usize::MAX } else { 0 }).await
+    }
+
+    /// An agent that turns down its first `times` signatures.
+    async fn agent_refusing(keys: &[PrivateKey], times: usize) -> AgentSession {
+        agent_with(keys, TestAgent { refuse_signing: Arc::new(AtomicUsize::new(times)), never_sign: false }).await
     }
 
     /// An agent that lists its keys and never answers a signature request.
     pub(crate) async fn agent_never_signing(keys: &[PrivateKey]) -> AgentSession {
-        agent_with(keys, TestAgent { refuse_signing: false, never_sign: true }).await
+        agent_with(keys, TestAgent { refuse_signing: Arc::default(), never_sign: true }).await
     }
 
     async fn agent_with(keys: &[PrivateKey], agent: TestAgent) -> AgentSession {
@@ -716,15 +825,98 @@ pub(crate) mod tests {
         assert!(session.authenticate_password("u", "pw").await.unwrap().success());
     }
 
+    /// Two sticks the server knows, the first asked for not plugged in: its
+    /// refusal used to end every login, and the other one was never tried.
     #[tokio::test]
-    async fn a_refused_signature_ends_the_login() {
+    async fn a_refused_signature_goes_on_to_the_next_key() {
+        let server = TestServer::accepting_any_key();
+        let offers = Arc::clone(&server.pk_offers);
+        let mut session = ssh_test_server::handshake(server, client::Config::default()).await.expect("handshake");
+        let mut agent = agent_refusing(&[key(1), key(2)], 1).await;
+        let mut logged = Vec::new();
+        let out = offer_keys(&mut session, "u", &mut agent, Offer::Rest, |m| logged.push(m)).await.unwrap();
+        assert!(matches!(out, AgentOutcome::Authenticated));
+        assert_eq!(offers.load(Ordering::SeqCst), 2);
+        assert!(logged.iter().any(|m| m.starts_with("The test agent would not sign") && m.contains("passed over")), "{logged:?}");
+    }
+
+    #[tokio::test]
+    async fn a_refused_signature_leaves_the_session_usable() {
         let a = key(1);
         let (mut session, _) = session_to(Some(&a), false).await;
+        let mut agent = agent_holding(std::slice::from_ref(&a), true).await;
+        let out = offer_keys(&mut session, "u", &mut agent, Offer::Rest, |_| {}).await.unwrap();
+        assert!(matches!(out, AgentOutcome::NotAccepted));
+        assert!(session.authenticate_password("u", "pw").await.unwrap().success(), "a password can follow");
+        // The one key meant, unlocked in the agent: its file may still do.
+        let (mut session, _) = session_to(Some(&a), false).await;
+        let mut agent = agent_holding(std::slice::from_ref(&a), true).await;
+        let out = offer_keys(&mut session, "u", &mut agent, Offer::Only(a.public_key()), |_| {}).await.unwrap();
+        assert!(matches!(out, AgentOutcome::NotSigned));
+        // A login nobody watches stops at it.
+        let (mut session, _) = session_to(Some(&a), false).await;
         let mut agent = agent_holding(&[a], true).await;
-        let mut logged = Vec::new();
-        let res = offer_keys(&mut session, "u", &mut agent, Offer::Rest, |m| logged.push(m)).await;
-        assert!(matches!(res, Err(russh::Error::Keys(_))), "a refused signature is fatal");
-        assert!(logged.iter().any(|m| m.starts_with("The test agent would not sign")), "{logged:?}");
+        let res = offer_keys(&mut session, "u", &mut agent, Offer::Unattended, |_| {}).await;
+        assert!(matches!(res, Err(russh::Error::Keys(_))));
+    }
+
+    #[tokio::test]
+    async fn an_agent_server_gets_more_tries_and_earlier_ones_count() {
+        let keys: Vec<PrivateKey> = (1..=6).map(key).collect();
+        let (mut session, offers) = session_to(None, false).await;
+        let mut agent = agent_holding(&keys, false).await;
+        agent.for_an_agent_server();
+        let _ = offer_keys(&mut session, "u", &mut agent, Offer::Rest, |_| {}).await.unwrap();
+        assert_eq!(offers.load(Ordering::SeqCst), AGENT_SERVER_ATTEMPTS);
+        // Two key files were turned down before: one try is left for the agent.
+        let (mut session, offers) = session_to(None, false).await;
+        let mut agent = agent_holding(&keys, false).await;
+        agent.count_tries(2);
+        let _ = offer_keys(&mut session, "u", &mut agent, Offer::Rest, |_| {}).await.unwrap();
+        assert_eq!(offers.load(Ordering::SeqCst), 1);
+        // However many there were, it keeps one.
+        let mut agent = agent_holding(&keys, false).await;
+        agent.count_tries(9);
+        assert_eq!(agent.budget - agent.attempts, 1);
+    }
+
+    /// Pageant holds an Ed448 key, and one whose comment was written in an old
+    /// code page: the others still count, and the second does too.
+    #[tokio::test]
+    async fn a_key_that_cant_be_read_doesnt_hide_the_others() {
+        let entry = |blob: &[u8], comment: &[u8]| {
+            [&(blob.len() as u32).to_be_bytes()[..], blob, &(comment.len() as u32).to_be_bytes(), comment].concat()
+        };
+        let ed448 = entry(&entry(b"ssh-ed448", &[7u8; 57]), b"pageant");
+        let (a, b) = (key(1), key(2));
+        let readable = |k: &PrivateKey, comment: &[u8]| entry(&k.public_key().to_bytes().unwrap(), comment);
+        let entries = [ed448, readable(&a, b"laptop"), readable(&b, b"B\xfcro")].concat();
+        let answer = [&[12u8, 0, 0, 0, 3][..], &entries].concat();
+        let (mut ours, mut theirs) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            let mut asked = [0u8; 5];
+            theirs.read_exact(&mut asked).await.unwrap();
+            assert_eq!(asked, [0, 0, 0, 1, 11]);
+            theirs.write_all(&(answer.len() as u32).to_be_bytes()).await.unwrap();
+            theirs.write_all(&answer).await.unwrap();
+        });
+        let (found, unreadable) = list_identities(&mut ours).await.unwrap();
+        assert_eq!(unreadable, 1);
+        let held: Vec<_> = found.iter().map(|id| (id.public_key().key_data().clone(), id.comment().to_string())).collect();
+        assert_eq!(held, [(a.public_key().key_data().clone(), "laptop".into()), (b.public_key().key_data().clone(), "B\u{fffd}ro".into())]);
+    }
+
+    /// An answer that ends in the middle of an entry, or says it's endless, is
+    /// an error, not a panic or a wait.
+    #[tokio::test]
+    async fn a_broken_list_of_keys_is_an_error() {
+        for answer in [&[0u8, 0, 0, 9, 12, 0, 0, 0, 1, 0, 0, 0, 40][..], &[0xff, 0xff, 0xff, 0xff], &[0, 0, 0, 0], &[0, 0, 0, 2, 12, 0]] {
+            let mut stream = tokio::io::join(std::io::Cursor::new(answer.to_vec()), tokio::io::sink());
+            assert!(list_identities(&mut stream).await.is_err(), "{answer:?}");
+        }
+        // "I have nothing to say" isn't one.
+        let mut stream = tokio::io::join(std::io::Cursor::new(vec![0u8, 0, 0, 1, 5]), tokio::io::sink());
+        assert_eq!(list_identities(&mut stream).await.unwrap().1, 0);
     }
 
     #[tokio::test]
@@ -825,14 +1017,15 @@ pub(crate) mod tests {
     #[test]
     fn unattended_offers_leave_security_keys_out() {
         let ids = identities(&[security_key(1), key(2), security_key(3), key(4), key(5), key(6)]);
-        assert_eq!(pick(&ids, &[], &Offer::Unattended, 0), (vec![1, 3, 4], vec![5]));
-        assert_eq!(pick(&ids, &[], &Offer::Rest, 0), (vec![0, 1, 2], vec![3, 4, 5]));
+        assert_eq!(pick(&ids, &[], &Offer::Unattended, 3), (vec![1, 3, 4], vec![5]));
+        assert_eq!(pick(&ids, &[], &Offer::Rest, 3), (vec![0, 1, 2], vec![3, 4, 5]));
         // Within what's left of the connection's budget.
-        assert_eq!(pick(&ids, &[], &Offer::Unattended, 2), (vec![1], vec![3, 4, 5]));
+        assert_eq!(pick(&ids, &[], &Offer::Unattended, 1), (vec![1], vec![3, 4, 5]));
+        assert_eq!(pick(&ids, &[], &Offer::Unattended, 0), (vec![], vec![1, 3, 4, 5]));
         // Only security keys: nothing to offer, and none counts as left out
         // by the budget.
         let only_security_keys = identities(&[security_key(1), security_key(2)]);
-        assert_eq!(pick(&only_security_keys, &[], &Offer::Unattended, 0), (vec![], vec![]));
+        assert_eq!(pick(&only_security_keys, &[], &Offer::Unattended, 3), (vec![], vec![]));
     }
 
     #[tokio::test]
