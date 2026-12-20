@@ -66,13 +66,14 @@ pub fn own_program() -> Result<std::path::PathBuf, String> {
 
 /// The file an agent starts to run this copy. Run from an AppImage, that is
 /// the AppImage: the program inside lives in a folder it is mounted on anew,
-/// under another name, each time it runs.
+/// under another name, each time it runs. An AppImage the agent itself runs
+/// from doesn't count (appimage.rs): its bridge looked for the app under that
+/// one's name, and found none running.
 pub fn launcher() -> Result<std::path::PathBuf, String> {
-    #[cfg(target_os = "linux")]
-    if let Some(image) = std::env::var_os("APPIMAGE").filter(|p| !p.is_empty()) {
-        return std::fs::canonicalize(image).map_err(|e| format!("[GATEWAY] OWN_PATH: {e}"));
+    match crate::appimage::file() {
+        Some(image) => std::fs::canonicalize(image).map_err(|e| format!("[GATEWAY] OWN_PATH: {e}")),
+        None => own_program(),
     }
-    own_program()
 }
 
 /// The endpoint of this user and this copy: a pipe name, or a socket path.
@@ -595,7 +596,7 @@ mod imp {
             environ.split(|&b| b == 0).find_map(|pair| pair.strip_prefix(name)?.strip_prefix(b"=")).map(|v| String::from_utf8_lossy(v).into_owned()).filter(|v| Path::new(v).is_absolute())
         };
         let (image, dir) = (value(b"APPIMAGE")?, value(b"APPDIR")?);
-        Path::new(program).starts_with(&dir).then_some(image)
+        crate::appimage::runs_from(Path::new(program), Some(Path::new(&dir))).then_some(image)
     }
 }
 

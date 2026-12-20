@@ -667,7 +667,10 @@ fn snap_runtime_dir(snap: &str) -> Result<PathBuf, String> {
 /// The RDP app this system has. Linux and the other Unixes: Remmina first
 /// (it asks for the password in a window), the one on PATH (the system's, or
 /// a snap) before the one from Flathub, else FreeRDP's SDL client (a window
-/// too), else its X11 client. `find` looks a program up (`find_program`).
+/// too). Its X11 client asks for the password, and about a certificate it
+/// doesn't know, in the terminal it was started from. Here it has none, reads
+/// nothing and takes that as a no: no first connection ever worked with it.
+/// `find` looks a program up (`find_program`).
 pub fn pick_app(find: impl Fn(&str) -> Option<PathBuf>) -> Result<App, String> {
     if cfg!(target_os = "windows") {
         let root = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
@@ -687,17 +690,16 @@ pub fn pick_app(find: impl Fn(&str) -> Option<PathBuf>) -> Result<App, String> {
     if let Some(flatpak) = find(REMMINA_FLATPAK).and_then(|_| find("flatpak")) {
         return Ok(App::RemminaFlatpak(flatpak));
     }
-    ["sdl-freerdp3", "sdl-freerdp", "xfreerdp3", "xfreerdp"]
-        .into_iter()
-        .find_map(&find)
-        .map(App::FreeRdp)
-        .ok_or_else(|| {
-            if crate::about::in_flatpak() {
-                "this version runs in a sandbox and can't start an RDP app on your system: in the server's settings, set Open in to Submarine's tab".into()
-            } else {
-                "no RDP app was found: install Remmina (with its RDP plugin) or FreeRDP".into()
-            }
-        })
+    ["sdl-freerdp3", "sdl-freerdp"].into_iter().find_map(&find).map(App::FreeRdp).ok_or_else(|| {
+        const TAB: &str = "in the server's settings, set Open in to Submarine's tab";
+        if crate::about::in_flatpak() {
+            format!("this version runs in a sandbox and can't start an RDP app on your system: {TAB}")
+        } else if ["xfreerdp3", "xfreerdp"].into_iter().any(|x11| find(x11).is_some()) {
+            format!("the FreeRDP here (xfreerdp) can ask for the password only in a terminal: install Remmina (with its RDP plugin) or FreeRDP's SDL client, or {TAB}")
+        } else {
+            format!("no RDP app was found: install Remmina (with its RDP plugin) or FreeRDP's SDL client, or {TAB}")
+        }
+    })
 }
 
 /// An RDP app, ready to start.
@@ -1156,7 +1158,13 @@ mod tests {
         assert!(pick_app(none).is_err(), "none installed");
         let only = |want: &'static str| move |p: &str| (p == want).then(|| PathBuf::from(format!("/usr/bin/{p}")));
         assert_eq!(pick_app(only("remmina")), Ok(App::Remmina("/usr/bin/remmina".into())));
-        assert_eq!(pick_app(only("xfreerdp3")), Ok(App::FreeRdp("/usr/bin/xfreerdp3".into())));
+        assert_eq!(pick_app(only("sdl-freerdp")), Ok(App::FreeRdp("/usr/bin/sdl-freerdp".into())));
+        // FreeRDP's X11 client has nowhere to ask: it isn't started, and that is said.
+        for x11 in ["xfreerdp", "xfreerdp3"] {
+            let why = pick_app(only(x11)).unwrap_err();
+            assert!(why.contains("only in a terminal") && why.contains("Submarine's tab"), "{why}");
+        }
+        assert!(pick_app(none).unwrap_err().contains("no RDP app was found"));
         // Remmina from Flathub: its script and `flatpak` to start it.
         let flathub = |p: &str| matches!(p, "org.remmina.Remmina" | "flatpak").then(|| PathBuf::from(format!("/usr/bin/{p}")));
         assert_eq!(pick_app(flathub), Ok(App::RemminaFlatpak("/usr/bin/flatpak".into())));
@@ -1169,8 +1177,8 @@ mod tests {
         assert_eq!(pick_app(at("/usr/local/bin")), Ok(App::Remmina("/usr/local/bin/remmina".into())));
         assert_eq!(pick_app(at("/home/a/snap/bin")), Ok(App::Remmina("/home/a/snap/bin/remmina".into())));
         // Remmina first when both are there, the system's before Flathub's;
-        // FreeRDP's SDL client before its X11 one.
-        let both = |p: &str| matches!(p, "remmina" | "xfreerdp3").then(|| PathBuf::from(p));
+        // FreeRDP's SDL client with its X11 one beside it.
+        let both = |p: &str| matches!(p, "remmina" | "sdl-freerdp3").then(|| PathBuf::from(p));
         assert_eq!(pick_app(both), Ok(App::Remmina("remmina".into())));
         let remminas = |p: &str| matches!(p, "remmina" | "org.remmina.Remmina" | "flatpak").then(|| PathBuf::from(p));
         assert_eq!(pick_app(remminas), Ok(App::Remmina("remmina".into())));

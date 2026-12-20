@@ -21,7 +21,11 @@ license=('MIT')
 # Runtime libs the Tauri release binary links against. webkit2gtk-4.1 +
 # gtk3 + libsoup3 match the same triple the AppImage/.deb depends on.
 depends=('webkit2gtk-4.1' 'gtk3' 'libsoup3')
-optdepends=('libayatana-appindicator: system-tray icon support')
+# The "choose a file" windows come from the desktop's portal, or from zenity
+# where there is none: with neither, the buttons do nothing.
+optdepends=('xdg-desktop-portal: file windows'
+            'zenity: file windows without a portal'
+            'remmina: RDP servers in a window of their own')
 # Binary is already release-built and stripped by the toolchain; running
 # makepkg's strip pass again is a no-op and just slows the build.
 options=('!strip')

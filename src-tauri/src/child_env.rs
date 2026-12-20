@@ -6,7 +6,9 @@
 //! browser a link opens in, the app a downloaded file opens in, a file
 //! manager, a ProxyCommand, an RDP app. A browser started that way drew in
 //! software and under XWayland for as long as it ran. They're taken out of
-//! each program's environment here; the user's own settings stay.
+//! each program's environment here; the user's own settings stay. So is what
+//! an AppImage's starter sets to run this app from its own files (appimage.rs):
+//! the system's programs don't start with the image's older libraries.
 
 use std::sync::OnceLock;
 
@@ -19,10 +21,24 @@ pub fn remember(names: Vec<&'static str>) {
     let _ = OWN_RENDER_ENV.set(names);
 }
 
-/// `cmd` without them.
+/// `cmd` without them. From an AppImage, it also starts in the folder the
+/// image was started in: its starter works inside the image, which is gone
+/// once this app has ended.
 pub fn clean(cmd: &mut std::process::Command) -> &mut std::process::Command {
     for name in OWN_RENDER_ENV.get().into_iter().flatten() {
         cmd.env_remove(name);
+    }
+    if let Some(image) = crate::appimage::dir() {
+        for (name, value) in crate::appimage::for_others(std::env::vars_os(), &image) {
+            match value {
+                Some(value) => cmd.env(name, value),
+                None => cmd.env_remove(name),
+            };
+        }
+        if cmd.get_current_dir().is_none() {
+            let started_in = std::env::var_os("OWD").map(std::path::PathBuf::from).filter(|d| d.is_dir());
+            cmd.current_dir(started_in.unwrap_or_else(|| "/".into()));
+        }
     }
     cmd
 }
@@ -34,46 +50,58 @@ pub fn open(path: impl AsRef<std::ffi::OsStr>) -> std::io::Result<()> {
     open::that(path)
 }
 
+/// How long a launcher that was given a file may take to say that it can't:
+/// `xdg-open` with no app for the type ends within a moment.
+#[cfg(target_os = "linux")]
+const SAYS_SO_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// On Linux, as `open::that` does it, without this app's own variables: the
-/// first launcher that starts decides, and its end is waited for (a launcher
-/// hands the file over and ends).
+/// first launcher that starts decides. Its end isn't waited for, only a
+/// failure it reports at once: on a desktop it doesn't know (Sway, Hyprland,
+/// i3), `xdg-open` runs the app itself and ends with it. An edited remote
+/// file's saves were uploaded only once the editor was closed there, or never.
 #[cfg(target_os = "linux")]
 pub fn open(path: impl AsRef<std::ffi::OsStr>) -> std::io::Result<()> {
-    use std::process::Stdio;
-    let mut last_err = None;
-    for mut cmd in open::commands(path) {
-        clean(&mut cmd).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        match cmd.status() {
-            Ok(status) if status.success() => return Ok(()),
-            Ok(status) => {
-                return Err(std::io::Error::other(format!("{:?} failed: {status}", cmd.get_program())));
-            }
-            Err(e) => last_err = Some(e),
-        }
-    }
-    Err(last_err.unwrap_or_else(|| std::io::Error::other("no program to open it with")))
+    launch(path, SAYS_SO_WITHIN)
 }
 
-/// The same without waiting, as `open::that_detached`: for a link, whose
-/// launcher may run as long as the browser does. The launcher gets a process
-/// group of its own (a Ctrl+C to the terminal this app was started from
-/// doesn't reach it), and a thread takes its exit.
+/// The same without waiting at all, as `open::that_detached`: for a link.
 #[cfg(target_os = "linux")]
 pub fn open_detached(path: impl AsRef<std::ffi::OsStr>) -> std::io::Result<()> {
+    launch(path, std::time::Duration::ZERO)
+}
+
+/// Starts the launcher and leaves it: it gets a process group of its own (a
+/// Ctrl+C to the terminal this app was started from doesn't reach it, nor the
+/// editor it may run), and a thread takes its exit.
+#[cfg(target_os = "linux")]
+fn launch(path: impl AsRef<std::ffi::OsStr>, wait: std::time::Duration) -> std::io::Result<()> {
     use std::os::unix::process::CommandExt;
     use std::process::Stdio;
     let mut last_err = None;
     for mut cmd in open::commands(path) {
         clean(&mut cmd).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0);
-        match cmd.spawn() {
-            Ok(mut child) => {
-                std::thread::spawn(move || {
-                    let _ = child.wait();
-                });
-                return Ok(());
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                last_err = Some(e);
+                continue;
             }
-            Err(e) => last_err = Some(e),
+        };
+        let until = std::time::Instant::now() + wait;
+        while std::time::Instant::now() < until {
+            match child.try_wait()? {
+                Some(status) if status.success() => return Ok(()),
+                Some(status) => {
+                    return Err(std::io::Error::other(format!("{:?} failed: {status}", cmd.get_program())));
+                }
+                None => std::thread::sleep(std::time::Duration::from_millis(20)),
+            }
         }
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        return Ok(());
     }
     Err(last_err.unwrap_or_else(|| std::io::Error::other("no program to open it with")))
 }
@@ -98,7 +126,8 @@ mod tests {
 
         // A launcher started for a file gets the same: a fake launcher writes
         // what it was given. Under WSL `open` tries powershell.exe first (the
-        // Windows side), so that one is a fake too: nothing real is opened.
+        // Windows side) with the path encoded, so that one is a fake too, and
+        // the file it writes says what it is to play: nothing real is opened.
         let dir = std::env::temp_dir().join(format!("child-env-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         use std::os::unix::fs::PermissionsExt;
@@ -108,6 +137,7 @@ env > "$f.part"
 echo "$@" >> "$f.part"
 echo "pgrp=$(cut -d' ' -f5 /proc/$$/stat) pid=$$" >> "$f.part"
 mv "$f.part" "$f"
+case "$f" in *editor.txt) exec sleep 30;; *no-app.txt) exit 3;; esac
 "#;
         for name in ["xdg-open", "powershell.exe"] {
             let fake = dir.join(name);
@@ -121,6 +151,14 @@ mv "$f.part" "$f"
         std::env::set_var("LIBGL_ALWAYS_SOFTWARE", "1");
         std::env::set_var("CHILD_ENV_OUT", &file_out);
         let opened = open("/tmp/some file.txt");
+        // A launcher that is the app itself, for as long as the app runs, and
+        // one that finds no app for the file.
+        std::env::set_var("CHILD_ENV_OUT", dir.join("editor.txt"));
+        let started = std::time::Instant::now();
+        let edited = open("/tmp/editor.txt");
+        let editor_took = started.elapsed();
+        std::env::set_var("CHILD_ENV_OUT", dir.join("no-app.txt"));
+        let refused = open("/tmp/no-app");
         // A link: not waited for, so its launcher's report is waited for here.
         std::env::set_var("CHILD_ENV_OUT", &link_out);
         let linked = open_detached("https://example.org/a-link");
@@ -137,6 +175,9 @@ mv "$f.part" "$f"
             std::env::remove_var(name);
         }
         opened.unwrap();
+        edited.unwrap();
+        assert!(editor_took < std::time::Duration::from_secs(10), "the editor isn't waited for: {editor_took:?}");
+        assert!(refused.unwrap_err().to_string().contains("failed"), "a launcher that can't says so");
         linked.unwrap();
         let file_seen = std::fs::read_to_string(&file_out).unwrap();
         let link_seen = link_seen.expect("the link's launcher ran");
@@ -154,6 +195,6 @@ mv "$f.part" "$f"
             assert!(seen.lines().any(|l| l.starts_with("PATH=")), "{what}: the rest of the environment is there");
         }
         assert!(own_group(&link_seen), "a link's launcher has a process group of its own: {link_seen}");
-        assert!(!own_group(&file_seen), "a file's launcher stays in this process's group: {file_seen}");
+        assert!(own_group(&file_seen), "a file's launcher too: {file_seen}");
     }
 }
