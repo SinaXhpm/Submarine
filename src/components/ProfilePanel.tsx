@@ -6,6 +6,7 @@ import {
 } from "lucide-react";
 import { useConfirm, useTextPrompt } from "../ui/confirm";
 import QuickUnlockCard from "./QuickUnlockCard";
+import PasscodeCard from "./PasscodeCard";
 import FolderCopyCard from "./FolderCopyCard";
 import { IS_MOBILE } from "../util/platform";
 import { RoleBadge, roleBlurb } from "./shareRoles";
@@ -411,6 +412,9 @@ export default function ProfilePanel({ onSync, onShareLeft, syncing, lastSyncLab
 
       {/* ---- Quick unlock on this device (#166) ---- */}
       {st?.profile && <QuickUnlockCard profile={st.profile} card={card} label={label} />}
+
+      {/* ---- A passcode after a long time minimized, or not used ---- */}
+      {st?.profile && <PasscodeCard card={card} label={label} />}
 
       {/* ---- A copy in a folder, on a computer (#319) ---- */}
       {st?.profile && !IS_MOBILE && <FolderCopyCard profile={st.profile} card={card} label={label} />}

@@ -35,6 +35,7 @@ import {
   type Package, type Returned, type ReturnTo, type SessionPackage, type TabDragging, type TabState, type TermEnded,
   type TermState, type TerminalPackage,
 } from "./util/detach";
+import { appLocked, closeAskedWhileLocked, useAppLocked } from "./util/appLock";
 
 const SessionView = fromWorkspace("SessionView");
 const RdpSessionView = fromWorkspace("RdpSessionView");
@@ -187,9 +188,12 @@ function DetachedWindow() {
     : termState ? (termState.title ? `${termState.sessionName} · ${termState.title}` : termState.sessionName)
     : "";
   const fullLabel = title ? `${name} · ${title}` : name;
+  // Behind the lock screen the taskbar and Alt+Tab show only the app's name.
+  const locked = useAppLocked();
   useEffect(() => {
-    if (name) void appWindow.setTitle(fullLabel).catch(() => {});
-  }, [name, fullLabel]);
+    if (locked) void appWindow.setTitle("Submarine").catch(() => {});
+    else if (name) void appWindow.setTitle(fullLabel).catch(() => {});
+  }, [name, fullLabel, locked]);
 
   // What a server tab's view tells, as the main window's tab strip hears it there.
   const onStatusChange = useCallback((_sid: string, s: string) => setStatus(s), []);
@@ -299,6 +303,8 @@ function DetachedWindow() {
     appWindow.onCloseRequested((event) => {
       if ((!pkgRef.current && !termRef.current) || endedRef.current) return;
       event.preventDefault();
+      // A question about it would come up behind the lock screen.
+      if (appLocked()) { closeAskedWhileLocked(1); return; }
       void goBack("close");
     }).then((fn) => { if (gone) fn(); else off = fn; }).catch(() => {});
     return () => { gone = true; off?.(); };

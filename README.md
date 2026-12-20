@@ -287,6 +287,7 @@ The assistant's and the agents' screens are in English for now.
 
 - Each profile is its own vault with its own master password; several can live on one device
 - **Quick unlock** (off by default): open a profile with **Windows Hello** (needs a TPM) or an **Android fingerprint**. The password itself is never kept: the vault key is sealed to a key in the TPM or the Android Keystore. Not offered on Linux, macOS, iPhone or iPad, never synced or exported.
+- **Passcode** (off by default): a lock screen once Submarine was minimized for as long as you choose (on a phone, in the background), or had no key, mouse or touch for that long. Each has a switch and a time of its own, from 1 minute to 7 days. Your sessions stay connected behind it, and the profile's password works too; after 5 wrong tries only the password does. Set per profile and per device, never synced or exported. A Wayland desktop doesn't tell apps when they are minimized, so only the second one works there
 - **Portable mode** on Windows: all data in a `submarine-data` folder next to the exe
 - **A copy in a folder** (on a computer): every save also writes the profile's encrypted file into a folder you choose. Put it in OneDrive, Google Drive or Dropbox, and Import opens it on your other computers with the profile's password. It is a copy, not sync
 - **Send feedback** from the app (Settings → Help & feedback, or Feedback on the profile list): only what you type is sent, and a name and an email if you give them — no logs, no list of servers, no system details

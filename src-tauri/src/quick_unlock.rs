@@ -176,7 +176,7 @@ fn remove_tmp(path: &std::path::Path) {
     let _ = std::fs::remove_file(path.with_extension("json.tmp"));
 }
 
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
@@ -369,7 +369,14 @@ pub async fn quick_unlock(app: tauri::AppHandle, state: tauri::State<'_, DbState
     let key = opened?;
     *state.active_profile.lock().map_err(|_| "[STATE] LOCK_FAILED_PROFILE")? = Some(name.clone());
     match crate::setup_master_db_inner(app.clone(), crate::VaultSecret::Key(key), state, false).await {
-        Ok(_) => Ok(()),
+        Ok(_) => {
+            // Opened by itself, nobody was asked for anything: a passcode's
+            // lock screen that was up when the app went stays up.
+            if !auto {
+                crate::app_lock::user_verified(&app);
+            }
+            Ok(())
+        }
         Err(e) if e.contains("DECRYPT") => {
             // It opened, but doesn't open this vault: drop it.
             forget(&app, &name);
