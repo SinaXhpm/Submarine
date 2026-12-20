@@ -11,7 +11,10 @@
 # directory as `submarine`, copy submarine.desktop and icon.png in, then
 # run `makepkg -f`.
 
-pkgname=submarine
+# Not "submarine": the AUR has a subtitle downloader of that name whose version
+# starts with an epoch (1:0.1.7b), so it counts as newer than any version of this
+# app, and helpers like yay and paru offered it as this app's update.
+pkgname=submarine-ssh
 pkgver=0.0.0
 pkgrel=1
 pkgdesc='SSH, SFTP, FTP, RDP, VNC and Telnet client with port forwarding and folder mirror'
@@ -26,6 +29,9 @@ depends=('webkit2gtk-4.1' 'gtk3' 'libsoup3')
 optdepends=('xdg-desktop-portal: file windows'
             'zenity: file windows without a portal'
             'remmina: RDP servers in a window of their own')
+# That one puts a /usr/bin/submarine here too, and so did this app's own packages
+# up to 0.6.0-beta.1, from before the new name: pacman asks to remove the other.
+conflicts=('submarine')
 # Binary is already release-built and stripped by the toolchain; running
 # makepkg's strip pass again is a no-op and just slows the build.
 options=('!strip')
