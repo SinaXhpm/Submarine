@@ -1448,12 +1448,19 @@ mod ssh_tests {
         assert_eq!(o.ended, Ended::TimedOut);
         assert_eq!(o.summary(), "timed out after 0 s (stopped)");
         assert_eq!(signals.load(Ordering::SeqCst), 1);
+        // The stop goes a moment after the run has started. The wait is here,
+        // beside the run and polled after it, so the run is already under way
+        // when the clock starts. A task spawned ahead of the run did this
+        // before, and under load (the whole suite at once) its 300 ms were up
+        // before the run was first polled: the run found itself stopped
+        // before it had begun, answered STOPPED_EARLY, and the unwrap below
+        // panicked. Nothing about the run itself was wrong.
         let (tx, stop) = never();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(300)).await;
+        let (o, ()) = tokio::join!(run(&s, "sleep", None, MINUTE, stop, || true, |_, _| {}), async move {
+            tokio::time::sleep(Duration::from_secs(2)).await;
             let _ = tx.send(true);
         });
-        let o = run(&s, "sleep", None, MINUTE, stop, || true, |_, _| {}).await.unwrap();
+        let o = o.unwrap();
         assert_eq!(o.ended, Ended::Stopped);
         assert_eq!(signals.load(Ordering::SeqCst), 2);
         assert!(o.elapsed < Duration::from_secs(10));
