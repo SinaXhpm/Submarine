@@ -408,6 +408,11 @@ pub enum PasteKeys {
 
 /// How long a held-back paste key waits for the server to take the text.
 const PASTE_WAIT: Duration = Duration::from_millis(1500);
+/// The most paste keys that may wait at once: a hand can't mean more than
+/// this while a server answers none of them, and nothing waits for ever.
+const MAX_HELD_PASTES: usize = 16;
+/// How many of the server's reads of this device's files may be out at once.
+const SERVE_JOBS: usize = 16;
 /// How often what the shared files' backend finished later is sent on.
 const DRIVE_POLL: Duration = Duration::from_millis(100);
 /// The most characters a copy on the server brings to this computer.
@@ -417,6 +422,33 @@ const MAX_CLIP_CHARS: usize = 1_000_000;
 const MAX_CLIP_BYTES: usize = MAX_CLIP_CHARS * 4 + 4;
 /// Said when the server's list of the files it copied can't be read.
 const LIST_UNREAD: &str = "The server's list of copied files couldn't be read.";
+
+/// The paste keys held back until the server says it has the text or the
+/// files, oldest first. A second paste used to take the first one's place,
+/// and its key press was then never sent: pasting twice in a row pasted
+/// once. The server answers the offers in the order they went out, so the
+/// keys are matched to them in that order.
+#[derive(Default)]
+struct HeldPastes(VecDeque<(PasteKeys, tokio::time::Instant)>);
+
+impl HeldPastes {
+    /// Holds a paste's key back until `until`, when it goes anyway.
+    fn hold(&mut self, keys: PasteKeys, until: tokio::time::Instant) {
+        if keys != PasteKeys::None && self.0.len() < MAX_HELD_PASTES {
+            self.0.push_back((keys, until));
+        }
+    }
+
+    /// When the one that has waited longest gives up on the server.
+    fn due(&self) -> Option<tokio::time::Instant> {
+        self.0.front().map(|&(_, at)| at)
+    }
+
+    /// The oldest one, to be sent now.
+    fn take(&mut self) -> Option<PasteKeys> {
+        self.0.pop_front().map(|(keys, _)| keys)
+    }
+}
 
 /// The keys that do the paste on the server, as operations on the session's
 /// keyboard (`Database`; `held` says what is down there now). The modifier
@@ -1651,11 +1683,15 @@ where
     clip_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // The shared clipboard: this side's text (offered to the server only once
     // the user pastes it there), what the server's copies were asked for (one
-    // answer comes for each, in order), and a paste key held back until the
+    // answer comes for each, in order), and the paste keys held back until the
     // server has the text or the files.
     let mut local_text: Option<Zeroizing<String>> = None;
     let mut asked: VecDeque<AskedFor> = VecDeque::new();
-    let mut held_paste: Option<(PasteKeys, tokio::time::Instant)> = None;
+    let mut held_paste = HeldPastes::default();
+    // The server's reads of this device's files, each on a thread of its own:
+    // a slow disk (a network share, a disk that has to spin up) would
+    // otherwise hold up the loop, and with it the picture and the keyboard.
+    let (read_tx, mut file_reads) = tokio::sync::mpsc::channel::<rdp_files::Served>(SERVE_JOBS);
     // This side's list of what it offers replaces what the server's clipboard
     // holds, the first one (nothing) too. A copy the server tells of before
     // it answered the list was made before, and is gone: it is passed over.
@@ -1694,7 +1730,7 @@ where
     let mut page_size = PageSize::told((size.width, size.height));
 
     loop {
-        let paste_due = held_paste.map(|(_, at)| at);
+        let paste_due = held_paste.due();
         let outputs = if let Some(pdu) = replay.pop_front() {
             if intake.pass(Action::X224, &pdu)? {
                 stage.process(&mut image, Action::X224, &pdu).map_err(|e| format!("RDP: {e}"))?
@@ -1734,7 +1770,7 @@ where
                             }
                         }
                         match held_paste.take() {
-                            Some((keys, _)) if taken => press_paste(keys, &mut db, &mut stage, &mut image)?,
+                            Some(keys) if taken => press_paste(keys, &mut db, &mut stage, &mut image)?,
                             Some(_) => {
                                 notice(if files {
                                     "The server didn't take this device's files, so nothing was pasted."
@@ -1809,14 +1845,36 @@ where
                         None => Vec::new(),
                     },
                     ClipEvent::FileWanted(request) => {
-                        let response = match &mut file_clip {
+                        let answer = match &mut file_clip {
                             Some(fc) => fc.serve.answer(&request),
-                            None => FileContentsResponse::new_error(request.stream_id),
+                            None => rdp_files::Answer::Now(FileContentsResponse::new_error(request.stream_id)),
                         };
-                        clip_step(&mut stage, |c| c.submit_file_contents(response)).unwrap_or_else(|e| {
-                            once(&mut said_clip_failed, &e);
-                            Vec::new()
-                        })
+                        let response = match answer {
+                            rdp_files::Answer::Now(response) => Some(response),
+                            // Read on a thread of its own, with a seat in the
+                            // line back to the loop taken first: a server that
+                            // asks for more at once than it waits for would
+                            // otherwise have this device start a thread and a
+                            // buffer (16 MB at most) for each request.
+                            rdp_files::Answer::Job(job) => match read_tx.clone().try_reserve_owned() {
+                                Ok(seat) => {
+                                    tokio::task::spawn_blocking(move || {
+                                        seat.send(job.run());
+                                    });
+                                    None
+                                }
+                                // The server hears that this one failed, and
+                                // asks for it again.
+                                Err(_) => Some(FileContentsResponse::new_error(request.stream_id)),
+                            },
+                        };
+                        match response {
+                            Some(response) => clip_step(&mut stage, |c| c.submit_file_contents(response)).unwrap_or_else(|e| {
+                                once(&mut said_clip_failed, &e);
+                                Vec::new()
+                            }),
+                            None => Vec::new(),
+                        }
                     }
                     ClipEvent::Lock(id) => {
                         if let Some(fc) = &mut file_clip {
@@ -1862,6 +1920,19 @@ where
                         Vec::new()
                     }
                 },
+                // A read of one of this device's files has finished: its answer
+                // goes to the server, and the file it kept open goes back to
+                // `Serve` for the next part of it.
+                Some(served) = file_reads.recv() => {
+                    let response = match &mut file_clip {
+                        Some(fc) => fc.serve.served(served),
+                        None => served.answer(),
+                    };
+                    clip_step(&mut stage, |c| c.submit_file_contents(response)).unwrap_or_else(|e| {
+                        once(&mut said_clip_failed, &e);
+                        Vec::new()
+                    })
+                }
                 // Requests the server doesn't answer, and locks no longer in
                 // use, are let go.
                 _ = clip_tick.tick(), if file_clip.is_some() => {
@@ -1903,7 +1974,7 @@ where
                 }
                 // The server didn't say it has the text in time: the key goes anyway.
                 _ = sleep_until_due(paste_due), if paste_due.is_some() => {
-                    let keys = held_paste.take().map_or(PasteKeys::None, |(keys, _)| keys);
+                    let keys = held_paste.take().unwrap_or(PasteKeys::None);
                     press_paste(keys, &mut db, &mut stage, &mut image)?
                 }
                 pdu = reader.read_pdu() => {
@@ -1946,9 +2017,7 @@ where
                                 (Vec::new(), Duration::ZERO)
                             }
                         };
-                        if keys != PasteKeys::None {
-                            held_paste = Some((keys, tokio::time::Instant::now() + wait));
-                        }
+                        held_paste.hold(keys, tokio::time::Instant::now() + wait);
                         outputs
                     }
                     Some(Cmd::FetchFiles(set)) => match &mut file_clip {
@@ -1966,9 +2035,7 @@ where
                         if let Some(fc) = &mut file_clip {
                             fc.withdraw();
                         }
-                        if keys != PasteKeys::None {
-                            held_paste = Some((keys, tokio::time::Instant::now() + PASTE_WAIT));
-                        }
+                        held_paste.hold(keys, tokio::time::Instant::now() + PASTE_WAIT);
                         offer_text(&mut stage, true).unwrap_or_else(|e| {
                             notice(&e);
                             Vec::new()
@@ -2416,6 +2483,29 @@ mod tests {
         for word in ["\"ctrlv\"", "\"shiftinsert\"", "\"cmdv\"", "\"none\""] {
             assert!(ts.contains(word), "src/util/rdpClipboard.ts must name {word}, as rdp_client::PasteKeys does");
         }
+    }
+
+    #[test]
+    fn a_second_paste_waits_its_turn_instead_of_taking_the_first_one_s_place() {
+        let now = tokio::time::Instant::now();
+        let mut held = HeldPastes::default();
+        assert_eq!(held.due(), None);
+        assert_eq!(held.take(), None);
+        // Only a paste that has a key to send waits at all.
+        held.hold(PasteKeys::None, now);
+        assert_eq!(held.due(), None, "the tab's button sends no key");
+        held.hold(PasteKeys::Ctrlv, now + PASTE_WAIT);
+        held.hold(PasteKeys::Shiftinsert, now + PASTE_WAIT + Duration::from_millis(10));
+        assert_eq!(held.due(), Some(now + PASTE_WAIT), "the one waiting longest gives up first");
+        assert_eq!(held.take(), Some(PasteKeys::Ctrlv), "answered in the order they went out");
+        assert_eq!(held.due(), Some(now + PASTE_WAIT + Duration::from_millis(10)));
+        assert_eq!(held.take(), Some(PasteKeys::Shiftinsert));
+        assert_eq!(held.take(), None);
+        // A server that answers none of them doesn't make the line grow.
+        for _ in 0..MAX_HELD_PASTES * 2 {
+            held.hold(PasteKeys::Ctrlv, now);
+        }
+        assert_eq!(held.0.len(), MAX_HELD_PASTES);
     }
 
     #[test]
