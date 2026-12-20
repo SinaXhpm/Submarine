@@ -11963,6 +11963,9 @@ struct SecretPromptCtx<'a> {
     session_unusable: std::sync::atomic::AtomicBool,
     /// Milliseconds of this login the server has had (`drive_login`).
     server_time: std::sync::atomic::AtomicU64,
+    /// Why the login can't work, when that is known here (a key that can't be
+    /// read): the reason shown, in place of the general one.
+    why: std::sync::Mutex<Option<String>>,
 }
 
 /// The ssh-agent for one login. Looked up the first time a step wants it, so a
@@ -11980,19 +11983,37 @@ struct AgentSlot {
     /// offered before an agent's keys (see `try_config_identities`).
     identities: ConfigIdentities,
     identities_tried: bool,
+    /// The server is set to log in with an ssh-agent's keys.
+    agent_server: bool,
+    /// Keys offered from those files and turned down, for the agent to know
+    /// when its turn comes: it isn't to offer them again, and the server has
+    /// counted them (`count_tries`).
+    turned_down: Vec<russh::keys::PublicKey>,
 }
 
 impl AgentSlot {
-    /// `use_agent` is the device's "Use keys from an ssh-agent" setting. Off,
-    /// the slot starts as looked-and-none, so no agent is ever contacted. With
-    /// `IdentitiesOnly yes` the agent signs only for a named security key (see
-    /// `agent_allowed`).
+    /// `setting` is the device's "Use keys from an ssh-agent" setting;
+    /// `agent_server`: the server is set to log in with an agent's keys, which
+    /// goes before it. With neither, the slot starts as looked-and-none, so no
+    /// agent is ever contacted. With `IdentitiesOnly yes` the agent signs only
+    /// for a named security key (see `agent_allowed`).
     fn new(
-        use_agent: bool,
+        setting: bool,
+        agent_server: bool,
         identity_agent: Option<ssh_config::IdentityAgent>,
         identities: ConfigIdentities,
     ) -> tokio::sync::Mutex<Self> {
-        tokio::sync::Mutex::new(Self { use_agent, looked: !use_agent, agent: None, identity_agent, identities, identities_tried: false })
+        let use_agent = setting || agent_server;
+        tokio::sync::Mutex::new(Self {
+            use_agent,
+            looked: !use_agent,
+            agent: None,
+            identity_agent,
+            identities,
+            identities_tried: false,
+            agent_server,
+            turned_down: Vec::new(),
+        })
     }
 }
 
@@ -12236,6 +12257,10 @@ fn set_use_ssh_agent(enabled: bool) {
     monitor::set_use_agent(enabled);
 }
 
+/// Logged when ~/.ssh/config keeps the agent's keys out of a login that is to
+/// be done with them.
+const IDENTITIES_ONLY_FOR_SERVER: &str = "~/.ssh/config sets IdentitiesOnly yes for this server, so the keys an ssh-agent holds aren't used. Name the key's file there with IdentityFile, or take that line out.";
+
 /// Logged when a server set to log in with an ssh-agent's keys finds no agent
 /// that holds one.
 const NO_AGENT_FOR_SERVER: &str = "No ssh-agent with a key was found. For 1Password: turn on Settings → Developer → \"Use the SSH agent\" (on Windows, with the OpenSSH Authentication Agent service stopped) and keep 1Password unlocked. Another agent (Bitwarden, Pageant, ssh-agent) has to be running with the key loaded; IdentityAgent in ~/.ssh/config can name where it is.";
@@ -12248,10 +12273,18 @@ async fn agent_available(ctx: &SecretPromptCtx<'_>) -> bool {
         slot.looked = true;
         let setting = slot.identity_agent.take();
         slot.agent = agent_auth::find_agent_for(setting, |m| ctx.log(&m, "info")).await;
-        if let Some(agent) = &slot.agent {
+        let agent_server = slot.agent_server;
+        if let Some(agent) = &mut slot.agent {
+            if agent_server {
+                agent.for_an_agent_server();
+            }
             let n = agent.key_count();
+            let more = match agent.unreadable {
+                0 => String::new(),
+                m => format!(" It lists {m} more of a kind that can't be used here."),
+            };
             ctx.log(
-                &format!("Found {} holding {} key{}.", agent.source, n, if n == 1 { "" } else { "s" }),
+                &format!("Found {} holding {} key{}.{more}", agent.source, n, if n == 1 { "" } else { "s" }),
                 "info",
             );
         }
@@ -12295,10 +12328,12 @@ async fn offer_agent_keys<H: russh::client::Handler>(
         return Ok(None);
     }
     let mut slot = ctx.agent.lock().await;
+    let turned_down = std::mem::take(&mut slot.turned_down);
     let Some(agent) = slot.agent.as_mut() else {
         return Ok(None);
     };
-    if let Some(key) = already_offered {
+    agent.count_tries(turned_down.len());
+    for key in turned_down.iter().chain(already_offered) {
         agent.mark_offered(key);
     }
     // An agent may be waiting for a PIN or a touch: each key has its own limit
@@ -12381,7 +12416,12 @@ async fn decode_identity_file(text: &str, path: &str, ctx: &SecretPromptCtx<'_>)
                         passphrase = Some(typed);
                     }
                     None => {
-                        ctx.log("Passphrase prompt cancelled or timed out.", "error");
+                        ctx.log(&format!("No passphrase given for IdentityFile {path}; skipped."), "info");
+                        // This key was declined, not the login: the other ways
+                        // in go on, keyboard-interactive too.
+                        if ctx.attempt.may_prompt().await {
+                            ctx.cancelled.store(false, std::sync::atomic::Ordering::Relaxed);
+                        }
                         return None;
                     }
                 }
@@ -12441,6 +12481,21 @@ async fn try_config_identities<H: russh::client::Handler>(
             }
             continue;
         }
+        // Encrypted, and an ssh-agent here may hold it unlocked: that signs
+        // then, as for a server's own key, and no passphrase is asked for.
+        if matches!(decode_private_key_blocking(&text, None).await, Err(KeyDecodeError::NeedsPassphrase)) {
+            if let Some(public) = agent_auth::key_file_public_key(&text) {
+                match offer_agent_keys(session, user, agent_auth::Offer::Only(&public), None, ctx).await? {
+                    Some(done @ (AgentOutcome::Authenticated | AgentOutcome::PartialSuccess { .. })) => return Ok(Some(done)),
+                    Some(AgentOutcome::NotAccepted) => {
+                        ctx.log(&format!("The server didn't accept IdentityFile {path} (checked through the ssh-agent)."), "info");
+                        outcome = AgentOutcome::NotAccepted;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+        }
         let Some(key) = decode_identity_file(&text, &path, ctx).await else { continue };
         let public = key.public_key().clone();
         if agent_auth::is_security_key(&public.algorithm()) {
@@ -12483,6 +12538,7 @@ async fn try_config_identities<H: russh::client::Handler>(
                 }
                 russh::client::AuthResult::Failure { remaining_methods, .. } => {
                     outcome = AgentOutcome::NotAccepted;
+                    ctx.agent.lock().await.turned_down.push(public.clone());
                     if !remaining_methods.contains(&russh::MethodKind::PublicKey) {
                         return Ok(Some(outcome));
                     }
@@ -12531,35 +12587,82 @@ async fn security_key_from_agent<H: russh::client::Handler>(
     Ok(None)
 }
 
+/// How a login with keys went.
+enum KeyLogin {
+    In,
+    /// Turned down, or there was none to offer.
+    Refused,
+    /// A key counts, and the server wants more after it, by one of these.
+    Partial(russh::MethodSet),
+}
+
+impl From<Option<agent_auth::AgentOutcome>> for KeyLogin {
+    fn from(outcome: Option<agent_auth::AgentOutcome>) -> Self {
+        match outcome {
+            Some(agent_auth::AgentOutcome::Authenticated) => KeyLogin::In,
+            Some(agent_auth::AgentOutcome::PartialSuccess { remaining }) => KeyLogin::Partial(remaining),
+            _ => KeyLogin::Refused,
+        }
+    }
+}
+
 /// The agent's keys not offered yet, after the node's own credentials didn't
-/// log in. `Ok(true)` once logged in; a partial success leaves the second
-/// factor to the keyboard-interactive fallback, as with the node's own key.
+/// log in.
 async fn agent_keys_after<H: russh::client::Handler>(
     session: &mut russh::client::Handle<H>,
     user: &str,
     already_offered: Option<&russh::keys::PublicKey>,
     ctx: &SecretPromptCtx<'_>,
-) -> Result<bool, russh::Error> {
-    Ok(matches!(
-        try_agent_keys(session, user, agent_auth::Offer::Rest, already_offered, ctx).await?,
-        Some(agent_auth::AgentOutcome::Authenticated)
-    ))
+) -> Result<KeyLogin, russh::Error> {
+    Ok(try_agent_keys(session, user, agent_auth::Offer::Rest, already_offered, ctx).await?.into())
 }
 
 /// The node's own key is a security key, whose file can't sign: the agent's
-/// copy of it is offered, then the other keys this login may try. `Ok(true)`
-/// once logged in; a partial success leaves the second factor to the
-/// keyboard-interactive fallback.
+/// copy of it is offered, then the other keys this login may try.
 async fn node_security_key<H: russh::client::Handler>(
     session: &mut russh::client::Handle<H>,
     user: &str,
     key: &russh::keys::PublicKey,
     ctx: &SecretPromptCtx<'_>,
-) -> Result<bool, russh::Error> {
+) -> Result<KeyLogin, russh::Error> {
     match security_key_from_agent(session, user, "This key", key, ctx).await? {
-        Some(outcome) => Ok(matches!(outcome, agent_auth::AgentOutcome::Authenticated)),
+        found @ Some(_) => Ok(found.into()),
         None => agent_keys_after(session, user, None, ctx).await,
     }
+}
+
+/// The login of a server with its own key, and with the password after it
+/// where one is due: the server wants both (`AuthenticationMethods
+/// publickey,password`), or it turned the key down and there is a password,
+/// `typed` for this try or the one that worked in this tab before (for its
+/// other connections). `Ok(false)` leaves the keyboard-interactive fallback to
+/// finish it, as for a password login.
+#[allow(clippy::too_many_arguments)]
+async fn login_with_own_key<H: russh::client::Handler>(
+    session: &mut russh::client::Handle<H>,
+    user: &str,
+    host: &str,
+    private_key: &str,
+    key_label: &str,
+    saved_passphrase: Option<zeroize::Zeroizing<String>>,
+    typed: Option<zeroize::Zeroizing<String>>,
+    (passphrase_slot, password_slot): (SecretSlot, SecretSlot),
+    ctx: &SecretPromptCtx<'_>,
+    handoff: Option<&mut Option<KbiHandoff>>,
+) -> Result<bool, russh::Error> {
+    match authenticate_key_prompting(session, user, private_key, key_label, saved_passphrase, passphrase_slot, ctx).await? {
+        KeyLogin::In => return Ok(true),
+        KeyLogin::Partial(next) if next.contains(&russh::MethodKind::Password) => {
+            ctx.log("The server accepted the key and asks for a password too.", "info");
+        }
+        // A code, most often.
+        KeyLogin::Partial(_) => return Ok(false),
+        KeyLogin::Refused if typed.is_some() || cache_get_secret(ctx.cache, ctx.base, password_slot).await.is_some() => {
+            ctx.log("The server didn't accept the key: trying the password you typed.", "info");
+        }
+        KeyLogin::Refused => return Ok(false),
+    }
+    authenticate_password_prompting(session, user, host, typed, None, password_slot, ctx, handoff, true).await
 }
 
 /// Let the ssh-agent go once the login is over.
@@ -12771,6 +12874,8 @@ async fn authenticate_password_prompting<H: russh::client::Handler>(
     slot: SecretSlot,
     ctx: &SecretPromptCtx<'_>,
     mut handoff: Option<&mut Option<KbiHandoff>>,
+    // The login's keys had their turn (`login_with_own_key`).
+    mut keys_tried: bool,
 ) -> Result<bool, russh::Error> {
     let cached = cache_get_secret(ctx.cache, ctx.base, slot).await;
     let candidates = secret_candidates(override_password, cached, saved_password);
@@ -12784,8 +12889,11 @@ async fn authenticate_password_prompting<H: russh::client::Handler>(
     // The first password in hand turned down while the server takes
     // keyboard-interactive, kept while the others are tried.
     let mut first_turned_down: Option<KbiHandoff> = None;
+    // A password the server didn't look at, for wanting a key first.
+    let mut again: Option<(zeroize::Zeroizing<String>, SecretSource)> = None;
 
-    if nothing_in_hand {
+    if nothing_in_hand && !keys_tried {
+        keys_tried = true;
         // An ssh-agent on this device may log in without asking for anything.
         // Looking for one is local and quick, and only happens here, where the
         // alternative is a prompt (or, on a connection that can't prompt,
@@ -12824,7 +12932,7 @@ async fn authenticate_password_prompting<H: russh::client::Handler>(
     }
 
     loop {
-        let (password, source) = match candidates.next() {
+        let (password, source) = match again.take().or_else(|| candidates.next()) {
             Some(candidate) => candidate,
             None => {
                 if !ctx.allow_prompt || !password_offered || prompts_used >= MAX_SECRET_PROMPTS {
@@ -12891,6 +12999,35 @@ async fn authenticate_password_prompting<H: russh::client::Handler>(
                     }
                     return Ok(false);
                 }
+                // Only a key is taken now: the server wants one before the
+                // password (`AuthenticationMethods publickey,password`), and
+                // didn't look at this one. This device's keys go, then it goes
+                // again. A login that starts with nothing in hand does it in
+                // that order by itself, so this is where a password that was
+                // remembered or saved after it used to fail.
+                if !keys_tried
+                    && !remaining_methods.contains(&russh::MethodKind::Password)
+                    && remaining_methods.contains(&russh::MethodKind::PublicKey)
+                    && device_keys_available(ctx).await
+                {
+                    keys_tried = true;
+                    ctx.log("The server wants a key before the password: trying the keys this device has.", "info");
+                    match try_agent_keys(session, user, agent_auth::Offer::Rest, None, ctx).await?.into() {
+                        KeyLogin::In => return Ok(true),
+                        KeyLogin::Partial(next) if next.contains(&russh::MethodKind::Password) => {
+                            again = Some((password, source));
+                            continue;
+                        }
+                        // It asks for the password, or a code, the other way.
+                        KeyLogin::Partial(_) => {
+                            if let Some(handoff) = handoff.as_deref_mut() {
+                                *handoff = Some(KbiHandoff { password, source, save: false });
+                            }
+                            return Ok(false);
+                        }
+                        KeyLogin::Refused => {}
+                    }
+                }
                 if source == SecretSource::Cache {
                     cache_clear_secret(ctx.cache, ctx.base, slot).await;
                 }
@@ -12951,7 +13088,7 @@ async fn authenticate_key_prompting<H: russh::client::Handler>(
     saved_passphrase: Option<zeroize::Zeroizing<String>>,
     slot: SecretSlot,
     ctx: &SecretPromptCtx<'_>,
-) -> Result<bool, russh::Error> {
+) -> Result<KeyLogin, russh::Error> {
     // A security key's file can't sign, and trying would end the session: an
     // ssh-agent's copy of the key is tried instead, with no passphrase asked.
     if let Some(public) = agent_auth::security_key_file(private_key) {
@@ -12979,19 +13116,23 @@ async fn authenticate_key_prompting<H: russh::client::Handler>(
                     return node_security_key(session, user, &own_key, ctx).await;
                 }
                 return match ssh_manager::authenticate_with_key_result(session, user, keypair).await? {
-                    russh::client::AuthResult::Success => Ok(true),
+                    russh::client::AuthResult::Success => Ok(KeyLogin::In),
+                    // Accepted, with a second factor to follow.
+                    russh::client::AuthResult::Failure { remaining_methods, partial_success: true } => {
+                        Ok(KeyLogin::Partial(remaining_methods))
+                    }
+                    // russh reports a dropped connection as a failure too.
+                    russh::client::AuthResult::Failure { .. } if session.is_closed() => Err(russh::Error::Disconnect),
                     // The node's key was turned down. If the server still
                     // takes public keys, try the other keys an ssh-agent on
                     // this device holds.
-                    russh::client::AuthResult::Failure { remaining_methods, partial_success: false }
-                        if !session.is_closed() && remaining_methods.contains(&russh::MethodKind::PublicKey) =>
+                    russh::client::AuthResult::Failure { remaining_methods, .. }
+                        if remaining_methods.contains(&russh::MethodKind::PublicKey) =>
                     {
                         agent_keys_after(session, user, Some(&own_key), ctx).await
                     }
-                    // Accepted with a second factor to follow (the
-                    // keyboard-interactive fallback takes it), public keys no
-                    // longer offered, or the connection dropped: as before.
-                    russh::client::AuthResult::Failure { .. } => Ok(false),
+                    // Public keys aren't taken any more.
+                    russh::client::AuthResult::Failure { .. } => Ok(KeyLogin::Refused),
                 };
             }
             Err(KeyDecodeError::NeedsPassphrase) => {
@@ -13012,8 +13153,9 @@ async fn authenticate_key_prompting<H: russh::client::Handler>(
                     agent_checked = true;
                     if let Some(own_key) = agent_auth::key_file_public_key(private_key) {
                         match try_agent_keys(session, user, agent_auth::Offer::Only(&own_key), None, ctx).await? {
-                            Some(agent_auth::AgentOutcome::Authenticated) => return Ok(true),
-                            Some(agent_auth::AgentOutcome::PartialSuccess { .. }) => return Ok(false),
+                            found @ Some(agent_auth::AgentOutcome::Authenticated | agent_auth::AgentOutcome::PartialSuccess { .. }) => {
+                                return Ok(found.into());
+                            }
                             Some(agent_auth::AgentOutcome::NotAccepted) => {
                                 // The server turned this key down; unlocking the
                                 // file would only offer it again. Try the agent's
@@ -13024,7 +13166,8 @@ async fn authenticate_key_prompting<H: russh::client::Handler>(
                                 );
                                 return agent_keys_after(session, user, None, ctx).await;
                             }
-                            Some(agent_auth::AgentOutcome::NothingToOffer) | None => {}
+                            // Declined there, or not held: the file can still be opened.
+                            Some(agent_auth::AgentOutcome::NotSigned | agent_auth::AgentOutcome::NothingToOffer) | None => {}
                         }
                     }
                 }
@@ -13056,10 +13199,12 @@ async fn authenticate_key_prompting<H: russh::client::Handler>(
             }
             Err(KeyDecodeError::Malformed(msg)) => {
                 ctx.log(&format!("Failed to parse private key: {}", msg), "error");
-                return Err(russh::Error::from(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    msg,
-                )));
+                // Not an I/O error, which reads as "the connection dropped"
+                // and is tried again every few seconds.
+                if let Ok(mut why) = ctx.why.lock() {
+                    *why = Some(format!("The SSH key \"{key_label}\" can't be used: {msg}"));
+                }
+                return Err(russh::Error::Keys(russh::keys::Error::CouldNotReadKey));
             }
         }
     }
@@ -13211,10 +13356,12 @@ mod key_format_tests {
     // looked-and-none, so agent_available never contacts an agent.
     #[test]
     fn with_the_agent_setting_off_no_agent_is_looked_for() {
-        let off = AgentSlot::new(false, None, ConfigIdentities::default());
+        let off = AgentSlot::new(false, false, None, ConfigIdentities::default());
         let off = off.try_lock().unwrap();
         assert!(off.looked && off.agent.is_none());
-        assert!(!AgentSlot::new(true, None, ConfigIdentities::default()).try_lock().unwrap().looked);
+        assert!(!AgentSlot::new(true, false, None, ConfigIdentities::default()).try_lock().unwrap().looked);
+        // A server set to log in with an agent's keys goes before the setting.
+        assert!(!AgentSlot::new(false, true, None, ConfigIdentities::default()).try_lock().unwrap().looked);
     }
 
     // IdentitiesOnly yes keeps the agent's keys out, but not its copy of a
@@ -13223,7 +13370,7 @@ mod key_format_tests {
     fn identities_only_lets_the_agent_sign_only_for_a_named_security_key() {
         use ssh_key::private::{Ed25519Keypair, Ed25519PrivateKey};
         let only = ConfigIdentities { keys: vec!["id_ed25519_sk".into()], certs: Vec::new(), only: true };
-        assert!(!AgentSlot::new(true, None, only).try_lock().unwrap().looked);
+        assert!(!AgentSlot::new(true, false, None, only).try_lock().unwrap().looked);
         let plain = Ed25519Keypair::from(Ed25519PrivateKey::from_bytes(&[3; 32])).public;
         let named = ssh_key::PublicKey::new(ssh_key::public::KeyData::SkEd25519(ssh_key::public::SkEd25519::new(plain, "ssh:")), "");
         let plain = ssh_key::PublicKey::new(ssh_key::public::KeyData::Ed25519(plain), "");
@@ -14226,6 +14373,34 @@ fn is_password_prompt(prompt: &str, echo: bool) -> bool {
         "adgangskode", "salasana", "heslo", "jelszó", "parola", "şifre", "пароль", "密码", "密碼", "パスワード",
     ];
     PASSWORD.iter().any(|w| p.contains(w))
+}
+
+#[cfg(test)]
+mod login_end_tests {
+    use super::{classify_russh_error, ended_over_the_login, ConnectErrorKind};
+    use crate::ssh_manager::ServerGoodbye;
+
+    /// Tried again every few seconds, each time as more failed logins, until
+    /// the server bans the address.
+    #[test]
+    fn a_server_that_hangs_up_over_the_login_isnt_a_dropped_connection() {
+        let said = |text: &str| {
+            let goodbye = ServerGoodbye::default();
+            goodbye.set(text);
+            goodbye
+        };
+        let dropped = classify_russh_error(&russh::Error::Disconnect);
+        assert_eq!(dropped, ConnectErrorKind::Transport);
+        let why = ended_over_the_login(dropped, &said("Too many authentication failures")).unwrap();
+        assert_eq!(why, "The server ended the login: Too many authentication failures");
+        // Another reason, none, or no drop at all: as before.
+        assert_eq!(ended_over_the_login(dropped, &said("Server shutting down")), None);
+        assert_eq!(ended_over_the_login(dropped, &ServerGoodbye::default()), None);
+        assert_eq!(ended_over_the_login(ConnectErrorKind::Auth, &said("Too many authentication failures")), None);
+        // A key that can't be read is this device's to mend: not tried again.
+        let unreadable = classify_russh_error(&russh::Error::Keys(russh::keys::Error::CouldNotReadKey));
+        assert!(unreadable.is_auth() && !unreadable.retries());
+    }
 }
 
 #[cfg(test)]
@@ -15613,6 +15788,7 @@ async fn login_hop(
     let prompt_pending = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let prompt_pending_for_driver = std::sync::Arc::clone(&prompt_pending);
     let host_key_refusal: std::sync::Arc<std::sync::Mutex<Option<String>>> = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let goodbye = ssh_manager::ServerGoodbye::default();
 
     let handler = ssh_manager::ClientHandler {
         app: ctx.app.clone(),
@@ -15631,7 +15807,7 @@ async fn login_hop(
         attempt: ctx.attempt.clone(),
         // The watcher probes the session, not the bastion hop.
         last_heard: ssh_manager::LastHeard::default(),
-        server_goodbye: ssh_manager::ServerGoodbye::default(),
+        server_goodbye: goodbye.clone(),
         host_trust: host_trust.map(std::sync::Arc::new),
         host_key_refusal: std::sync::Arc::clone(&host_key_refusal),
     };
@@ -15710,9 +15886,10 @@ async fn login_hop(
         attempt: ctx.attempt,
         cancelled: std::sync::atomic::AtomicBool::new(false),
         save_to,
-        agent: AgentSlot::new(ctx.use_agent || via_agent, identity_agent, identities),
+        agent: AgentSlot::new(ctx.use_agent, via_agent, identity_agent, identities),
         session_unusable: std::sync::atomic::AtomicBool::new(false),
         server_time: std::sync::atomic::AtomicU64::new(0),
+        why: std::sync::Mutex::default(),
     };
     let (effective_user, user_prompted, login_cancelled) =
         match prompt_ctx.login_step(resolve_login_user(&saved_user, &host, SecretSlot::JumpUsername, &prompt_ctx)).await.flatten() {
@@ -15738,14 +15915,17 @@ async fn login_hop(
             .filter(|n| !n.trim().is_empty())
             .unwrap_or_else(|| format!("{}@{}", effective_user.as_str(), host));
         prompt_ctx
-            .login_step(authenticate_key_prompting(
+            .login_step(login_with_own_key(
                 &mut session,
                 &effective_user,
+                &host,
                 &private_key,
                 &key_label,
                 passphrase.map(Zeroizing::new),
-                SecretSlot::JumpPassphrase,
+                None,
+                (SecretSlot::JumpPassphrase, SecretSlot::JumpPassword),
                 &prompt_ctx,
+                Some(&mut handoff),
             ))
             .await
             .unwrap_or(Err(russh::Error::ConnectionTimeout))
@@ -15761,6 +15941,7 @@ async fn login_hop(
                 SecretSlot::JumpPassword,
                 &prompt_ctx,
                 Some(&mut handoff),
+                false,
             ))
             .await
             .unwrap_or(Err(russh::Error::ConnectionTimeout))
@@ -15828,9 +16009,13 @@ async fn login_hop(
         }
         Err(e) => {
             let kind = classify_russh_error(&e);
-            let is_auth = kind.is_auth();
+            let ended = ended_over_the_login(kind, &goodbye);
+            let is_auth = kind.is_auth() || ended.is_some();
             if is_auth {
                 ctx.auth_failed.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            if let Some(why) = prompt_ctx.why.lock().ok().and_then(|w| w.clone()).or(ended) {
+                return Err(format!("jump host: {why}"));
             }
             if is_auth && prompt_ctx.session_unusable.load(std::sync::atomic::Ordering::Relaxed) {
                 return Err(format!("jump host: {}", AGENT_DID_NOT_SIGN));
@@ -16660,9 +16845,10 @@ async fn initiate_connection(
                     // or one through an ssh-agent (a saved password would
                     // replace the agent).
                     save_to: if server_id > 0 && key_data.is_none() && !agent_server { SaveTarget::for_server(&app, server_id) } else { None },
-                    agent: AgentSlot::new(use_agent || via_agent, identity_agent.clone(), identities.clone()),
+                    agent: AgentSlot::new(use_agent, via_agent, identity_agent.clone(), identities.clone()),
                     session_unusable: std::sync::atomic::AtomicBool::new(false),
                     server_time: std::sync::atomic::AtomicU64::new(0),
+                    why: std::sync::Mutex::default(),
                 };
 
                 let (effective_user, user_prompted, login_cancelled) =
@@ -16698,14 +16884,17 @@ async fn initiate_connection(
                         .filter(|n| !n.trim().is_empty())
                         .unwrap_or_else(|| format!("{}@{}", effective_user.as_str(), host));
                     prompt_ctx
-                        .login_step(authenticate_key_prompting(
+                        .login_step(login_with_own_key(
                             &mut session,
                             &effective_user,
+                            &host,
                             &private_key,
                             &key_label,
                             passphrase.map(Zeroizing::new),
-                            SecretSlot::Passphrase,
+                            custom_password.map(Zeroizing::new),
+                            (SecretSlot::Passphrase, SecretSlot::Password),
                             &prompt_ctx,
+                            (allow_kbi || kbi_password_only).then_some(&mut handoff),
                         ))
                         .await
                         .unwrap_or(Err(russh::Error::ConnectionTimeout))
@@ -16713,7 +16902,8 @@ async fn initiate_connection(
                     if via_agent {
                         emit_log("This server logs in with the keys of an ssh-agent on this device.", "info");
                         if !device_keys_available(&prompt_ctx).await {
-                            emit_log(NO_AGENT_FOR_SERVER, "error");
+                            let only = prompt_ctx.agent.lock().await.identities.only;
+                            emit_log(if only { IDENTITIES_ONLY_FOR_SERVER } else { NO_AGENT_FOR_SERVER }, "error");
                         }
                     } else {
                         emit_log("Attempting Password Authentication...", "info");
@@ -16733,6 +16923,7 @@ async fn initiate_connection(
                             &prompt_ctx,
                             // Only when keyboard-interactive runs below.
                             (allow_kbi || kbi_password_only).then_some(&mut handoff),
+                            false,
                         ))
                         .await
                         .unwrap_or(Err(russh::Error::ConnectionTimeout))
@@ -17388,13 +17579,20 @@ async fn initiate_connection(
                         .await;
                     },
                     Err(e) => {
-                        let kind = classify_russh_error(&e);
+                        let mut kind = classify_russh_error(&e);
                         let target = format!("{}:{}", host, port);
                         let cancelled = prompt_ctx.cancelled.load(std::sync::atomic::Ordering::Relaxed);
+                        let ended = ended_over_the_login(kind, &server_goodbye);
+                        if ended.is_some() {
+                            kind = ConnectErrorKind::Auth;
+                        }
+                        let why = prompt_ctx.why.lock().ok().and_then(|w| w.clone()).or(ended);
                         // A cancelled passphrase prompt surfaces here as
                         // KeyIsEncrypted (an auth-kind error); name it plainly.
                         let reason = if cancelled {
                             "Login cancelled. Reconnect to try again.".to_string()
+                        } else if let Some(why) = why {
+                            why
                         } else if prompt_ctx.session_unusable.load(std::sync::atomic::Ordering::Relaxed)
                             && kind.is_auth()
                         {
@@ -25584,6 +25782,18 @@ impl ConnectErrorKind {
     fn retries(self) -> bool {
         matches!(self, Self::Transport | Self::Timeout | Self::Unreachable | Self::Unknown)
     }
+}
+
+/// What the server said when it ended the connection over the login itself:
+/// OpenSSH hangs up with "Too many authentication failures". It came out as a
+/// connection that dropped, and was tried again every few seconds, each time
+/// as another round of failed logins.
+fn ended_over_the_login(kind: ConnectErrorKind, goodbye: &ssh_manager::ServerGoodbye) -> Option<String> {
+    if !matches!(kind, ConnectErrorKind::Transport) {
+        return None;
+    }
+    let said = goodbye.take()?;
+    said.to_lowercase().contains("authentication").then(|| format!("The server ended the login: {said}"))
 }
 
 /// Map a russh error onto a `ConnectErrorKind`. Uses enum variants when the

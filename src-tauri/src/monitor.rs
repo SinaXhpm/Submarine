@@ -1084,7 +1084,7 @@ async fn log_in_with_agent<H: client::Handler>(
             "The server accepted a key from {source} but asks for more, such as a password or a code, which monitoring can't give."
         )
         .into()),
-        Ok(Ok(AgentOutcome::NotAccepted)) => Err(match agent.untried_keys() {
+        Ok(Ok(AgentOutcome::NotAccepted | AgentOutcome::NotSigned)) => Err(match agent.untried_keys() {
             0 => format!("The server didn't accept the keys from {source}. Save a password or key for this node to monitor it."),
             // The attempt budget kept some back (offer_keys logs the same).
             n => format!(
