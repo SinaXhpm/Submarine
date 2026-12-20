@@ -183,7 +183,7 @@ Most SSH clients feel like they were built a decade ago and never updated. Subma
 - **ssh-agent**: keys from Pageant, the Windows OpenSSH agent (and agents that use its pipe, such as 1Password), `SSH_AUTH_SOCK` or the `IdentityAgent` named in your config; smartcards and hardware keys work through it. A per-device switch turns it off.
 - **OpenSSH and Teleport certificates** from `~/.ssh/config`, with the CA keys in your `known_hosts` trusted
 - A **blank username** is asked for when you connect; a missing password or passphrase is asked for too
-- **Save password** on a password prompt (when the saved one is wrong, or none is saved): the typed password is kept once the login with it works, for the server, its saved login or the jump host it was asked for
+- **Save password** on a password prompt (when the saved one is wrong, or none is saved): the typed password is kept once the login with it works, for the server, its saved login or the jump host it was asked for (in a shared profile the tick starts off: everyone in it gets what is saved there)
 - **Host keys**: trust on first use with a fingerprint prompt, pinned afterwards; a changed key (or a key of a different kind than the one on file) is flagged before anything secret is sent
 - Legacy-friendly: NIST-curve and SHA-1 group-exchange key exchanges are offered, so older appliances still connect
 
@@ -294,7 +294,7 @@ The assistant's and the agents' screens are in English for now.
 ### Cloud sync (optional)
 
 - Turn it on to keep your profiles in step across your computers and your phone; sync sends **only what changed**, compressed
-- **Share a profile** with other accounts as **Owner, Editor or Viewer**; changes by others that would run something, and mass deletions, wait for your OK
+- **Share a profile** with other accounts as **Owner, Editor or Viewer**; changes by others that would run something or lead a server elsewhere, and mass deletions, wait for your OK
 - Before a sync deletes rows from one of your profiles (a deletion arrives from the server), the profile is **copied next to its file** (`<name>.submarine.bak-<time>`, the newest five kept), and the sync log says how many rows went and where the copy is
 - Use the hosted server, or **point Submarine at your own sync server** ([submarine-sync-server](https://github.com/SinaXhpm/submarine-sync-server): Docker or plain PHP hosting) in Cloud Sync → Sync server, with an optional proxy for the sync connection
 - What the server can and can't see is spelled out under [Security and privacy](#security-and-privacy)

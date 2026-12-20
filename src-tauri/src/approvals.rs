@@ -76,8 +76,11 @@ const NEW_METRIC_ITEMS: &str = "SELECT 'metric:' || json_extract(value, '$.comma
 /// deleted server takes its entries along. None of them fire for the merge
 /// engine's own writes except the deletes, which are cleanup either way.
 pub fn create_schema(conn: &Connection) -> Result<(), String> {
+    // `target` reads it: without it no move would be seen.
+    let lost_links = crate::LOST_LINKS;
     let ddl = format!(
-        "CREATE TABLE IF NOT EXISTS held_approvals (uuid TEXT NOT NULL, item TEXT NOT NULL, since INTEGER NOT NULL, PRIMARY KEY (uuid, item));
+        "{lost_links};
+         CREATE TABLE IF NOT EXISTS held_approvals (uuid TEXT NOT NULL, item TEXT NOT NULL, since INTEGER NOT NULL, PRIMARY KEY (uuid, item));
          CREATE TABLE IF NOT EXISTS held_deletions (uuid TEXT PRIMARY KEY, entity_type TEXT NOT NULL, updated_at TEXT NOT NULL, since INTEGER NOT NULL);
          CREATE TABLE IF NOT EXISTS held_wipes (uuid TEXT PRIMARY KEY, entity_type TEXT NOT NULL, updated_at TEXT NOT NULL, blob TEXT NOT NULL, since INTEGER NOT NULL);
          DROP TRIGGER IF EXISTS servers_held_au;
@@ -205,9 +208,14 @@ impl Target {
     }
 }
 
+/// A jump host that isn't here any more is still the one the server goes
+/// through (`LOST_LINKS`): its deletion moves nothing by itself, and the server
+/// isn't connected to without it (`refuse_lost_jump_host`). One that someone
+/// set to go directly says so in its record, and that is a move.
 fn target(conn: &Connection, uuid: &str) -> Option<Target> {
     conn.query_row(
-        "SELECT COALESCE(s.protocol, 'ssh'), COALESCE(s.host, ''), COALESCE(s.port, 0), COALESCE(s.proxy_type, 'none'), COALESCE(s.proxy_host, ''), COALESCE(s.proxy_port, 0), j.uuid, COALESCE(s.rdp_gateway, '')
+        "SELECT COALESCE(s.protocol, 'ssh'), COALESCE(s.host, ''), COALESCE(s.port, 0), COALESCE(s.proxy_type, 'none'), COALESCE(s.proxy_host, ''), COALESCE(s.proxy_port, 0),
+                COALESCE(j.uuid, (SELECT l.ref_uuid FROM lost_links l WHERE l.tab = 'servers' AND l.col = 'jump_host_id' AND l.uuid = s.uuid)), COALESCE(s.rdp_gateway, '')
            FROM servers s LEFT JOIN servers j ON j.id = s.jump_host_id WHERE s.uuid = ?1",
         [uuid],
         |r| {
@@ -228,6 +236,33 @@ fn target(conn: &Connection, uuid: &str) -> Option<Target> {
 /// Where a server goes now, in words: what the review of a move shows.
 pub fn target_words(conn: &Connection, uuid: &str) -> Option<String> {
     target(conn, uuid).map(|t| t.words(conn))
+}
+
+/// No connection follows a move this device's user hasn't allowed, whoever
+/// asks for it: a tab that was open already and connects again, a connection
+/// beside a tab's, the monitor. The server's own move counts, and one of the
+/// jump host it goes through. Opening the server from the list asks about it
+/// first (openServer in DesktopApp.tsx), and allowing it there lets it go.
+pub fn refuse_held_move(conn: &Connection, server_id: i64) -> Result<(), String> {
+    let mut id = server_id;
+    let mut seen = HashSet::new();
+    while seen.insert(id) {
+        let Some(uuid) = server_uuid(conn, id) else { break };
+        if let Some(was) = held_for(conn, &uuid).iter().find_map(|i| i.strip_prefix(MOVED)) {
+            let name: String = conn
+                .query_row("SELECT COALESCE(name, host, '') FROM servers WHERE id = ?1", [id], |r| r.get(0))
+                .unwrap_or_default();
+            let to = target_words(conn, &uuid).unwrap_or_default();
+            return Err(format!(
+                "{name} was changed to connect to {to}. It connected to {was}, and this device hasn't allowed the change. Allow it on the Servers page first."
+            ));
+        }
+        match conn.query_row("SELECT jump_host_id FROM servers WHERE id = ?1", [id], |r| r.get::<_, Option<i64>>(0)) {
+            Ok(Some(jump)) => id = jump,
+            _ => break,
+        }
+    }
+    Ok(())
 }
 
 fn tunnel_items_of(json: &str) -> BTreeSet<String> {
@@ -375,6 +410,12 @@ fn hold_moved(conn: &Connection, uuid: &str, was: &Target, now: &Target) -> Resu
     hold_everything(conn, uuid)
 }
 
+/// A jump host that was deleted here comes back with another address than the
+/// one it had: to the servers behind it that's a move, so it is held as one.
+pub fn hold_returned(conn: &Connection, uuid: &str, was: &str) -> Result<(), String> {
+    hold(conn, uuid, &format!("{MOVED}{was}"))
+}
+
 /// After the merge engine applied a record (`before` is the row as it was, or
 /// None for a new row): hold whatever the record newly turned on, and drop
 /// held entries for what it turned off or removed. A record that changed
@@ -504,6 +545,46 @@ pub fn held_by_server(conn: &Connection) -> HashMap<String, Vec<String>> {
         }
     }
     out
+}
+
+/// What the user had in front of them when they allowed an item whose entry
+/// doesn't say it all: the commands themselves, and where a moved server goes.
+/// The other entries carry their forward or command, and autostart has none.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct Shown {
+    pub run_on_connect: Option<String>,
+    pub run_on_connect_every: Option<bool>,
+    pub moved_to: Option<String>,
+}
+
+/// Allow `items` of a server, as the user saw them: only what they read. When
+/// a sync changed the commands or the address meanwhile, nothing is let go and
+/// the caller shows them again, as `allow_script` does. Returns the items let
+/// go; what isn't held any more is passed by.
+pub fn allow_shown(conn: &Connection, uuid: &str, items: &[String], shown: &Shown) -> Result<Vec<String>, String> {
+    let held = held_for(conn, uuid);
+    let wanted: Vec<String> = items.iter().filter(|i| held.contains(*i)).cloned().collect();
+    let as_read = wanted.iter().all(|item| {
+        if item == RUN_ON_CONNECT {
+            let now = match snapshot(conn, "servers", uuid) {
+                Some(Snapshot::Server { run_on_connect, every, .. }) => (run_on_connect, every),
+                _ => return false,
+            };
+            now == (shown.run_on_connect.clone().unwrap_or_default(), shown.run_on_connect_every.unwrap_or(false))
+        } else if item.starts_with(MOVED) {
+            target_words(conn, uuid) == shown.moved_to
+        } else {
+            true
+        }
+    });
+    if !as_read {
+        return Err("[HELD] CHANGED: this changed while you were reading it. Look at it again.".into());
+    }
+    if !wanted.is_empty() {
+        allow(conn, uuid, &wanted)?;
+    }
+    Ok(wanted)
 }
 
 /// Allow some of a server's held items, or all of them when `items` is empty.
@@ -669,6 +750,12 @@ pub fn wipe_is_held(conn: &Connection, rec: &crate::SyncRecord) -> bool {
     .is_ok()
 }
 
+/// A deletion of this row is held already: the next one that comes joins it
+/// (`hold_deletions`).
+pub fn deletion_is_held(conn: &Connection, rec: &crate::SyncRecord) -> bool {
+    conn.query_row("SELECT 1 FROM held_deletions WHERE uuid = ?1", [&rec.uuid], |_| Ok(())).is_ok()
+}
+
 /// The records held by `hold_wipe`, as they came.
 pub fn held_wipes(conn: &Connection) -> Vec<crate::SyncRecord> {
     let Ok(mut stmt) = conn.prepare("SELECT uuid, entity_type, updated_at, blob FROM held_wipes") else {
@@ -778,7 +865,7 @@ pub fn clear_foreign_schema(conn: &Connection) -> Result<(), String> {
         conn.execute_batch(&format!("DROP {kind} IF EXISTS \"{}\"", name.replace('"', "\"\"")))
             .map_err(|e| format!("[VAULT] FOREIGN_SCHEMA: {e}"))?;
     }
-    conn.execute_batch("DROP TABLE IF EXISTS held_approvals; DROP TABLE IF EXISTS held_scripts;")
+    conn.execute_batch("DROP TABLE IF EXISTS held_approvals; DROP TABLE IF EXISTS held_scripts; DROP TABLE IF EXISTS lost_links;")
         .map_err(|e| format!("[VAULT] FOREIGN_SCHEMA: {e}"))
 }
 

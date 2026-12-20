@@ -27,13 +27,22 @@ export interface QuickAuth {
   protocol?: "ssh" | FtpProtocol;
 }
 
+/** What `save_quick_connect_node` answers. */
+export interface QuickSaved {
+  id: number;
+  /** Saved without the password or key that was typed: the profile is shared. */
+  without_login: boolean;
+}
+
 interface Props {
   isOpen: boolean;
+  /** The open profile is shared, and what is added to it goes to the others. */
+  toMembers?: boolean;
   onClose: () => void;
   onConnect: (auth: QuickAuth) => void;
 }
 
-const QuickConnectModal = ({ isOpen, onClose, onConnect }: Props) => {
+const QuickConnectModal = ({ isOpen, toMembers = false, onClose, onConnect }: Props) => {
   const t = useT();
   const [protocol, setProtocolState] = useState<"ssh" | FtpProtocol>("ssh");
   const [host, setHost] = useState("");
@@ -274,6 +283,7 @@ const QuickConnectModal = ({ isOpen, onClose, onConnect }: Props) => {
 
           <p className="text-[10.5px] text-zinc-400 leading-snug pt-1">
             {t("This host is saved as a node in your root directory for reuse. Edit or remove it anytime from the node grid.")}
+            {toMembers && <> {t("This profile is shared, so everyone in it gets the host. The password or key you type here isn't saved.")}</>}
           </p>
         </div>
 

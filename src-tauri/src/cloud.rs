@@ -473,6 +473,11 @@ impl CloudState {
                 server: Some(endpoint.base.clone()),
             },
         )?;
+        // The sharing identity unlocked for another account isn't this one's:
+        // a share made with it couldn't be opened by anyone.
+        if g.email.as_deref() != Some(email.as_str()) {
+            g.forget_identity();
+        }
         g.token = Some(token);
         g.email = Some(email);
         Ok(())

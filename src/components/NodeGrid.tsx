@@ -1,4 +1,4 @@
-import { Search, Plus, Server, Folder, FolderPlus, ChevronLeft, ChevronRight, Trash2, Edit2, Zap, Check, X, Copy, GripVertical, ShieldAlert, KeyRound, Sparkles, LayoutGrid, List, History, Monitor, Terminal, TerminalSquare, Pin, PinOff, Palette } from "lucide-react";
+import { Search, Plus, Server, Folder, FolderPlus, ChevronLeft, ChevronRight, Trash2, Edit2, Zap, Check, X, CloudOff, Copy, GripVertical, ShieldAlert, KeyRound, Sparkles, LayoutGrid, List, History, Monitor, Terminal, TerminalSquare, Pin, PinOff, Palette } from "lucide-react";
 import { useState, useEffect, useLayoutEffect, useMemo, useRef, useCallback } from "react";
 import { createPortal } from "react-dom";
 import { useConfirm } from "../ui/confirm";
@@ -23,7 +23,7 @@ const VIEW_KEY = "submarine-servers-view";
 // The list's columns: name, address, type, the open tab, the buttons.
 const LIST_COLS = "grid grid-cols-[minmax(0,1.3fr)_minmax(0,1.6fr)_4.5rem_minmax(0,9rem)_8.5rem] items-center gap-3";
 
-export const NodeGrid = ({ servers, folders, credentials, serverTabs, recentServers, onForgetRecent, pinnedServers, onPinServer, localShells, onOpenLocal, activeFolderId: activeFolderIdProp, onActiveFolderChange, onOpenServer, onEditServer, onAddClick, onQuickConnect, onRemoveServer, onRemoveFolder, onRenameFolder, onFolderLook, onCreateFolder, onMoveServer, onMoveFolder, onCloneServer, onReorderServers, onAllowHeld, keyChange, onAcceptKey, shareGrant, onUnlockSharing, heldDeletions, onResolveDeletions, isMobile }: any) => {
+export const NodeGrid = ({ servers, folders, credentials, serverTabs, recentServers, onForgetRecent, pinnedServers, onPinServer, localShells, onOpenLocal, activeFolderId: activeFolderIdProp, onActiveFolderChange, onOpenServer, onEditServer, onAddClick, onQuickConnect, onRemoveServer, onRemoveFolder, onRenameFolder, onFolderLook, onCreateFolder, onMoveServer, onMoveFolder, onCloneServer, onReorderServers, onAllowHeld, keyChange, onAcceptKey, shareGrant, onUnlockSharing, shareGone, onOpenProfile, heldDeletions, onResolveDeletions, isMobile }: any) => {
   const t = useT();
   const [search, setSearch] = useState("");
   const searchRef = useRef<HTMLInputElement>(null);
@@ -1286,9 +1286,29 @@ export const NodeGrid = ({ servers, folders, credentials, serverTabs, recentServ
           </button>
         </div>
       )}
+      {/* Out of the share, or there is none any more: the profile looks as
+          ever, but nothing comes in or goes out. */}
+      {shareGone && (
+        <div role="status" className="w-full mb-4 shrink-0 flex items-center gap-3 rounded-lg border border-amber-400/25 bg-amber-400/[0.06] px-3 py-2 text-[12px] text-amber-100/90">
+          <CloudOff size={14} className="text-amber-400 shrink-0" />
+          <span className="flex-1 min-w-0">
+            {shareGone === "ended"
+              ? t("This profile isn't shared any more, so it doesn't sync. What's here stays on this device.")
+              : t("You aren't in this shared profile any more, so it doesn't sync. What's here stays on this device.")}
+          </span>
+          {onOpenProfile && (
+            <button
+              onClick={onOpenProfile}
+              className="shrink-0 px-2.5 h-7 rounded text-[11.5px] font-semibold bg-amber-400/10 border border-amber-400/30 text-amber-200 hover:bg-amber-400/20"
+            >
+              {t("Profile")}
+            </button>
+          )}
+        </div>
+      )}
       {/* The grant changed and this device couldn't open it (note_share_grant):
           it only pulls until that's sorted out. */}
-      {shareGrant && (
+      {shareGrant && !shareGone && (
         <div role="status" className="w-full mb-4 shrink-0 flex items-center gap-3 rounded-lg border border-amber-400/25 bg-amber-400/[0.06] px-3 py-2 text-[12px] text-amber-100/90">
           <KeyRound size={14} className="text-amber-400 shrink-0" />
           <span className="flex-1 min-w-0">

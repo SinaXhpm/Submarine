@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { ShieldAlert, X } from "lucide-react";
 import { useFocusTrap } from "../ui/confirm";
+import { isMove } from "../util/held";
 import { t, useT } from "../i18n";
 
 // What this device holds back until its user allows it: a change someone else
@@ -21,12 +22,12 @@ type HeldServer = {
 
 /** A move first (it's why the rest is held), then commands (they run in a shell), autostart, forwards, monitor commands. */
 const rank = (item: string) =>
-  item.startsWith("moved:") ? 0 : item === "run_on_connect" ? 1 : item === "autostart" ? 2 : item.startsWith("tunnel:") ? 3 : 4;
+  isMove(item) ? 0 : item === "run_on_connect" ? 1 : item === "autostart" ? 2 : item.startsWith("tunnel:") ? 3 : 4;
 const byRank = (a: string, b: string) => rank(a) - rank(b) || a.localeCompare(b);
 
 /** One held item, in words, with the text it would run when there is one. */
 function describe(item: string, server: HeldServer): { what: string; detail?: string } {
-  if (item.startsWith("moved:")) {
+  if (isMove(item)) {
     return {
       what: t("Now connects to {address}", { address: server.moved_to || t("a new address") }),
       detail: t("It connected to {address}. Opening it asks you first.", { address: item.slice("moved:".length) }),
@@ -56,13 +57,17 @@ function describe(item: string, server: HeldServer): { what: string; detail?: st
 
 export function HeldReview({ servers, onAllow, onClose }: {
   servers: HeldServer[];
-  onAllow: (serverId: number, items: string[]) => Promise<void>;
+  /** Allows `items` of the server as it is shown here; false when a sync
+   *  changed it meanwhile (or it failed), and nothing was allowed. */
+  onAllow: (server: HeldServer, items: string[]) => Promise<boolean>;
   onClose: () => void;
 }) {
   const t = useT();
   const panelRef = useRef<HTMLDivElement | null>(null);
   useFocusTrap(1, panelRef);
   const [busy, setBusy] = useState(false);
+  // The names of the servers whose change wasn't allowed at the last try.
+  const [notAllowed, setNotAllowed] = useState<string[]>([]);
   const held = servers.filter((s) => (s.held || []).length > 0);
 
   useEffect(() => {
@@ -78,16 +83,21 @@ export function HeldReview({ servers, onAllow, onClose }: {
     if (held.length === 0) onClose();
   }, [held.length, onClose]);
 
-  const allow = async (serverId: number, items: string[]) => {
+  // What is listed here, as it is listed: never "all there is", which may be
+  // more by now.
+  const allow = async (list: { server: HeldServer; items: string[] }[]) => {
     setBusy(true);
-    try { await onAllow(serverId, items); } finally { setBusy(false); }
+    const failed: string[] = [];
+    try {
+      for (const { server, items } of list) if (!(await onAllow(server, items))) failed.push(server.name);
+    } finally {
+      setNotAllowed(failed);
+      setBusy(false);
+    }
   };
 
   // An imported profile holds all its servers: one OK for all of them.
-  const allowEverything = async () => {
-    setBusy(true);
-    try { for (const s of held) await onAllow(s.id, []); } finally { setBusy(false); }
-  };
+  const allowEverything = () => allow(held.map((server) => ({ server, items: server.held || [] })));
 
   return createPortal(
     <div className="fixed inset-0 z-[9998] bg-black/60 backdrop-blur-sm flex items-center justify-center p-4" onClick={onClose}>
@@ -113,6 +123,11 @@ export function HeldReview({ servers, onAllow, onClose }: {
         <p className="px-4 pb-3 text-[12px] text-zinc-400 leading-relaxed">
           {t("These came from someone you share this profile with, or from a profile file you imported. Until you allow one, it doesn't run on this device: commands aren't typed, forwards stay stopped, autostart doesn't connect and monitor commands don't run. Allowing counts for this device only.")}
         </p>
+        {notAllowed.length > 0 && (
+          <p role="alert" className="mx-4 mb-3 rounded border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-[11.5px] text-rose-200 leading-relaxed">
+            {t("Not allowed, because it was changed again meanwhile: {names}. Look at it again.", { names: notAllowed.join(", ") })}
+          </p>
+        )}
         <div className="flex-1 overflow-y-auto custom-scrollbar px-4 pb-2 space-y-3">
           {held.map((s) => (
             <section key={s.id} aria-label={s.name} className="rounded-lg border border-white/10 bg-white/[0.02] p-3">
@@ -124,7 +139,7 @@ export function HeldReview({ servers, onAllow, onClose }: {
                 {(s.held || []).length > 1 && (
                   <button
                     disabled={busy}
-                    onClick={() => allow(s.id, [])}
+                    onClick={() => allow([{ server: s, items: s.held || [] }])}
                     className="shrink-0 px-2.5 h-7 rounded text-[11.5px] font-semibold bg-white/[0.04] border border-white/10 text-zinc-300 hover:bg-white/[0.08] hover:text-white disabled:opacity-50"
                   >
                     {t("Allow all")}
@@ -148,7 +163,7 @@ export function HeldReview({ servers, onAllow, onClose }: {
                       </div>
                       <button
                         disabled={busy}
-                        onClick={() => allow(s.id, [item])}
+                        onClick={() => allow([{ server: s, items: [item] }])}
                         aria-label={t("Allow: {what}", { what: d.what })}
                         className="shrink-0 px-2.5 h-7 rounded text-[11.5px] font-semibold bg-primary/15 border border-primary/40 text-primary hover:bg-primary/25 disabled:opacity-50"
                       >
