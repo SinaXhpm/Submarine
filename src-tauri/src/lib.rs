@@ -55,6 +55,7 @@ mod open_policy;
 mod known_hosts;
 mod rdp;
 mod quick_unlock;
+mod app_lock;
 mod rdp_client;
 mod rdp_files;
 mod file_clipboard;
@@ -3668,7 +3669,7 @@ async fn fill_new_profile(
     }
     .await;
     match &filled {
-        Ok(_) => leave_new_profile(db_state, Some(opened)),
+        Ok(_) => leave_new_profile(app, Some(opened)),
         Err(_) => discard_half_built_profile(app, name, Some(opened)),
     }
     filled
@@ -3694,8 +3695,7 @@ async fn fill_new_profile(
 /// opening it is what failed). If another profile has been opened since, that
 /// one stays open; only the half-built file goes.
 fn discard_half_built_profile(app: &tauri::AppHandle, name: &str, opened: Option<u64>) {
-    use tauri::Manager as _;
-    leave_new_profile(&app.state::<DbState>(), opened);
+    leave_new_profile(app, opened);
     if let Ok(p) = profile_path(app, name) {
         let _ = fs::remove_file(p);
     }
@@ -3703,15 +3703,18 @@ fn discard_half_built_profile(app: &tauri::AppHandle, name: &str, opened: Option
 
 /// Closes a profile that was only made here and never shown, unless another
 /// one has been opened since `opened`.
-fn leave_new_profile(state: &DbState, opened: Option<u64>) {
+fn leave_new_profile(app: &tauri::AppHandle, opened: Option<u64>) {
+    use tauri::Manager as _;
+    let state = app.state::<DbState>();
     let opened = opened.unwrap_or_else(|| state.generation_now());
     if state.generation_now() != opened {
         return;
     }
-    if let Err(e) = forget_open_profile(state, opened) {
+    if let Err(e) = forget_open_profile(&state, opened) {
         eprintln!("[VAULT] the new profile wasn't closed: {e}");
     }
     if let Ok(mut g) = state.active_profile.lock() { *g = None; }
+    app_lock::profile_closed(app);
 }
 
 /// New device: restore one of YOUR OWN personal cloud profiles using nothing but
@@ -7776,6 +7779,9 @@ async fn teardown_profile(
     cloud: &cloud::CloudState,
     opened: u64,
 ) -> Result<(), String> {
+    // Nothing is left to ask a passcode for.
+    app_lock::profile_closed(app);
+
     // 0. Persist any accumulated in-memory changes (chief among them:
     // cmd_history rows written by TerminalView's Enter-key handler, which
     // deliberately skip a per-keystroke fsync). Best-effort: if the vault
@@ -7969,6 +7975,7 @@ async fn delete_profile(app_handle: tauri::AppHandle, name: String, state: tauri
     folder_copy::forget(&path);
     // And its quick unlock on this device (#166), with its Windows Hello key.
     quick_unlock::forget(&app_handle, &name);
+    app_lock::forget(&app_handle, &name);
     Ok(())
 }
 
@@ -8627,6 +8634,7 @@ async fn setup_master_db_inner(
     // Whatever opens a profile comes through here: after a reload, not before
     // the teardown of what the old page left open is done (see `closing`).
     state.teardown_finished().await;
+    let typed = matches!(secret, VaultSecret::Password(_));
     let (mut password, known_key) = match secret {
         VaultSecret::Password(p) => (p, None),
         VaultSecret::Key(k) => (String::new(), Some(k)),
@@ -9090,6 +9098,12 @@ async fn setup_master_db_inner(
     }
     // Only now: what a foreign file's first unlock held is in the saved file.
     let _ = fs::remove_file(&marker);
+    // Its passcode lock on this device. A password typed just now is more than
+    // the passcode asks for.
+    app_lock::profile_opened(&app_handle, &profile_name, &salt_bytes);
+    if typed {
+        app_lock::user_verified(&app_handle);
+    }
     Ok(generation)
 }
 
@@ -30708,6 +30722,7 @@ pub fn run() {
         .manage(vnc_client::VncClients::default())
         .manage(screen_flow::ScreenFlows::default())
         .manage(detach::Detach::default())
+        .manage(app_lock::AppLock::default())
         .manage(RdpClients::default())
         // Docker live-log stream registry — keyed by frontend-issued stream id,
         // values are tokio AbortHandles so the user can stop tailing on demand.
@@ -30732,6 +30747,8 @@ pub fn run() {
         .setup(|app| {
             #[cfg(target_os = "ios")]
             keep_app_data_out_of_backups(app.handle());
+            #[cfg(target_os = "linux")]
+            app_lock::note_display();
             let cloud_state = cloud::CloudState::new(&app.handle());
             app.manage(cloud_state);
             // The Mac App Store build: the folders the user picked before.
@@ -30781,6 +30798,7 @@ pub fn run() {
             check_db_exists, setup_master_db, persist_vault,
             quick_unlock::quick_unlock_support, quick_unlock::quick_unlock_status, quick_unlock::quick_unlock_enable,
             quick_unlock::quick_unlock_disable, quick_unlock::quick_unlock,
+            app_lock::app_lock_status, app_lock::app_lock_set, app_lock::app_lock_used, app_lock::app_lock_unlock,
             list_profiles, cloud_list_sync_profiles, cloud_delete_profile, force_push_profile, select_profile, create_profile, delete_profile, close_profile,
             export_profile, import_profile_pick, import_profile_save, import_profile_bytes,
             get_secure_screen, set_secure_screen,
@@ -30880,13 +30898,21 @@ pub fn run() {
             #[cfg(mobile)]
             if let tauri::RunEvent::WindowEvent { event: window_event @ (tauri::WindowEvent::Suspended | tauri::WindowEvent::Resumed), .. } = &event {
                 use tauri::Emitter;
-                let _ = _app.emit("app-shown", matches!(window_event, tauri::WindowEvent::Resumed));
+                let shown = matches!(window_event, tauri::WindowEvent::Resumed);
+                // First: the page asks whether the lock screen is up when it
+                // hears it is back.
+                app_lock::seen(_app, !shown);
+                let _ = _app.emit("app-shown", shown);
             }
             // A window closed: the main one takes the app with it, one a tab
             // moved into may have lost it (detach.rs).
             #[cfg(desktop)]
             if let tauri::RunEvent::WindowEvent { label, event: tauri::WindowEvent::Destroyed, .. } = &event {
                 detach::destroyed(_app, label);
+            }
+            #[cfg(desktop)]
+            if let tauri::RunEvent::WindowEvent { event: tauri::WindowEvent::Focused(true), .. } = &event {
+                app_lock::window_focused(_app);
             }
             if let tauri::RunEvent::Exit = event {
                 // What is only in memory goes to the vault: the commands typed

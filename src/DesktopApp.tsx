@@ -32,6 +32,7 @@ import { SHOW_RECENT_KEY, forgetAllRecent, readPinned, readRecent, readShowRecen
 import { setFolderLooksProfile } from "./util/commandFolderLooks";
 import { SHOW_THIS_PC_KEY, listLocalShells, localShellLabel, readShowThisPc, type LocalShell } from "./util/localShells";
 import { useIsNarrow } from "./hooks/useViewport";
+import { appLocked, closeAskedWhileLocked } from "./util/appLock";
 import { IS_IOS, IS_MOBILE } from "./util/platform";
 import { FONT_FAMILY_KEY, FONT_SIZE_KEY, FONT_SIZE_REQUEST, readFontFamily, readFontSize, requestedFontSize } from "./util/terminalFont";
 import { UI_FONT_FAMILY_KEY, applyFonts, readUiFontFamily } from "./util/uiFont";
@@ -1442,6 +1443,8 @@ function DesktopApp() {
       const n = sessionsRef.current.length + Object.keys(detachedRef.current).length;
       if (n === 0) return; // nothing to lose — let the close proceed
       event.preventDefault();
+      // The question below would come up behind the lock screen.
+      if (appLocked()) { closeAskedWhileLocked(n); return; }
       const ok = await confirm({
         title: t("Close Submarine?"),
         message: tn(n, "{count} session is still connected. Closing now disconnects it and aborts any in-flight transfers.", "{count} sessions are still connected. Closing now disconnects them all and aborts any in-flight transfers."),

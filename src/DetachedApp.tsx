@@ -35,6 +35,7 @@ import {
   type Package, type Returned, type ReturnTo, type SessionPackage, type TabDragging, type TabState, type TermEnded,
   type TermState, type TerminalPackage,
 } from "./util/detach";
+import { appLocked, closeAskedWhileLocked } from "./util/appLock";
 
 const SessionView = fromWorkspace("SessionView");
 const RdpSessionView = fromWorkspace("RdpSessionView");
@@ -299,6 +300,8 @@ function DetachedWindow() {
     appWindow.onCloseRequested((event) => {
       if ((!pkgRef.current && !termRef.current) || endedRef.current) return;
       event.preventDefault();
+      // A question about it would come up behind the lock screen.
+      if (appLocked()) { closeAskedWhileLocked(1); return; }
       void goBack("close");
     }).then((fn) => { if (gone) fn(); else off = fn; }).catch(() => {});
     return () => { gone = true; off?.(); };
