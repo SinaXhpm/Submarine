@@ -17300,6 +17300,22 @@ async fn initiate_connection(
                                     if via.is_some() {
                                         tell(&reason, true);
                                     }
+                                    // The generation once more, as above: the
+                                    // teardown between the two takes its time
+                                    // (tunnels, mirrors, the tab's other
+                                    // connections, an SFTP session's close),
+                                    // and a reconnect started in that window
+                                    // has a connection of its own by now. The
+                                    // tab would freeze a session that is up,
+                                    // and its auto-reconnect would then throw
+                                    // away a connect under way. The log line
+                                    // above stays: that connection did drop.
+                                    {
+                                        let g = state_gen_w.lock().await;
+                                        if g.get(&sid_w).copied().unwrap_or(0) != my_gen {
+                                            break;
+                                        }
+                                    }
                                     let _ = app_w.emit(
                                         &format!("session-disconnected-{}", sid_w),
                                         serde_json::json!({
