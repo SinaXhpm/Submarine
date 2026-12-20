@@ -127,14 +127,16 @@ fn exe_dir() -> Option<PathBuf> {
 }
 
 /// AppImage, Flatpak or Snap: the executable lives in a read-only image, so a
-/// folder "next to it" can't be the user's own writable folder.
+/// folder "next to it" can't be the user's own writable folder. Told by the
+/// executable, not by a variable: a plain copy started from a terminal or an
+/// editor that is packaged itself has that one's variables, and its portable
+/// folder was passed over without a word.
 fn packaged_runtime() -> bool {
-    cfg!(target_os = "linux")
-        && (std::env::var_os("APPIMAGE").is_some()
-            || std::env::var_os("SNAP").is_some()
-            || std::env::var_os("FLATPAK_ID").is_some()
-            || std::env::var_os("container").is_some()
-            || Path::new("/.flatpak-info").exists())
+    let in_snap = || {
+        let snap = std::env::var_os("SNAP").filter(|v| !v.is_empty())?;
+        Some(std::env::current_exe().ok()?.starts_with(snap))
+    };
+    cfg!(target_os = "linux") && (crate::appimage::dir().is_some() || in_snap() == Some(true) || crate::about::in_flatpak())
 }
 
 /// Create and delete a probe file. Read-only media, restrictive ACLs and a

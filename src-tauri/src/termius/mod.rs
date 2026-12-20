@@ -168,11 +168,13 @@ fn installs() -> Vec<Install> {
     if let Some(home) = directories::UserDirs::new().map(|u| u.home_dir().to_path_buf()) {
         // The snap, the .deb or AppImage, and a Flatpak.
         out.push(Install { dir: home.join("snap/termius-app/current/.config/Termius"), services: &["termius-app", "Termius"] });
-        let config = std::env::var_os("XDG_CONFIG_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".config"));
-        out.push(Install { dir: config.join("Termius"), services: &["termius-app", "Termius"] });
+        // Where the variable says, and where it is without one: in a Flatpak
+        // of this app it names the sandbox's own folder, not Termius's.
+        let usual = home.join(".config");
+        let named = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()).map(PathBuf::from).filter(|dir| *dir != usual);
+        for config in named.into_iter().chain([usual]) {
+            out.push(Install { dir: config.join("Termius"), services: &["termius-app", "Termius"] });
+        }
         out.push(Install { dir: home.join(".var/app/com.termius.Termius/config/Termius"), services: &["termius-app", "Termius"] });
     }
     out

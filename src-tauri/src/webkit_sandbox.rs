@@ -89,16 +89,6 @@ pub fn is_truthy(v: &str) -> bool {
     !(v.is_empty() || v == "0" || v == "false" || v == "no" || v == "off")
 }
 
-/// Whether this executable runs from an AppImage: it lives in the folder the
-/// image is mounted on, `APPDIR`. Set by the AppImage runtime, and by the
-/// image's own AppRun hook when it runs from an extracted copy. The executable
-/// is checked, not the variable alone: a program started from a shell that the
-/// AppImage opened inherits `APPDIR` and uses its own WebKit.
-pub fn runs_from_appimage(exe: &Path, appdir: Option<&Path>) -> bool {
-    // has_root, not is_absolute: the same on Linux, and the tests run on Windows.
-    appdir.is_some_and(|dir| dir.has_root() && exe.starts_with(dir))
-}
-
 /// Run a trivial command under bwrap with the same namespace flags WebKit
 /// uses for the web process (pid/ipc/uts/net). Unprivileged bwrap adds the
 /// user namespace itself, so this also fails where user namespaces are off.
@@ -148,13 +138,7 @@ pub fn configure() {
     let opted_out = std::env::var(OPT_OUT_VAR).map(|v| is_truthy(&v)).unwrap_or(false);
     let packaged_runtime =
         Path::new("/.flatpak-info").exists() || std::env::var_os("SNAP").is_some();
-    // Both sides resolved: the hook's APPDIR comes from realpath, and
-    // current_exe() is /proc/self/exe, so a symlinked folder still matches.
-    let appdir = std::env::var_os("APPDIR")
-        .filter(|v| !v.is_empty())
-        .map(|v| Path::new(&v).canonicalize().unwrap_or_else(|_| v.into()));
-    let appimage = std::env::current_exe()
-        .is_ok_and(|exe| runs_from_appimage(&exe, appdir.as_deref()));
+    let appimage = crate::appimage::dir().is_some();
 
     match decide(user_set_webkit_var, opted_out, packaged_runtime, appimage, probe_bwrap) {
         Decision::Enable => {
@@ -220,21 +204,6 @@ mod tests {
             decide(false, false, false, false, || Err("bwrap missing".into())),
             Decision::Unavailable("bwrap missing".into())
         );
-    }
-
-    #[test]
-    fn appimage_is_told_by_where_the_executable_lives() {
-        let mount = Path::new("/tmp/.mount_SubmarXyZ12");
-        // Mounted image, and an extracted copy run through its AppRun.
-        assert!(runs_from_appimage(&mount.join("usr/bin/submarine"), Some(mount)));
-        let extracted = Path::new("/home/u/squashfs-root");
-        assert!(runs_from_appimage(&extracted.join("usr/bin/submarine"), Some(extracted)));
-        // A distro package started from a shell the AppImage opened.
-        assert!(!runs_from_appimage(Path::new("/usr/bin/submarine"), Some(mount)));
-        // A sibling folder whose name only starts the same.
-        assert!(!runs_from_appimage(Path::new("/tmp/.mount_SubmarXyZ123/usr/bin/submarine"), Some(mount)));
-        assert!(!runs_from_appimage(&mount.join("usr/bin/submarine"), None));
-        assert!(!runs_from_appimage(Path::new("usr/bin/submarine"), Some(Path::new("usr"))));
     }
 
     #[test]
