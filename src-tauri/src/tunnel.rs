@@ -936,6 +936,21 @@ where
     }
 }
 
+/// `pump_channel` for the one connection of a screen (RDP, VNC), with no limit
+/// on silence: a tab that is hidden pauses its picture, and then nothing moves
+/// for as long as nobody looks. It was cut after fifteen minutes of that. The
+/// tab ends it when it closes, and the SSH connection under it when that goes.
+pub(crate) async fn pump_screen<A>(local: &mut A, channel: &mut DrainedChannelStream)
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+{
+    let overflow = Arc::clone(&channel.overflow);
+    tokio::select! {
+        _ = tokio::io::copy_bidirectional(local, channel) => {}
+        _ = overflow.notified() => {}
+    }
+}
+
 async fn run_local_forward(
     app: AppHandle,
     session_id: String,

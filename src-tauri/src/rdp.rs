@@ -502,7 +502,7 @@ pub async fn forward_through(
                         // Bounded: a server that doesn't answer would keep its permit for good.
                         let opened = tokio::time::timeout(
                             crate::tunnel::CHANNEL_OPEN_TIMEOUT,
-                            last.channel_open_direct_tcpip(host.clone(), u32::from(port), peer.ip().to_string(), u32::from(peer.port())),
+                            last.channel_open_direct_tcpip(crate::dial::bare_host(&host).to_string(), u32::from(port), peer.ip().to_string(), u32::from(peer.port())),
                         )
                         .await
                         .unwrap_or(Err(russh::Error::ConnectionTimeout));
@@ -510,7 +510,7 @@ pub async fn forward_through(
                             Ok(channel) => {
                                 let mut sock = sock;
                                 let mut stream = crate::tunnel::drained_stream(channel);
-                                crate::tunnel::pump_channel(&mut sock, &mut stream).await;
+                                crate::tunnel::pump_screen(&mut sock, &mut stream).await;
                             }
                             Err(e) => println!("[RDP] couldn't open a channel to {host}:{port}: {e}"),
                         }

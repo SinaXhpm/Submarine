@@ -6,6 +6,7 @@ import { HeldReview } from "./HeldReview";
 import { HeldDeletions } from "./HeldDeletions";
 import { folderTree } from "../util/folderTree";
 import { tn, useT } from "../i18n";
+import { joinSentences } from "../util/sentences";
 import { ai, AI_LEVEL_EVENT, type Level } from "../util/aiApi";
 import { LevelMenu } from "./ai/LevelPicker";
 import { PROTOCOL_ICON, USUAL_PORT, TAB_DOT, avatarStyle, protocolOf } from "../util/serverLook";
@@ -765,7 +766,18 @@ export const NodeGrid = ({ servers, folders, credentials, serverTabs, recentServ
         <button
           onClick={async (e) => {
             e.stopPropagation();
-            if (await confirm({ title: t("Delete server?"), message: t("“{name}” will be removed from this profile.", { name: s.name }), destructive: true })) {
+            // Servers that go through this one can't be reached without it.
+            const behind = (servers ?? []).filter((x: any) => x.jump_host_id === s.id);
+            const message = joinSentences(
+              t("“{name}” will be removed from this profile.", { name: s.name }),
+              behind.length > 0 && tn(
+                behind.length,
+                "{names} goes through it and needs another way then.",
+                "{count} servers go through it and need another way then: {names}.",
+                { names: behind.map((x: any) => x.name).join(", ") },
+              ),
+            );
+            if (await confirm({ title: t("Delete server?"), message, destructive: true })) {
               onRemoveServer(s.id);
             }
           }}

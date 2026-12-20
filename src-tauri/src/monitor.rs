@@ -830,50 +830,15 @@ async fn open_transport(auth: &NodeAuth, connect_timeout: Duration) -> Result<Bo
         Some(choice) => Some(crate::netcard::find(choice).await?.ok_or_else(|| crate::netcard::missing(&choice.name, "this server"))?),
         None => None,
     };
-    match auth.proxy_type.as_str() {
-        "socks5" => {
-            let p_host = auth.proxy_host.as_deref().filter(|s| !s.is_empty())
-                .ok_or("SOCKS5 proxy host is empty")?;
-            let p_port = auth.proxy_port.unwrap_or(1080);
-            let proxy_addr = format!("{}:{}", p_host, p_port);
-            let stream = tokio::time::timeout(
-                connect_timeout,
-                crate::dial::socks5(p_host, p_port, (auth.host.as_str(), auth.port), card.as_ref()),
-            )
-            .await
-            .map_err(|_| format!("SOCKS5 proxy {} timed out", proxy_addr))?
-            .map_err(|e| format!("SOCKS5: {}", e))?;
-            // Socks5Stream derefs to the proxy socket (see monitor_client_config).
+    match crate::dial::Proxy::of_row(Some(&auth.proxy_type), auth.proxy_host.as_deref(), auth.proxy_port.map(i64::from))? {
+        Some(proxy) => {
+            let stream = crate::dial::through(&proxy, &auth.host, auth.port, card.as_ref(), connect_timeout)
+                .await
+                .map_err(|e| e.describe(&proxy, &auth.host, auth.port))?;
             crate::apply_tcp_keepalive(&stream);
             Ok(Box::new(stream))
         }
-        "http" => {
-            let p_host = auth.proxy_host.as_deref().filter(|s| !s.is_empty())
-                .ok_or("HTTP proxy host is empty")?;
-            let p_port = auth.proxy_port.unwrap_or(8080);
-            let proxy_addr = format!("{}:{}", p_host, p_port);
-            let mut tcp = tokio::time::timeout(
-                connect_timeout,
-                crate::dial::connect_via(p_host, p_port, card.as_ref()),
-            )
-            .await
-            .map_err(|_| format!("HTTP proxy {} timed out", proxy_addr))?
-            .map_err(|e| format!("HTTP proxy TCP: {}", e))?;
-            let _ = tcp.set_nodelay(true);
-            crate::apply_tcp_keepalive(&tcp);
-            if !crate::http_connect_host_ok(&auth.host) {
-                return Err(format!("'{}' can't be asked of an HTTP proxy: a host has no spaces or control characters.", auth.host.escape_debug()));
-            }
-            tokio::time::timeout(
-                connect_timeout,
-                crate::dial::http_tunnel(&mut tcp, &auth.host, auth.port),
-            )
-            .await
-            .map_err(|_| format!("HTTP CONNECT to {}:{} timed out", auth.host, auth.port))?
-            .map_err(|e| format!("HTTP CONNECT: {}", e))?;
-            Ok(Box::new(tcp))
-        }
-        _ => {
+        None => {
             let stream = tokio::time::timeout(
                 connect_timeout,
                 crate::dial::connect_via(&auth.host, auth.port, card.as_ref()),

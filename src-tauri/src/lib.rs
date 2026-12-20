@@ -4348,9 +4348,17 @@ mod sync_engine_tests {
         let hop = web.jump.as_deref().expect("through the jump host");
         assert_eq!((hop.host.as_str(), hop.port, hop.username.as_str(), hop.password.as_deref()), ("j.example", 2201, "jumper", Some("jpw")));
         assert_eq!(hop.name.as_deref(), Some("hop"));
-        // The jump host is reached straight, as the terminal reaches it, and has no jump host of its own.
+        // It has no proxy saved, and a jump host of its own isn't followed.
         assert_eq!(hop.proxy_type, "none");
         assert!(hop.jump.is_none());
+        // With one, it's reached through it, as when it's opened itself.
+        a.execute("UPDATE servers SET proxy_type='http', proxy_host=' px.example ', proxy_port=3128 WHERE name='hop'", []).unwrap();
+        let web = resolve_node_auth_for_monitor(&a, id("web")).unwrap();
+        let hop = web.jump.as_deref().expect("through the jump host");
+        assert_eq!((hop.proxy_type.as_str(), hop.proxy_host.as_deref(), hop.proxy_port), ("http", Some("px.example"), Some(3128)));
+        a.execute("UPDATE servers SET proxy_host='' WHERE name='hop'", []).unwrap();
+        assert!(resolve_node_auth_for_monitor(&a, id("web")).err().unwrap().contains("proxy has no host"), "not reached another way instead");
+        a.execute("UPDATE servers SET proxy_type='none' WHERE name='hop'", []).unwrap();
         // The jump host alone is a server like any other.
         let alone = resolve_node_auth_for_monitor(&a, id("hop")).unwrap();
         assert_eq!(alone.host, "j.example");
@@ -15229,6 +15237,9 @@ struct Hop {
     /// (netcard.rs): the one chosen for the server the route opens, else the
     /// jump host's own.
     card: Option<netcard::Found>,
+    /// The proxy saved with it, which it's reached through as it is when it's
+    /// opened itself.
+    proxy: Option<dial::Proxy>,
 }
 
 /// More hops than this in one route is a loop in `~/.ssh/config`.
@@ -15328,7 +15339,7 @@ async fn hop_channel<H: russh::client::Handler>(
     // that window — and deadlock the route.
     tokio::time::timeout(
         std::time::Duration::from_secs(15),
-        via.channel_open_direct_tcpip(host.to_string(), u32::from(port), "127.0.0.1", 0),
+        via.channel_open_direct_tcpip(dial::bare_host(host).to_string(), u32::from(port), "127.0.0.1", 0),
     )
     .await
     .map_err(|_| format!("the jump host didn't answer within 15 seconds when asked to reach {host}:{port}"))?
@@ -15362,11 +15373,12 @@ mod hop_channel_tests {
 /// last one to reach the real target, then keeps them all alive for the target
 /// session's lifetime (see `SshState::jump_connections`).
 ///
-/// Its own SOCKS / HTTP proxy isn't honored; what `~/.ssh/config` says about it
-/// is (its alias, agent, ProxyCommand or ProxyJump). Its host key is verified
-/// through the SAME frontend prompt as the target (events emitted under the
-/// target's `session_id`, keyed by a distinct nonce), and it supports the full
-/// key → password → keyboard-interactive auth ladder.
+/// It's reached as when it's opened itself: through the SOCKS or HTTP proxy
+/// saved with it, else as `~/.ssh/config` says (its alias, agent, ProxyCommand
+/// or ProxyJump), but not through a jump host of its own: one level. Its host
+/// key is verified through the SAME frontend prompt as the target (events
+/// emitted under the target's `session_id`, keyed by a distinct nonce), and it
+/// supports the full key → password → keyboard-interactive auth ladder.
 ///
 /// `card` is the network card chosen for the server the route opens: the
 /// connection to the jump host leaves by it. Without one, by the jump host's
@@ -15378,14 +15390,14 @@ async fn connect_jump_host(
 ) -> Result<Vec<russh::client::Handle<ssh_manager::ClientHandler>>, String> {
     // Resolve the bastion synchronously and drop the DB guard before any await
     // (rusqlite Connection is not Send).
-    let ((host, port, user, password, key_data, agent_server), jump_name, own_card) = {
+    let ((host, port, user, password, key_data, agent_server), jump_name, own_card, proxy) = {
         let guard = ctx.db.lock().map_err(|_| "[STATE] LOCK_FAILED".to_string())?;
         let conn = guard
             .as_ref()
             .ok_or_else(|| "[STATE] DATABASE_NOT_INITIALIZED".to_string())?;
         match resolve_jump_auth(conn, jump_server_id)? {
-            Some(v) => (v, server_display_name(conn, jump_server_id), server_card_choice(conn, jump_server_id)),
-            None => return Err("jump host not found".into()),
+            Some(v) => (v, server_display_name(conn, jump_server_id), server_card_choice(conn, jump_server_id), server_proxy(conn, jump_server_id)?),
+            None => return Err("the jump host this server goes through isn't there any more: choose another one, or Direct, in the server's settings".into()),
         }
     };
     let card = match card {
@@ -15400,15 +15412,25 @@ async fn connect_jump_host(
         }
     };
     let mut target = ConfigTarget::resolve(&host, port as u16, &user, jump_name).await;
-    let route = target.proxy(None);
+    let route = target.proxy(proxy.as_ref().map(|p| format!("{} proxy", p.kind.name())).as_deref());
     for line in &target.log {
         ctx.log(line, "info");
     }
     // A typed password isn't saved for a server set to log in with an
     // ssh-agent's keys, on a phone (no agent) either.
     let save_to = if key_data.is_none() && !agent_server { SaveTarget::for_server(ctx.app, jump_server_id) } else { None };
-    let hop = Hop { target, password, key_data, cache_id: format!("jump{jump_server_id}"), save_to, via_agent: cfg!(desktop) && agent_server, card };
+    let hop = Hop { target, password, key_data, cache_id: format!("jump{jump_server_id}"), save_to, via_agent: cfg!(desktop) && agent_server, card, proxy };
     reach_hop(ctx, hop, route, 0).await
+}
+
+/// The proxy saved with a server, if it has one.
+fn server_proxy(conn: &rusqlite::Connection, server_id: i32) -> Result<Option<dial::Proxy>, String> {
+    let (kind, host, port) = conn
+        .query_row("SELECT proxy_type, proxy_host, proxy_port FROM servers WHERE id = ?1", [server_id], |r| {
+            Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<i64>>(2)?))
+        })
+        .map_err(|e| format!("[DB] proxy: {e}"))?;
+    dial::Proxy::of_row(kind.as_deref(), host.as_deref(), port)
 }
 
 /// A route's hops being connected, boxed: the steps below call each other.
@@ -15466,6 +15488,7 @@ fn config_jump_chain<'a>(
                 via_agent: false,
                 // Only the first is reached from this device.
                 card: if i == 0 { card.cloned() } else { None },
+                proxy: None,
             };
             if i == 0 {
                 chain = reach_hop(ctx, hop, route, depth + 1).await?;
@@ -15512,6 +15535,18 @@ fn reach_hop<'a>(
                 let (stream, watch) = start_proxy_command(ctx.app, ctx.session_id, ctx.attempt, &command, &hop.target, &user)?;
                 Ok(vec![login_hop(ctx, hop, HopStream::Command(stream), Some(watch)).await?])
             }
+            // Its own proxy: never together with a route from its config,
+            // which it goes before (`connect_jump_host`).
+            _ if hop.proxy.is_some() => {
+                let mut hop = hop;
+                let Some(proxy) = hop.proxy.take() else { return Err("no proxy".into()) };
+                ctx.log(&format!("Connecting to jump host {host}:{port} through {}...", proxy.describe()), "info");
+                let tcp = dial::through(&proxy, &host, port, hop.card.as_ref(), Duration::from_secs(10))
+                    .await
+                    .map_err(|e| ctx.network_error(by_card(proxy_failure(&e, &proxy, &host, port), hop.card.as_ref())))?;
+                if ctx.tcp_keepalive { apply_tcp_keepalive(&tcp); }
+                Ok(vec![login_hop(ctx, hop, HopStream::Tcp(tcp), None).await?])
+            }
             _ => {
                 ctx.log(&format!("Connecting to jump host {host}:{port}..."), "info");
                 let tcp = match tokio::time::timeout(Duration::from_secs(10), dial::connect_via(&host, port, hop.card.as_ref())).await {
@@ -15541,7 +15576,7 @@ async fn login_hop(
 ) -> Result<russh::client::Handle<ssh_manager::ClientHandler>, String> {
     use tokio::time::Duration;
     // The card was for reaching it (reach_hop); the login doesn't need it.
-    let Hop { mut target, password, key_data, cache_id, save_to, via_agent, card: _ } = hop;
+    let Hop { mut target, password, key_data, cache_id, save_to, via_agent, card: _, proxy: _ } = hop;
     let identity_agent = target.identity_agent();
     let (host, port, user) = (target.host.clone(), target.port, target.user.clone());
     let identities = target.identities(&user);
@@ -16440,6 +16475,9 @@ async fn initiate_connection(
         // for the session's life.
         let route: Option<Result<Vec<russh::client::Handle<ssh_manager::ClientHandler>>, String>> =
             if let Some(jid) = jump_host_id {
+                if matches!(proxy_type.as_str(), "socks5" | "http") {
+                    emit_log("This server's own proxy isn't used: it's reached through its jump host. A proxy saved with the jump host is.", "warn");
+                }
                 emit_log(&format!("ProxyJump: routing through jump host (server id {})...", jid), "info");
                 Some(connect_jump_host(&hop_ctx, jid, card.as_ref()).await)
             } else if let Some(ssh_config::Proxy::Jump(spec)) = &config_proxy {
@@ -16489,94 +16527,26 @@ async fn initiate_connection(
         // reported on its own.)
         reach_retry = true;
         match proxy_type.as_str() {
-            "socks5" => {
-                let p_host = match proxy_host.as_ref().filter(|h| !h.is_empty()) {
-                    Some(h) => h,
-                    None => {
-                        let err_msg = "SOCKS5 Proxy Host is empty";
+            "socks5" | "http" => {
+                let saved = dial::Proxy::of_row(Some(proxy_type.as_str()), proxy_host.as_deref(), proxy_port.map(i64::from));
+                let proxy = match saved.and_then(|p| p.ok_or_else(|| "The proxy isn't set up".to_string())) {
+                    Ok(p) => p,
+                    Err(err_msg) => {
                         emit_log(&format!("Error: {}", err_msg), "error");
                         cleanup().await;
                         emit_connection_failed(&app, &attempt, &session_id_clone, serde_json::json!({"reason": err_msg, "retry": false})).await;
                         return;
                     }
                 };
-                let p_port = proxy_port.unwrap_or(1080) as u16;
-                emit_log(&format!("Connecting via SOCKS5 Proxy {}:{}...", p_host, p_port), "info");
-                
-                match tokio::time::timeout(
-                    Duration::from_secs(10),
-                    dial::socks5(p_host, p_port, (host.as_str(), port as u16), card.as_ref())
-                ).await {
-                    Ok(Ok(stream)) => {
-                        emit_log("SOCKS5 Proxy tunnel established successfully.", "success");
-                        // Socks5Stream derefs to the inner TcpStream, so the
-                        // kernel keepalive applies to the real proxy socket.
+                let kind = proxy.kind.name();
+                emit_log(&format!("Connecting via {kind} Proxy {}...", telnet::address(&proxy.host, proxy.port)), "info");
+                match dial::through(&proxy, &host, port as u16, card.as_ref(), Duration::from_secs(10)).await {
+                    Ok(stream) => {
                         if keepalives { apply_tcp_keepalive(&stream); }
+                        emit_log(&format!("{kind} Proxy tunnel established successfully."), "success");
                         Ok(Box::new(stream))
                     }
-                    Ok(Err(e)) => {
-                        Err(by_card(humanize_network_err(&e.to_string(), &host, port, "SOCKS5 proxy"), card.as_ref()))
-                    }
-                    Err(_) => {
-                        Err(format!("SOCKS5 proxy {}:{} did not respond in time", p_host, p_port))
-                    }
-                }
-            }
-            "http" => {
-                let p_host = match proxy_host.as_ref().filter(|h| !h.is_empty()) {
-                    Some(h) => h,
-                    None => {
-                        let err_msg = "HTTP Proxy Host is empty";
-                        emit_log(&format!("Error: {}", err_msg), "error");
-                        cleanup().await;
-                        emit_connection_failed(&app, &attempt, &session_id_clone, serde_json::json!({"reason": err_msg, "retry": false})).await;
-                        return;
-                    }
-                };
-                let p_port = proxy_port.unwrap_or(8080) as u16;
-                emit_log(&format!("Connecting via HTTP Proxy {}:{}...", p_host, p_port), "info");
-
-                match tokio::time::timeout(
-                    Duration::from_secs(10),
-                    dial::connect_via(p_host, p_port, card.as_ref())
-                ).await {
-                    Ok(Ok(mut tcp_stream)) => {
-                        // Disable Nagle: SSH is heavily interactive (keystrokes,
-                        // small control packets) and batching adds noticeable
-                        // round-trip latency. Ignore failures — set_nodelay is
-                        // best-effort; some platforms / virtual NICs reject it.
-                        let _ = tcp_stream.set_nodelay(true);
-                        if keepalives { apply_tcp_keepalive(&tcp_stream); }
-                        if !http_connect_host_ok(&host) {
-                            let err_msg = format!("'{}' can't be asked of an HTTP proxy: a host has no spaces or control characters.", host.escape_debug());
-                            emit_log(&format!("Error: {}", err_msg), "error");
-                            cleanup().await;
-                            emit_connection_failed(&app, &attempt, &session_id_clone, serde_json::json!({"reason": err_msg, "retry": false})).await;
-                            return;
-                        }
-                        emit_log(&format!("Requesting HTTP CONNECT tunnel to {}:{}...", host, port), "info");
-                        match tokio::time::timeout(
-                            Duration::from_secs(10),
-                            dial::http_tunnel(&mut tcp_stream, &host, port as u16)
-                        ).await {
-                            Ok(Ok(())) => {
-                                emit_log("HTTP Proxy tunnel established successfully.", "success");
-                                Ok(Box::new(tcp_stream))
-                            }
-                            Ok(Err(e)) => {
-                                Err(humanize_network_err(&e, &host, port, "HTTP CONNECT tunnel"))
-                            }
-                            Err(_) => {
-                                Err(format!("HTTP CONNECT tunnel to {}:{} timed out", host, port))
-                            }
-                        }
-                    }
-                    Ok(Err(e)) => {
-                        Err(by_card(humanize_network_err(&e.to_string(), p_host, p_port as i32, "HTTP proxy"), card.as_ref()))
-                    }
-                    Err(_) => {
-                        Err(format!("HTTP proxy {}:{} did not respond in time", p_host, p_port))
-                    }
+                    Err(e) => Err(by_card(proxy_failure(&e, &proxy, &host, port as u16), card.as_ref())),
                 }
             }
             _ => {
@@ -16620,6 +16590,9 @@ async fn initiate_connection(
                     serde_json::json!({
                         "reason": e,
                         "is_auth_error": auth,
+                        // Not this server's own login: a password typed for
+                        // another try would go to this server.
+                        "at_jump_host": auth,
                         "retry": reach_retry && !auth,
                     }),
                 )
@@ -19426,7 +19399,7 @@ async fn rdp_builtin_open(
                 // the tab connecting forever.
                 let opened = tokio::time::timeout(
                     std::time::Duration::from_secs(15),
-                    last.channel_open_direct_tcpip(host.clone(), u32::from(port), "127.0.0.1".to_string(), 0),
+                    last.channel_open_direct_tcpip(dial::bare_host(&host).to_string(), u32::from(port), "127.0.0.1".to_string(), 0),
                 )
                 .await
                 .unwrap_or_else(|_| Err(russh::Error::ConnectionTimeout));
@@ -19445,7 +19418,7 @@ async fn rdp_builtin_open(
                 let carrier = tokio::spawn(async move {
                     let mut theirs = theirs;
                     let mut stream = crate::tunnel::drained_stream(channel);
-                    crate::tunnel::pump_channel(&mut theirs, &mut stream).await;
+                    crate::tunnel::pump_screen(&mut theirs, &mut stream).await;
                 });
                 (ours, std::net::SocketAddr::from(([127, 0, 0, 1], 0)), chain, carrier)
             }
@@ -20404,8 +20377,10 @@ async fn ftp_connect(
     };
     let security = ftp::Security::of_protocol(protocol.as_deref()).ok_or_else(|| format!("{name} isn't an FTP server"))?;
     // Through an SSH server, the proxy isn't used (as for an SSH server's own
-    // jump host).
-    let proxy = if jump_id.is_some() { None } else { ftp::Proxy::of_row(proxy.0.as_deref(), proxy.1.as_deref(), proxy.2)? };
+    // jump host), which the log says.
+    let proxy = dial::Proxy::of_row(proxy.0.as_deref(), proxy.1.as_deref(), proxy.2);
+    let proxy_unused = jump_id.is_some() && !matches!(proxy, Ok(None));
+    let proxy = if jump_id.is_some() { None } else { proxy? };
     let host = host.trim().to_string();
     telnet::check_host(&host)?;
     let port = u16::try_from(port).ok().filter(|p| *p > 0).unwrap_or_else(|| security.default_port());
@@ -20437,6 +20412,9 @@ async fn ftp_connect(
             ftp::Security::Implicit => "FTPS, TLS from the start",
         };
         log(&format!("Opening the FTP server {target} ({how})..."), "info");
+        if proxy_unused {
+            log("This server's own proxy isn't used: it's reached through an SSH server. A proxy saved with that one is.", "warning");
+        }
         let card = match server_card_now(card_choice.as_ref(), &log).await {
             Ok(card) => card,
             Err(e) => {
@@ -21099,7 +21077,7 @@ async fn vnc_open(
                 // the tab connecting forever.
                 let opened = tokio::time::timeout(
                     std::time::Duration::from_secs(15),
-                    last.channel_open_direct_tcpip(host.clone(), u32::from(port), "127.0.0.1".to_string(), 0),
+                    last.channel_open_direct_tcpip(dial::bare_host(&host).to_string(), u32::from(port), "127.0.0.1".to_string(), 0),
                 )
                 .await
                 .unwrap_or_else(|_| Err(russh::Error::ConnectionTimeout));
@@ -21118,7 +21096,7 @@ async fn vnc_open(
                 let carrier = tokio::spawn(async move {
                     let mut theirs = theirs;
                     let mut stream = crate::tunnel::drained_stream(channel);
-                    crate::tunnel::pump_channel(&mut theirs, &mut stream).await;
+                    crate::tunnel::pump_screen(&mut theirs, &mut stream).await;
                 });
                 (ours, chain, carrier, Some(via_name))
             }
@@ -25652,6 +25630,17 @@ fn describe_error_kind(kind: ConnectErrorKind, target: &str) -> String {
     }
 }
 
+/// Why a connection to `host:port` through `proxy` failed, naming the end it
+/// was at: the proxy, or the server it was asked for.
+fn proxy_failure(e: &dial::ThroughError, proxy: &dial::Proxy, host: &str, port: u16) -> String {
+    match e {
+        dial::ThroughError::Proxy(e) => {
+            humanize_network_err(&e.to_string(), &proxy.host, i32::from(proxy.port), &format!("{} proxy", proxy.kind.name()))
+        }
+        dial::ThroughError::Server(_) => e.describe(proxy, host, port),
+    }
+}
+
 /// Translate raw socket / SSH error messages into something a human can act
 /// on. Most russh / tokio errors come out as "tcp: io error: ..." with the
 /// useful detail buried — this lifts the common cases up to a clear sentence
@@ -25661,7 +25650,8 @@ fn humanize_network_err(raw: &str, host: &str, port: i32, label: &str) -> String
     let target = if port > 0 { format!("{}:{}", host, port) } else { host.to_string() };
 
     if lower.contains("connection refused") {
-        return format!("{}: {} refused the connection (is the SSH server running on this port?)", label, target);
+        let what = if label.ends_with("proxy") { "proxy" } else { "SSH server" };
+        return format!("{}: {} refused the connection (is the {} running on this port?)", label, target, what);
     }
     if lower.contains("network is unreachable") || lower.contains("network unreachable") {
         return format!("{}: network is unreachable — check VPN / firewall / internet", label);
@@ -28886,6 +28876,7 @@ fn resolve_node_auth_for_monitor(
                 Some((pem, passphrase, _name)) => (Some(pem), passphrase),
                 None => (None, None),
             };
+            let j_proxy = server_proxy(conn, jid)?;
             Some(Box::new(monitor::NodeAuth {
                 host: j_host,
                 port: u16::try_from(j_port).map_err(|_| format!("the jump host's port {j_port} isn't one"))?,
@@ -28893,10 +28884,10 @@ fn resolve_node_auth_for_monitor(
                 password: j_password,
                 private_key: j_key,
                 passphrase: j_passphrase,
-                // As in the terminal: no saved proxy on the way to the jump host.
-                proxy_type: "none".into(),
-                proxy_host: None,
-                proxy_port: None,
+                // Through its own proxy, as in the terminal.
+                proxy_type: j_proxy.as_ref().map_or("none", |p| p.kind.saved()).into(),
+                proxy_host: j_proxy.as_ref().map(|p| p.host.clone()),
+                proxy_port: j_proxy.as_ref().map(|p| p.port),
                 via_agent: j_agent,
                 card: server_card_choice(conn, node_id).or_else(|| server_card_choice(conn, jid)),
                 jump: None,

@@ -22,6 +22,8 @@ import { IS_ANDROID, IS_IOS, IS_MAC, IS_MOBILE, IS_WINDOWS } from "../util/platf
 import { LookFields } from "./LookPicker";
 import { PROTOCOL_ICON, protocolOf } from "../util/serverLook";
 import { USUAL_PORTS, isFtp, type FtpProtocol, type ServerProtocol } from "../util/serverProtocol";
+import { jumpHostNamed, type JumpCandidate } from "../util/jumpHost";
+import { readUseSshConfig } from "../util/sshConfig";
 import { startupChoice, startupFields, type StartupChoice } from "../util/startupChoice";
 import { t, tn, tx, useT } from "../i18n";
 import { copyText } from "../util/clipboard";
@@ -370,6 +372,14 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
     });
   };
 
+  // What the saved jump host is when it can't be picked (any more); null: it can.
+  const lostJumpHost = ((): string | null => {
+    if (!newNode.jumpHostId) return null;
+    const via = (servers || []).find((s: any) => s.id.toString() === newNode.jumpHostId);
+    if (!via) return t("(deleted server)");
+    return (via.protocol ?? "ssh") === "ssh" ? null : t("{name} (not an SSH server)", { name: via.name });
+  })();
+
   // Fire one `add_server` per selected host. A host that named an IdentityFile
   // comes in key-authenticated; anything else lands as auth_type "custom_pass"
   // with no password — a valid row that won't connect until the user fills it
@@ -442,6 +452,8 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
     }
     // Folders by their path (Termius's groups), found or made once each.
     const folderIds = new Map<string, number | null>();
+    // The hosts that came with a jump host, by the server each became.
+    const behind: { id: number; name: string; via: string }[] = [];
     for (const host of chosen) {
       let key: ImportedSshKey | null = null;
       if (host.key && withKeys && host.protocol !== "telnet") {
@@ -560,10 +572,26 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
             // Not trusted: the first connection asks, as it would have.
           }
         }
+        if (host.proxy_jump) behind.push({ id, name: host.host_alias, via: host.proxy_jump });
         ok++;
       } catch (e: any) {
         failed++;
         lastErr = typeof e === "string" ? e : (e?.message || String(e));
+      }
+    }
+    // Their jump hosts, once all are in: one may have come with this import.
+    const noJumpHost: string[] = [];
+    if (behind.length > 0) {
+      const all = await invoke<JumpCandidate[]>("get_servers").catch(() => []);
+      for (const { id, name, via } of behind) {
+        const hop = jumpHostNamed(via, all.filter((s) => s.id !== id));
+        try {
+          if (!hop) throw new Error("not found");
+          await invoke("set_server_jump_host", { id, value: hop.id, persist: false });
+        } catch {
+          // ~/.ssh/config still says the way there, on this computer.
+          if (importSource !== "ssh" || !readUseSshConfig()) noJumpHost.push(name);
+        }
       }
     }
     // One save for all of them: each writes the whole vault, so one per host
@@ -627,6 +655,9 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
         "{count} key isn't in a form Submarine can use, so its hosts came in without it.",
         "{count} keys aren't in a form Submarine can use, so their hosts came in without them.",
       ));
+    }
+    if (noJumpHost.length > 0) {
+      notes.push(t("Not among your servers: the jump host of {names}. They connect directly until you pick one under \"Jump via\".", { names: noJumpHost.join(", ") }));
     }
     if (notes.length > 0) {
       setImportNotice(notes.join(" "));
@@ -1115,6 +1146,11 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                 onChange={e => setNewNode({ ...newNode, jumpHostId: e.target.value })}
               >
                 <option value="" className="bg-shade-1a1a1e text-zinc-500">{isSsh ? t("Direct — no jump host") : t("Direct — no SSH server")}</option>
+                {/* One that was deleted, or is another kind of server now: without
+                    its own line the box would read "Direct", which isn't so. */}
+                {lostJumpHost !== null && (
+                  <option value={newNode.jumpHostId} className="bg-shade-1a1a1e text-rose-300">{lostJumpHost}</option>
+                )}
                 {(servers || [])
                   .filter((s: any) => s.id !== newNode.id && (s.protocol ?? "ssh") === "ssh")
                   .map((s: any) => (
