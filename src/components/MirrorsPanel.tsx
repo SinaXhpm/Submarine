@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
 import {
   Plus, X, RefreshCw, AlertTriangle, FolderUp, ArrowRight, ArrowLeft, ArrowLeftRight, Square,
   FolderOpen, FileText, Trash2, Pause, Play, Check
 } from "lucide-react";
 import { IS_ANDROID, IS_MOBILE } from "../util/platform";
 import { normalizeMirror, serverRowChanged } from "../util/serverJson";
+import { clearMirrorCard, clearMirrorLog, mirrorEnded, stopMirror, useMirrorRuns, type MirrorStatus } from "../util/mirrorRuns";
 import { tk, tx, useT } from "../i18n";
 import { sentenceGap } from "../util/sentences";
 
@@ -48,51 +48,23 @@ function DirectionArrow({ direction, size = 11, className }: { direction: string
 }
 const arrowText = (direction: string) => (direction === "download" ? "←" : direction === "upload" ? "→" : "↔");
 
-// A mirror that got to its end, or failed: it is gone from the backend, so
-// its card can only be cleared.
-const ended = (s: MirrorStatus) => s.state === "done" || s.state === "error";
-// How long the card of a run that is done stays. An error's card stays until
-// it is dismissed.
+// How long the card of a run that is done stays. One with something to see to
+// (copies that failed, an error, a mirror that went with the connection) stays
+// until it is dismissed.
 const DONE_CARD_MS = 10_000;
-
-interface MirrorStatus {
-  id: string;
-  session_id: string;
-  local: string;
-  remote: string;
-  direction: string;
-  state: string;       // "starting" | "scanning" | "initial-sync" | "watching" | "done" | "error" | "stopped"
-  queue_depth: number;
-  uploaded: number;
-  downloaded: number;
-  deleted: number;
-  scanned: number;
-  transfer_total: number;
-  transfer_done: number;
-  failed: number;      // copies and deletes that failed (the log says why)
-  case_skipped: number; // names left alone: another differs only in letter case (the log names them)
-  once: boolean;      // the first sync alone, ending as "done"
-  last_event_ms: number;
-  error?: string;
-}
-
-interface MirrorLogEntry {
-  mirror_id: string;
-  ts_ms: number;
-  level: "info" | "warn" | "error";
-  event: string;       // "start" | "upload" | "soft-delete" | "delete" | "upload-fail" | ...
-  path?: string;
-  message?: string;
-}
 
 interface DryRunReport {
   entries: { path: string; size: number; action: string }[];
   total_bytes: number;
   case_clashes: string[]; // names left alone, as in MirrorStatus.case_skipped
+  left_there: string[];   // what stays on the server though the mirror would take it
 }
 
 // Why a mirror leaves names that differ only in letter case alone.
 const CASE_NOTE = tk("The folder on this device can't hold two names that differ only in letter case, like A.txt and a.txt, so the mirror leaves them alone. Rename one of each pair to mirror it.");
+
+// Why something on the server isn't copied here.
+const LEFT_THERE_NOTE = tk("These stay on the server: this device can't store the name, or a link here is in the way.");
 
 interface MirrorsPanelProps {
   sessionId: string;
@@ -107,12 +79,10 @@ interface MirrorsPanelProps {
   disabled?: boolean;
 }
 
-const LOG_CAP = 200;
-
 // A mirror's state word, as shown; the values are compared where they come in.
 const STATE_LABEL: Record<string, string> = {
   starting: tk("starting"), scanning: tk("scanning"), "initial-sync": tk("initial-sync"),
-  watching: tk("watching"), done: tk("done"), error: tk("error"), stopped: tk("stopped"),
+  watching: tk("watching"), done: tk("done"), error: tk("error"), stopped: tk("stopped"), lost: tk("stopped"),
 };
 
 // Shared status row used by every mirror card (saved + ad-hoc). Renders the
@@ -121,6 +91,8 @@ const STATE_LABEL: Record<string, string> = {
 function MirrorLiveStatus({ live }: { live: MirrorStatus }) {
   const t = useT();
   const stateBadge =
+    live.state === "lost" ||
+    (live.state === "done" && live.failed > 0) ? "bg-amber-500/15 text-amber-300" :
     live.state === "watching" ||
     live.state === "done"         ? "bg-emerald-500/15 text-emerald-300" :
     live.state === "initial-sync" ? "bg-indigo-500/15 text-indigo-300"   :
@@ -149,6 +121,7 @@ function MirrorLiveStatus({ live }: { live: MirrorStatus }) {
         )}
         {live.queue_depth > 0 && <span className="text-amber-300">{t("queue {count}", { count: live.queue_depth })}</span>}
         {live.error && <span className="text-rose-400 truncate" title={live.error}>· {live.error}</span>}
+        {live.state === "lost" && <span className="text-amber-300">{t("Stopped when the connection ended: changes since then weren't copied.")}</span>}
       </div>
       {live.state === "initial-sync" && live.transfer_total > 0 && (
         <div className="h-1 bg-white/5 rounded overflow-hidden">
@@ -159,10 +132,32 @@ function MirrorLiveStatus({ live }: { live: MirrorStatus }) {
   );
 }
 
+// Names the first sync passes over, and why, in the preview.
+function LeftAlone({ note, names }: { note: string; names: string[] }) {
+  const t = useT();
+  if (names.length === 0) return null;
+  return (
+    <div className="flex items-start gap-2 text-[10.5px] px-2.5 py-1.5 rounded border bg-amber-500/10 border-amber-500/30 text-amber-200">
+      <AlertTriangle size={12} className="mt-0.5 shrink-0" />
+      <div className="min-w-0 leading-relaxed">
+        <span className="font-semibold mr-1">{t("Heads up")}</span>
+        {t(note)}
+        <div className="font-mono mt-1 max-h-20 overflow-auto custom-scrollbar">
+          {names.slice(0, 20).map((name) => (
+            <div key={name} className="truncate">{name}</div>
+          ))}
+          {names.length > 20 && (
+            <div className="italic">{t("… {count} more", { count: names.length - 20 })}</div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 const MirrorsPanel = ({ sessionId, serverId = 0, configuredMirrors, disabled = false }: MirrorsPanelProps) => {
   const t = useT();
-  const [statuses, setStatuses] = useState<Record<string, MirrorStatus>>({});
-  const [logs, setLogs] = useState<MirrorLogEntry[]>([]);
+  const { statuses, logs } = useMirrorRuns(sessionId);
   const [error, setError] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
   const [draft, setDraft] = useState<MirrorSpec>(BLANK_MIRROR);
@@ -172,80 +167,14 @@ const MirrorsPanel = ({ sessionId, serverId = 0, configuredMirrors, disabled = f
   // again after the panel saves one (serverRowChanged) and after the server
   // form or a sync changes them.
   const allSavedMirrors: MirrorSpec[] = configuredMirrors.map(normalizeMirror);
-  // Map from configured-mirror index (by `local|remote` key) to the live
-  // mirror id while it's running. Lets us show Start vs Stop on each row
-  // without scanning statuses every render.
-  const [runningByPair, setRunningByPair] = useState<Record<string, string>>({});
+  // The live (or last) run of a saved row, so it shows Start or Stop.
+  const runOf = (m: MirrorSpec) => Object.values(statuses).find((s) => s.local === m.local && s.remote === m.remote) ?? null;
   // Active dry-run preview waiting for the user to confirm or cancel.
   // `fromForm`: started from "New mirror", not from a saved row.
   const [pending, setPending] = useState<{ spec: MirrorSpec; report: DryRunReport; fromForm: boolean } | null>(null);
   const [working, setWorking] = useState(false);
   const logScrollRef = useRef<HTMLDivElement>(null);
   const autoScrollRef = useRef(true);
-
-  const reload = async () => {
-    try {
-      const list: MirrorStatus[] = await invoke("list_mirrors", { sessionId });
-      const next: Record<string, MirrorStatus> = {};
-      const running: Record<string, string> = {};
-      for (const m of list) {
-        next[m.id] = m;
-        running[`${m.local}|${m.remote}`] = m.id;
-      }
-      setStatuses(next);
-      setRunningByPair(running);
-    } catch (e: any) {
-      setError(String(e));
-    }
-  };
-
-  useEffect(() => { reload(); /* eslint-disable-next-line */ }, [sessionId]);
-
-  useEffect(() => {
-    // Unlistened through the promise: the panel can close before it settles.
-    const sub = listen<MirrorStatus>(`mirror-update-${sessionId}`, (event) => {
-      const s = event.payload;
-      if (!s || !s.id) return;
-      setStatuses((prev) => {
-        if (s.state === "stopped") {
-          const { [s.id]: _, ...rest } = prev;
-          return rest;
-        }
-        // A new run of a pair takes the place of the card its last run left.
-        const next: Record<string, MirrorStatus> = {};
-        for (const [id, o] of Object.entries(prev)) {
-          if (id === s.id || !ended(o) || o.local !== s.local || o.remote !== s.remote) next[id] = o;
-        }
-        next[s.id] = s;
-        return next;
-      });
-      if (s.state === "stopped") {
-        setRunningByPair((prev) => {
-          const key = `${s.local}|${s.remote}`;
-          if (prev[key] !== s.id) return prev;
-          const { [key]: _, ...rest } = prev;
-          return rest;
-        });
-      } else {
-        setRunningByPair((prev) => ({ ...prev, [`${s.local}|${s.remote}`]: s.id }));
-      }
-    });
-    return () => { sub.then((fn) => fn()); };
-  }, [sessionId]);
-
-  useEffect(() => {
-    // Unlistened through the promise: the panel can close before it settles.
-    const sub = listen<MirrorLogEntry>(`mirror-log-${sessionId}`, (event) => {
-      const entry = event.payload;
-      if (!entry) return;
-      setLogs((prev) => {
-        const next = prev.length >= LOG_CAP ? prev.slice(prev.length - LOG_CAP + 1) : prev.slice();
-        next.push(entry);
-        return next;
-      });
-    });
-    return () => { sub.then((fn) => fn()); };
-  }, [sessionId]);
 
   useEffect(() => {
     const el = logScrollRef.current;
@@ -323,29 +252,21 @@ const MirrorsPanel = ({ sessionId, serverId = 0, configuredMirrors, disabled = f
     }
   };
 
-  const stopMirror = async (id: string) => {
+  const stop = async (id: string) => {
     setError(null);
-    try { await invoke("stop_mirror", { mirrorId: id }); }
+    try { await stopMirror(sessionId, id); }
     catch (e: any) { setError(String(e)); }
   };
 
   // The card of a mirror that ended: there is nothing to stop.
-  const clearEnded = (live: MirrorStatus) => {
-    setStatuses(({ [live.id]: _, ...rest }) => rest);
-    setRunningByPair((prev) => {
-      const key = `${live.local}|${live.remote}`;
-      if (prev[key] !== live.id) return prev;
-      const { [key]: _, ...rest } = prev;
-      return rest;
-    });
-  };
+  const clearEnded = (live: MirrorStatus) => clearMirrorCard(sessionId, live.id);
 
   // A card that is done clears itself after a while (one timer per run).
   const doneTimers = useRef(new Map<string, number>());
   useEffect(() => {
     const timers = doneTimers.current;
     for (const s of Object.values(statuses)) {
-      if (s.state !== "done" || timers.has(s.id)) continue;
+      if (s.state !== "done" || s.failed > 0 || timers.has(s.id)) continue;
       timers.set(s.id, window.setTimeout(() => { timers.delete(s.id); clearEnded(s); }, DONE_CARD_MS));
     }
   }, [statuses]);
@@ -371,7 +292,7 @@ const MirrorsPanel = ({ sessionId, serverId = 0, configuredMirrors, disabled = f
   };
 
   const patternHelp = t("A name with * or ? is a pattern (*.sql, v?.txt). With a / it starts at the mirrored folder (db/*.sql), and a / at the end means folders only (cache/). Other text is found anywhere in the path.");
-  const runningCount = Object.values(statuses).filter((s) => !ended(s)).length;
+  const runningCount = Object.values(statuses).filter((s) => !mirrorEnded(s)).length;
 
   return (
     <div className="flex-1 flex flex-col h-full bg-shade-09090b overflow-hidden relative">
@@ -569,23 +490,8 @@ const MirrorsPanel = ({ sessionId, serverId = 0, configuredMirrors, disabled = f
             </div>
           )}
 
-          {pending.report.case_clashes.length > 0 && (
-            <div className="flex items-start gap-2 text-[10.5px] px-2.5 py-1.5 rounded border bg-amber-500/10 border-amber-500/30 text-amber-200">
-              <AlertTriangle size={12} className="mt-0.5 shrink-0" />
-              <div className="min-w-0 leading-relaxed">
-                <span className="font-semibold mr-1">{t("Heads up")}</span>
-                {t(CASE_NOTE)}
-                <div className="font-mono mt-1 max-h-20 overflow-auto custom-scrollbar">
-                  {pending.report.case_clashes.slice(0, 20).map((name) => (
-                    <div key={name} className="truncate">{name}</div>
-                  ))}
-                  {pending.report.case_clashes.length > 20 && (
-                    <div className="italic">{t("… {count} more", { count: pending.report.case_clashes.length - 20 })}</div>
-                  )}
-                </div>
-              </div>
-            </div>
-          )}
+          <LeftAlone note={CASE_NOTE} names={pending.report.case_clashes} />
+          <LeftAlone note={LEFT_THERE_NOTE} names={pending.report.left_there} />
 
           <div className="text-[11px] text-zinc-300 bg-black/40 border border-white/5 rounded p-2 max-h-40 overflow-auto custom-scrollbar font-mono">
             {pending.report.entries.length === 0 ? (
@@ -654,9 +560,7 @@ const MirrorsPanel = ({ sessionId, serverId = 0, configuredMirrors, disabled = f
           <div className="text-[11px] font-semibold text-zinc-500 px-1 pt-1">{t("Saved on this node")}</div>
         )}
         {allSavedMirrors.map((m, i) => {
-          const key = `${m.local}|${m.remote}`;
-          const liveId = runningByPair[key];
-          const live = liveId ? statuses[liveId] : null;
+          const live = runOf(m);
           return (
             <div key={`saved-${i}`} className="rounded border border-white/5 bg-white/[0.02] p-2 font-mono text-[11px]">
               <div className="flex items-center gap-2">
@@ -664,9 +568,9 @@ const MirrorsPanel = ({ sessionId, serverId = 0, configuredMirrors, disabled = f
                 <span className="text-zinc-300 truncate flex-1">{m.local}</span>
                 <DirectionArrow direction={m.direction} className="text-zinc-500 shrink-0" />
                 <span className="text-zinc-400 truncate flex-1">{m.remote}</span>
-                {live && !ended(live) ? (
+                {live && !mirrorEnded(live) ? (
                   <button
-                    onClick={() => stopMirror(live.id)}
+                    onClick={() => stop(live.id)}
                     title={t("Stop mirror")}
                     className="p-0.5 rounded hover:bg-white/10 text-zinc-400 hover:text-rose-400 shrink-0"
                   >
@@ -711,7 +615,7 @@ const MirrorsPanel = ({ sessionId, serverId = 0, configuredMirrors, disabled = f
                 <span className="text-zinc-300 truncate flex-1">{live.local}</span>
                 <DirectionArrow direction={live.direction} className="text-zinc-500 shrink-0" />
                 <span className="text-zinc-400 truncate flex-1">{live.remote}</span>
-                {ended(live) ? (
+                {mirrorEnded(live) ? (
                   <button aria-label={t("Dismiss")}
                     onClick={() => clearEnded(live)}
                     className="p-0.5 rounded hover:bg-white/10 text-zinc-400 hover:text-zinc-200 shrink-0"
@@ -720,7 +624,7 @@ const MirrorsPanel = ({ sessionId, serverId = 0, configuredMirrors, disabled = f
                   </button>
                 ) : (
                   <button aria-label={t("Stop mirror")}
-                    onClick={() => stopMirror(live.id)}
+                    onClick={() => stop(live.id)}
                     className="p-0.5 rounded hover:bg-white/10 text-zinc-400 hover:text-rose-400 shrink-0"
                   >
                     <Square size={11} />
@@ -746,7 +650,7 @@ const MirrorsPanel = ({ sessionId, serverId = 0, configuredMirrors, disabled = f
             <FileText size={11} /> {t("Log")} <span className="text-zinc-600 font-normal">({logs.length})</span>
           </span>
           <button
-            onClick={() => setLogs([])}
+            onClick={() => clearMirrorLog(sessionId)}
             title={t("Clear log")}
             className="p-1 text-zinc-500 hover:text-rose-400 rounded hover:bg-white/5"
           >
