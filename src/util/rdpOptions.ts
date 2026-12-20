@@ -16,6 +16,12 @@ export interface RdpOptions {
   /** The window's size when not full screen. */
   width: number;
   height: number;
+  /** The full screen covers all of this computer's screens. */
+  allMonitors: boolean;
+  /** The bar at the top of the full screen (Remote Desktop Connection's). */
+  connectionBar: boolean;
+  /** The RDP app's colour depth; the built-in client has its own (`colors`). */
+  appColors: RdpColors;
   /** Share the clipboard. In the built-in client: text, this device's only
    *  when pasted into the server (see rdpClipboard.ts). */
   clipboard: boolean;
@@ -65,7 +71,7 @@ export const RDP_OPTIONS_KEY = "submarine-rdp-options";
 
 // What Remote Desktop Connection does on its own, files kept private.
 export const DEFAULT_RDP_OPTIONS: RdpOptions = {
-  app: "system", fullScreen: true, width: 1600, height: 900, clipboard: true, drives: false, allowNoNla: false,
+  app: "system", fullScreen: true, width: 1600, height: 900, allMonitors: false, connectionBar: true, appColors: 32, clipboard: true, drives: false, allowNoNla: false,
   colors: 32, effects: "standard", network: "lan", remoteFx: false, resolution: 1, pauseHidden: true,
   share: "off", sharePath: "", shareReadOnly: false, sharedFor: "",
 };
@@ -194,6 +200,9 @@ export function readRdpOptions(uuid?: string | null): RdpOptions {
     if (typeof kept.fullScreen === "boolean") o.fullScreen = kept.fullScreen;
     if (Number.isFinite(kept.width)) o.width = Number(kept.width);
     if (Number.isFinite(kept.height)) o.height = Number(kept.height);
+    if (typeof kept.allMonitors === "boolean") o.allMonitors = kept.allMonitors;
+    if (typeof kept.connectionBar === "boolean") o.connectionBar = kept.connectionBar;
+    if (RDP_COLOR_CHOICES.some((c) => c.value === kept.appColors)) o.appColors = kept.appColors as RdpColors;
     if (typeof kept.clipboard === "boolean") o.clipboard = kept.clipboard;
     if (typeof kept.drives === "boolean") o.drives = kept.drives;
     if (typeof kept.allowNoNla === "boolean") o.allowNoNla = kept.allowNoNla;
@@ -243,7 +252,10 @@ export function forgetRdpOptions(uuid: string): void {
 /** One line for the RDP tab: "Full screen · clipboard shared · files not shared". */
 export function describeRdpOptions(o: RdpOptions): string {
   return [
-    o.fullScreen ? t("Full screen") : t("Window {width}×{height}", { width: o.width, height: o.height }),
+    !o.fullScreen
+      ? t("Window {width}×{height}", { width: o.width, height: o.height })
+      : o.allMonitors ? t("Full screen on all monitors") : t("Full screen"),
+    ...(o.appColors === 32 ? [] : [t("{bits}-bit colour", { bits: o.appColors })]),
     o.clipboard ? t("clipboard shared") : t("clipboard not shared"),
     o.drives ? t("files shared") : t("files not shared"),
   ].join(" · ");
