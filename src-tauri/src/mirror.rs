@@ -659,7 +659,16 @@ async fn sftp_download_file(
         .map_err(|e| format!("local create {:?}: {}", tmp_path, e))?;
     let mut buf = vec![0u8; 64 * 1024];
     loop {
-        let n = handle.read(&mut buf).await.map_err(|e| format!("sftp read: {}", e))?;
+        let n = match handle.read(&mut buf).await {
+            Ok(n) => n,
+            Err(e) => {
+                // As for a write below: the part file goes, so a download
+                // that fails doesn't leave one behind on every run.
+                drop(f);
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                return Err(format!("sftp read: {}", e));
+            }
+        };
         if n == 0 { break; }
         if let Err(e) = f.write_all(&buf[..n]).await {
             // Best-effort: drop the partial tmp file so it doesn't linger.
@@ -1773,9 +1782,10 @@ impl RemoteTree {
 /// path that the upload pass will create. We hard-skip `.submarine-trash`
 /// so the soft-delete archive never gets dragged back into the local
 /// tree. What the filter skips is left out (a folder with all in it), and
-/// plain files it doesn't take. A link or an entry of no type stays in, as it
-/// may be a folder with files the filter takes (see `RemoteTree::hides`);
-/// remote_only leaves it out.
+/// plain files it doesn't take. An entry of no type stays in, as it may be a
+/// folder with files the filter takes (see `RemoteTree::hides`); remote_only
+/// leaves it out. A link counts as the file it leads to, and as unread when it
+/// leads to anything else.
 ///
 /// An explicit stack of (folder, depth), as in sftp_download_dir. Boxed
 /// recursion moves the future to the heap but not the polling: every wake goes
@@ -1841,7 +1851,35 @@ async fn walk_remote(
             if filter.skips(&rel, false) { continue; }
             if entry.file_type().is_file() && !filter.keeps(&rel, false) { continue; }
             path_bytes = path_bytes.saturating_add(rel.len());
-            tree.found.insert(rel.clone(), entry.metadata());
+            // A listing tells about a link, not about what it leads to, so the
+            // server is asked. A link to a folder is no file to download: the
+            // server would open the folder and every read of it fail, leaving
+            // a part file behind, run after run. It is left where it is and
+            // hides what is below it, as a folder that won't list does. The
+            // file a link leads to is compared by its own size and time, not
+            // by the link's, which differ from them and would send it again
+            // every run.
+            let mut attr = entry.metadata();
+            if attr.file_type() == FileType::Symlink {
+                // A link whose name the filter wouldn't take as a file is no
+                // download either way, so it isn't asked about at all.
+                let to = if filter.keeps(&rel, false) {
+                    sftp.metadata(remote_path.as_str()).await.ok()
+                } else {
+                    None
+                };
+                match to {
+                    Some(to) if to.file_type() == FileType::File => attr = to,
+                    // A folder, something special, a link to nothing, or one
+                    // the server won't follow: left alone, not copied, and
+                    // hiding what is below it in case it leads to a folder.
+                    _ => {
+                        tree.unread.insert(rel);
+                        continue;
+                    }
+                }
+            }
+            tree.found.insert(rel.clone(), attr);
 
             if entry.file_type().is_dir() {
                 if filter.skips(&rel, true) { continue; }
@@ -3282,8 +3320,51 @@ mod tests {
         .await;
         let found = scan(&lab, &root, false).await;
         std::fs::remove_dir_all(&root).unwrap();
-        // (The link itself counts as a file only the server has, as ever.)
-        assert_eq!(found, [moved("data", "download-new"), moved("data/mine.txt", "upload-new")]);
+        // The link itself is left where it is: a link the server won't follow
+        // is no file to download, and the folder it stands for is already here.
+        assert_eq!(found, [moved("data/mine.txt", "upload-new")]);
+    }
+
+    // A link to a folder: downloading it would open the folder, fail at the
+    // first read and leave a part file behind, over and over.
+    #[tokio::test]
+    async fn a_link_to_a_folder_on_the_server_is_not_a_file_to_download() {
+        let lab = Lab::new(
+            &[("/srv", Dir), ("/srv/releases", Dir), ("/srv/releases/x.txt", File), ("/srv/current", Link)],
+            &[("/srv/current", "/srv/releases")],
+            &[],
+        )
+        .await;
+        let mut tree = RemoteTree::default();
+        walk_remote(&lab.sftp, "/srv", "/srv", &Filter::default(), &mut tree, &mut 0, &mut HashSet::new(), Tidy::default())
+            .await
+            .unwrap();
+        // The folder it stands for is there to mirror; the link is not a file.
+        assert_eq!(tree.found.keys().collect::<Vec<_>>(), ["releases", "releases/x.txt"]);
+        // It hides what is below it, so local copies there are asked about one
+        // by one instead of taken for files only this device has.
+        assert!(tree.hides("current"));
+        assert_eq!(lab.stats(), ["STAT /srv/current"]);
+    }
+
+    // The file a link leads to is compared by that file's size and time; the
+    // link's own say nothing, and sent it again on every run.
+    #[tokio::test]
+    async fn a_link_to_a_file_on_the_server_is_the_file_it_leads_to() {
+        let root = scan_root("filelink");
+        as_on_the_server(&root, "now.log");
+        let lab = Lab::new(
+            &[("/srv", Dir), ("/srv/2026.log", File), ("/srv/now.log", Link)],
+            &[("/srv/now.log", "/srv/2026.log")],
+            &[],
+        )
+        .await;
+        let found = scan(&lab, &root, false).await;
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(found, [moved("2026.log", "download-new")]);
+        // Asked about once, by the walk of the server, not again by the local
+        // one: the listing can't speak for a link, the answer can.
+        assert_eq!(lab.stats(), ["STAT /srv/now.log"]);
     }
 
     // It may hold copies a look at each one still finds, and calling those new

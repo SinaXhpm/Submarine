@@ -390,14 +390,20 @@ struct TextLog {
     /// The parameter and intermediate bytes of the CSI sequence being read,
     /// up to [`CSI_MAX`].
     csi: Vec<u8>,
+    /// What the log file already holds of this line, written while it waited
+    /// for its end. Those characters can't be taken back, so an edit of them
+    /// is written as the line again, below the copy the file has.
+    logged: Vec<char>,
 }
 
 /// A CSI sequence this long or longer is none of the ones that change the line.
 const CSI_MAX: usize = 16;
 
 impl TextLog {
+    /// Whether the line holds anything the log file doesn't have yet, written
+    /// or edited since the last time it was written out.
     fn has_open_line(&self) -> bool {
-        !self.line.is_empty()
+        self.line.len() != self.logged.len() || !self.line.starts_with(&self.logged)
     }
 
     fn feed(&mut self, data: &[u8], out: &mut Vec<u8>) {
@@ -546,26 +552,43 @@ impl TextLog {
         }
         self.cursor += 1;
         if self.line.len() >= MAX_LINE {
+            // A line this long is cut here; the rest starts a new one.
             self.end_open_line(out);
+            self.start_line();
         }
     }
 
     /// A line break: the line is written without the spaces at its end.
     fn end_line(&mut self, out: &mut Vec<u8>) {
-        let line: String = self.line.drain(..).collect();
-        out.extend_from_slice(line.trim_end_matches([' ', '\t']).as_bytes());
+        self.write_rest(out, true);
         out.push(b'\n');
-        self.cursor = 0;
+        self.start_line();
     }
 
     /// Writes the line so far without ending it (a prompt waiting for input,
-    /// or the log ending): what comes next goes after it.
+    /// or the log ending): what comes next goes after it. The line stays as it
+    /// is, so what the file has of it can still be edited.
     fn end_open_line(&mut self, out: &mut Vec<u8>) {
-        if self.line.is_empty() {
-            return;
+        self.write_rest(out, false);
+    }
+
+    /// Writes what the file doesn't have of the line yet. An edit of what it
+    /// already has can't be taken back, so the copy it has is ended with a
+    /// line break and the line written again from its start.
+    fn write_rest(&mut self, out: &mut Vec<u8>, ending: bool) {
+        if !self.line.starts_with(&self.logged) {
+            out.push(b'\n');
+            self.logged.clear();
         }
-        let line: String = self.line.drain(..).collect();
-        out.extend_from_slice(line.as_bytes());
+        let rest: String = self.line[self.logged.len()..].iter().collect();
+        let rest = if ending { rest.trim_end_matches([' ', '\t']) } else { &rest };
+        out.extend_from_slice(rest.as_bytes());
+        self.logged.clone_from(&self.line);
+    }
+
+    fn start_line(&mut self) {
+        self.line.clear();
+        self.logged.clear();
         self.cursor = 0;
     }
 }
@@ -644,6 +667,58 @@ mod tests {
         // A typed character rubbed out: backspace, space, backspace.
         assert_eq!(text(&[b"$ lsx\x08 \x08\r\n"]), "$ ls\n");
         assert_eq!(text(&[b"abc\rX\n"]), "Xbc\n");
+    }
+
+    #[test]
+    fn a_line_the_file_already_has_is_written_again_once_it_changes() {
+        // The wait writes a line that hasn't ended (a prompt, a command half
+        // typed). Those characters are in the file; a later edit of them can't
+        // take them back, so the line comes again below the copy it has.
+        let mut log = TextLog::default();
+        let mut out = Vec::new();
+        log.feed(b"$ sl", &mut out);
+        assert!(log.has_open_line());
+        log.end_open_line(&mut out);
+        assert!(!log.has_open_line(), "nothing to write while the line is unchanged");
+        log.feed(b"\x08\x08ls", &mut out);
+        assert!(log.has_open_line());
+        log.feed(b"\r\n", &mut out);
+        assert_eq!(String::from_utf8(out).unwrap(), "$ sl\n$ ls\n");
+        // A progress line redrawn after the wait wrote it.
+        let mut log = TextLog::default();
+        let mut out = Vec::new();
+        log.feed(b"10%\r", &mut out);
+        log.end_open_line(&mut out);
+        log.feed(b"100%\r\n", &mut out);
+        assert_eq!(String::from_utf8(out).unwrap(), "10%\n100%\n");
+    }
+
+    #[test]
+    fn a_note_in_between_leaves_what_the_file_has_of_the_line_alone() {
+        // A note about output that wasn't logged takes the end of the file.
+        // The line it interrupted is in there once, as far as it got; the rest
+        // of it follows below the note, rather than being written again.
+        let mut log = TextLog::default();
+        let mut out = Vec::new();
+        log.feed(b"$ ls", &mut out);
+        log.end_open_line(&mut out);
+        out.extend_from_slice(b"\n=== note ===\n");
+        log.feed(b" -la\n", &mut out);
+        assert_eq!(String::from_utf8(out).unwrap(), "$ ls\n=== note ===\n -la\n");
+    }
+
+    #[test]
+    fn a_line_the_file_has_is_only_added_to_while_it_grows() {
+        let mut log = TextLog::default();
+        let mut out = Vec::new();
+        for chunk in [&b"$ "[..], b"ls", b" -la"] {
+            log.feed(chunk, &mut out);
+            log.end_open_line(&mut out);
+        }
+        log.feed(b"\r\n", &mut out);
+        // The spaces at the end of a line go, those inside it stay.
+        log.feed(b"one two  \n", &mut out);
+        assert_eq!(String::from_utf8(out).unwrap(), "$ ls -la\none two\n");
     }
 
     #[test]
