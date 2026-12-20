@@ -8,9 +8,9 @@ import { useSlideOverFocus } from "../ui/slideOverFocus";
 import { FormError, unsavedQuestion, useUnsavedGuard } from "../ui/slideOverForm";
 import { useBackdropClose } from "../ui/backdrop";
 import { folderTree } from "../util/folderTree";
-import { DEFAULT_RDP_OPTIONS, RDP_BUILTIN_EXPERIMENTAL, RDP_WINDOW_SIZES, type RdpOptions } from "../util/rdpOptions";
+import { DEFAULT_RDP_OPTIONS, RDP_BUILTIN_EXPERIMENTAL, RDP_COLOR_CHOICES, RDP_WINDOW_SIZES, type RdpColors, type RdpOptions } from "../util/rdpOptions";
 import { DEFAULT_SESSION_KEEP } from "../util/sessionKeep";
-import { SwitchRow } from "./FormRows";
+import { ChoiceRow, SwitchRow } from "./FormRows";
 import { RdpShareFields, RdpSpeedFields } from "./RdpOptionFields";
 import { VncSpeedFields } from "./VncOptionFields";
 import { NetworkCardField } from "./NetworkCardField";
@@ -1309,6 +1309,30 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                       {!o.fullScreen && !known && <option value={size} className="bg-shade-1a1a1e">{o.width} × {o.height}</option>}
                     </select>
                   </div>
+                  {o.fullScreen && (
+                    <SwitchRow
+                      label={t("Use all monitors")}
+                      hint={t("The full screen covers all of this computer's screens.")}
+                      checked={o.allMonitors}
+                      onChange={(allMonitors) => set({ allMonitors })}
+                    />
+                  )}
+                  {/* Remote Desktop Connection's own: the RDP apps of the others have bars of their own. */}
+                  {o.fullScreen && IS_WINDOWS && (
+                    <SwitchRow
+                      label={t("Show the connection bar")}
+                      hint={t("The bar at the top of the full screen, with the server's name and the button to leave it. Without it, Ctrl+Alt+Break does that.")}
+                      checked={o.connectionBar}
+                      onChange={(connectionBar) => set({ connectionBar })}
+                    />
+                  )}
+                  <ChoiceRow
+                    label={t("Colours")}
+                    hint={t("Fewer bits is less to send; smooth gradients may show bands.")}
+                    value={o.appColors}
+                    onChange={(v) => set({ appColors: Number(v) as RdpColors })}
+                    choices={RDP_COLOR_CHOICES}
+                  />
                   <div className="flex items-center justify-between gap-3">
                     <div className="min-w-0">
                       <div className="text-[11px] font-bold text-zinc-300">{t("Share the clipboard")}</div>
