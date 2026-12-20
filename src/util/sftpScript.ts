@@ -19,7 +19,7 @@ import { listen } from "@tauri-apps/api/event";
 import { t, tn } from "../i18n";
 import { localJoin, localRoot } from "../fs/localPath";
 import { markBusy } from "./detach";
-import { IS_WINDOWS } from "./platform";
+import { IS_MAC, IS_WINDOWS } from "./platform";
 import { joinSentences } from "./sentences";
 
 export type ScriptCmd =
@@ -446,17 +446,23 @@ async function localItems(run: Run, word: string): Promise<Item[] | null> {
   return null;
 }
 
+// A target typed with a slash at its end names a folder. When there is none,
+// the line fails, as in psftp: the copy would become a file of that name, and
+// the next file sent there would take its place.
+const namesFolder = (word: string, local: boolean) => (local && IS_WINDOWS ? /[\\/]$/ : /\/$/).test(word);
+
 let transfers = 0;
 // A download or upload, overwriting what's there. Its name lets Stop cancel
 // it; the backend registers it a moment after the call starts, so Stop asks
-// again until it ends.
+// again until it ends. What a folder's copy left out is told as a warning.
 async function transfer(run: Run, cmd: string, args: Record<string, unknown>) {
   checkStop(run);
   const name = `script${Date.now().toString(36)}n${++transfers}`;
   run.transfer = `${run.sid}~${name}`;
   const again = window.setInterval(() => { if (run.stopped) cancelTransfer(run); }, 300);
   try {
-    await remote(run, cmd, { ...args, overwrite: true, transferId: name });
+    const leftOut = await remote<string | null>(run, cmd, { ...args, overwrite: true, transferId: name });
+    if (leftOut) warn(run, leftOut);
   } catch (e) {
     // Stopped here, or from its card in the file pane.
     if (run.stopped || String(e) === "cancelled") {
@@ -487,6 +493,8 @@ async function download(run: Run, src: string, isDir: boolean, dest: string | nu
     const target = lpath(run, dest);
     if (!isDir && (await localKind(target)) === "dir") {
       localPath = shown = localJoin(target, name);
+    } else if (!isDir && namesFolder(dest, true)) {
+      throw new Error(notFolderHere(target));
     } else {
       localPath = shown = target;
       saveAs = true;
@@ -508,6 +516,8 @@ async function upload(run: Run, src: string, isDir: boolean, dest: string | null
     const target = rpath(run, dest);
     if (!isDir && (await remoteKind(run, target)) === "dir") {
       remotePath = shown = remoteJoin(target, name);
+    } else if (!isDir && namesFolder(dest, false)) {
+      throw new Error(notFolderOnServer(target));
     } else {
       remotePath = shown = target;
       saveAs = isDir;
@@ -542,6 +552,7 @@ async function removeDir(run: Run, path: string) {
 }
 
 const notFolderOnServer = (path: string) => t('"{path}" isn\'t a folder on the server.', { path });
+const notFolderHere = (path: string) => t('"{path}" isn\'t a folder on this device.', { path });
 
 async function runLine(run: Run, cmd: ScriptCmd): Promise<void> {
   switch (cmd.op) {
@@ -560,7 +571,7 @@ async function runLine(run: Run, cmd: ScriptCmd): Promise<void> {
     }
     case "lcd": {
       const target = lpath(run, cmd.path);
-      if ((await localKind(target)) !== "dir") return fail(run, t('"{path}" isn\'t a folder on this device.', { path: target }));
+      if ((await localKind(target)) !== "dir") return fail(run, notFolderHere(target));
       run.lcwd = target;
       return ok(run, t("Local folder: {path}", { path: target }));
     }
@@ -603,7 +614,12 @@ async function runLine(run: Run, cmd: ScriptCmd): Promise<void> {
       return upload(run, src, kind === "dir", cmd.dest);
     }
     case "mget":
-    case "mput":
+    case "mput": {
+      // Two names that differ only in letter case have one place on these
+      // disks: the second file would take the first one's, and both would
+      // read as downloaded.
+      const oneCase = cmd.op === "mget" && (IS_WINDOWS || IS_MAC);
+      const places = new Map<string, string>();
       for (const word of cmd.srcs) {
         const found = cmd.op === "mget" ? await remoteItems(run, word) : await localItems(run, word);
         for (const item of found ?? []) {
@@ -611,10 +627,20 @@ async function runLine(run: Run, cmd: ScriptCmd): Promise<void> {
             warn(run, t("Skipped the folder {path}: use {command} -r for folders.", { path: item.path, command: cmd.op }));
             continue;
           }
+          if (oneCase) {
+            const place = remoteName(item.path).toLowerCase();
+            const other = places.get(place) ?? item.path;
+            if (other !== item.path) {
+              fail(run, t("{path} wasn't downloaded: on this device its name is the same as that of {other}.", { path: item.path, other }));
+              continue;
+            }
+            places.set(place, item.path);
+          }
           await step(run, () => (cmd.op === "mget" ? download(run, item.path, item.isDir, null) : upload(run, item.path, item.isDir, null)));
         }
       }
       return;
+    }
     case "rm":
       for (const word of cmd.paths) {
         const found = isWild(splitLast(word, false).name) ? await remoteItems(run, word) : [{ path: rpath(run, word), isDir: false }];
@@ -667,6 +693,9 @@ async function runLine(run: Run, cmd: ScriptCmd): Promise<void> {
       const dest = rpath(run, cmd.dest);
       const into = (await remoteKind(run, dest)) === "dir";
       if (!into && sources.length > 1) return fail(run, notFolderOnServer(dest));
+      // "archive/" that isn't there: a file would become it. A folder may
+      // get its new name with a slash.
+      if (!into && namesFolder(cmd.dest, false) && (await remoteKind(run, sources[0])) !== "dir") return fail(run, notFolderOnServer(dest));
       // The backend makes a missing folder for a rename; a script's mv doesn't.
       if (!into && (await remoteKind(run, remoteParent(dest))) !== "dir") return fail(run, notFolderOnServer(remoteParent(dest)));
       for (const from of sources) {

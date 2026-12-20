@@ -3348,12 +3348,9 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
           />
         )}
 
-        {/* Tool side panel. MirrorsPanel stays mounted even when the user
-            pops over to SFTP / Ports / CMDS so its live status, log, and
-            event subscriptions don't reset every tool switch — a mirror in
-            initial-sync used to "look like it restarted" because the React
-            tree was torn down. Other tools still conditional-render: they
-            don't carry live state worth preserving across switches. Each tool
+        {/* Tool side panel. Each tool is there only while it shows: what has to
+            outlive a switch is kept outside it (a mirror's state and log in
+            util/mirrorRuns, a script's run in util/sftpScript). Each tool
             has its own error boundary: one that crashes leaves the others and
             the tab's terminals alone. */}
         <div

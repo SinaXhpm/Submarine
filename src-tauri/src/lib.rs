@@ -18289,7 +18289,7 @@ async fn mirror_files(ssh: &SshState, session_id: &str) -> Result<mirror::Files,
         if !live.info.mlsd && !live.info.mdtm {
             return Err("This FTP server doesn't give exact file times (it has neither MLSD nor MDTM), so a mirror can't tell which copy is newer.".into());
         }
-        return Ok(mirror::Files::Ftp { sftp: Arc::clone(&live.sftp), exact: live.info.mlsd });
+        return Ok(mirror::Files::Ftp { sftp: Arc::clone(&live.sftp), exact: live.info.mlsd, at_once: live.transfers_at_once() });
     }
     let conns = ssh.connections.lock().await;
     conns.get(session_id).cloned().map(mirror::Files::Ssh).ok_or_else(|| "Session not connected".to_string())
@@ -24530,10 +24530,11 @@ async fn upload_dir_file(
 fn walk_upload_tree(
     root: &std::path::Path,
     cancel: &std::sync::atomic::AtomicBool,
-) -> Result<(Vec<(std::path::PathBuf, String, u64)>, Vec<String>, u64), Option<String>> {
+) -> Result<(Vec<(std::path::PathBuf, String, u64)>, Vec<String>, u64, u64), Option<String>> {
     let mut files = Vec::new();
     let mut dirs = Vec::new();
     let mut total_bytes: u64 = 0;
+    let mut links: u64 = 0;
     let mut stack: Vec<std::path::PathBuf> = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
@@ -24555,11 +24556,13 @@ fn walk_upload_tree(
                 let size = path.metadata().map(|m| m.len()).unwrap_or(0);
                 total_bytes = total_bytes.saturating_add(size);
                 files.push((path, rel, size));
+            } else if ft.is_symlink() {
+                // Not followed, as in sftp_download_dir, but told.
+                links = links.saturating_add(1);
             }
-            // Symlinks and other types skipped — same as sftp_download_dir.
         }
     }
-    Ok((files, dirs, total_bytes))
+    Ok((files, dirs, total_bytes, links))
 }
 
 /// How many folders a folder download lists at once. A listing is at least
@@ -24574,8 +24577,30 @@ struct DownloadTree {
     /// Each file: its remote path, its path below the root, its size.
     files: Vec<(String, String, u64)>,
     total_bytes: u64,
-    /// Names left out, for the note on the finished card.
+    /// Left out, for `left_out_note`: names this device can't have, and links.
     skipped_names: u64,
+    skipped_links: u64,
+}
+
+impl DownloadTree {
+    /// Keeps one of each set of files that have the same place on a disk that
+    /// ignores case (`Report.csv`, `report.csv`), and returns the names of the
+    /// others: one after the other they'd take the first one's place, and all
+    /// of them would count as downloaded.
+    fn drop_case_clashes(&mut self) -> Vec<String> {
+        let mut places = std::collections::HashSet::new();
+        let mut dropped = Vec::new();
+        let total_bytes = &mut self.total_bytes;
+        self.files.retain(|(_, rel, size)| {
+            let first = places.insert(rel.to_lowercase());
+            if !first {
+                *total_bytes = total_bytes.saturating_sub(*size);
+                dropped.push(rel.clone());
+            }
+            first
+        });
+        dropped
+    }
 }
 
 /// Walks the remote tree under `remote_root` into `tree`, `at_once` folders at
@@ -24672,9 +24697,11 @@ async fn walk_download_tree(
                     let size = entry.metadata().size.unwrap_or(0);
                     tree.total_bytes = tree.total_bytes.saturating_add(size);
                     tree.files.push((full, rel, size));
+                } else if entry.file_type() == russh_sftp::protocol::FileType::Symlink {
+                    // Not followed, the same conservative policy as the
+                    // mirror module's, but told.
+                    tree.skipped_links = tree.skipped_links.saturating_add(1);
                 }
-                // Symlinks and other types skipped — same conservative policy
-                // as the mirror module.
             }
         }
     }
@@ -24928,7 +24955,7 @@ async fn sftp_download_dir(
     overwrite: Option<bool>,
     transfer_id: Option<String>,
     save_as: Option<bool>,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     use tauri::Emitter;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -25045,26 +25072,23 @@ async fn sftp_download_dir(
             return Err(msg);
         }
     }
-    let DownloadTree { files, total_bytes, skipped_names } = tree;
-
-    // Shown on the finished transfer card when the walk skipped names.
-    let skipped_note = skipped_names_note(skipped_names);
-
-    if files.is_empty() {
-        // Still create the (empty) destination folder so the UI sees the
-        // shape — otherwise the user sees "done" with nothing to show for it.
-        let _ = tokio::fs::create_dir_all(&local_root).await;
-        emit_progress(0, 0, "done", skipped_note);
-        return Ok(());
-    }
 
     // Phase 2: download. The local destination tree is rooted at
     // {parent}/{folder_name}/... so multi-level files preserve their
     // structure. Create each parent directory lazily right before we open
-    // the file.
+    // the file. (An empty folder is made too: without it "done" would have
+    // nothing to show for itself.)
     if let Err(e) = tokio::fs::create_dir_all(&local_root).await {
-        emit_progress(0, total_bytes, "error", Some(format!("create {}: {}", local_root.display(), e)));
+        emit_progress(0, tree.total_bytes, "error", Some(format!("create {}: {}", local_root.display(), e)));
         return Err(format!("create root: {}", e));
+    }
+    let same_place = if mirror::folds_case(&local_root) { tree.drop_case_clashes() } else { Vec::new() };
+    let DownloadTree { files, total_bytes, skipped_names, skipped_links } = tree;
+    // Shown on the finished transfer card, and in a script's log.
+    let left_out = left_out_note(skipped_names, skipped_links, &same_place);
+    if files.is_empty() {
+        emit_progress(0, 0, "done", left_out.clone());
+        return Ok(left_out);
     }
 
     let transferred = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -25089,8 +25113,8 @@ async fn sftp_download_dir(
     let got = transferred.load(Ordering::Relaxed);
     match ended {
         DirFilesEnd::Done => {
-            emit_progress(got, total_bytes, "done", skipped_note);
-            Ok(())
+            emit_progress(got, total_bytes, "done", left_out.clone());
+            Ok(left_out)
         }
         DirFilesEnd::Stopped(_) => {
             emit_progress(got, total_bytes, "cancelled", None);
@@ -25293,7 +25317,7 @@ async fn sftp_upload_dir(
     overwrite: Option<bool>,
     transfer_id: Option<String>,
     save_as: Option<bool>,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     use tauri::Emitter;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -25370,7 +25394,7 @@ async fn sftp_upload_dir(
         let (root, cancel) = (local_root.clone(), Arc::clone(&cancel));
         tokio::task::spawn_blocking(move || walk_upload_tree(&root, &cancel)).await
     };
-    let (files, mut dirs, total_bytes) = match walked {
+    let (files, mut dirs, total_bytes, links) = match walked {
         Ok(Ok(walked)) => walked,
         Ok(Err(None)) => {
             emit_progress(0, 0, "cancelled", None);
@@ -25385,11 +25409,20 @@ async fn sftp_upload_dir(
             return Err(e.to_string());
         }
     };
+    let left_out = left_out_note(0, links, &[]);
     let at_once = files_at_once(&state, &session_id).await;
 
     // Phase 2: mkdir the destination folder, then each enumerated subdir, a
-    // level at a time (a parent before its children), a few at once.
-    let _ = sftp.create_dir(&remote_root).await;
+    // level at a time (a parent before its children), a few at once. One that
+    // is there already is fine. A refusal isn't: for a folder without files
+    // nothing after this would notice it.
+    if let Err(e) = sftp.create_dir(&remote_root).await {
+        if !sftp.metadata(&remote_root).await.is_ok_and(|m| m.is_dir()) {
+            let msg = format!("mkdir {}: {}", remote_root, e);
+            emit_progress(0, total_bytes, "error", Some(msg.clone()));
+            return Err(msg);
+        }
+    }
     dirs.sort_by_key(|d| d.matches('/').count());
     for level in dirs.chunk_by(|a, b| a.matches('/').count() == b.matches('/').count()) {
         if cancel.load(Ordering::Relaxed) {
@@ -25444,8 +25477,8 @@ async fn sftp_upload_dir(
     }
 
     if files.is_empty() {
-        emit_progress(0, 0, "done", None);
-        return Ok(());
+        emit_progress(0, 0, "done", left_out.clone());
+        return Ok(left_out);
     }
 
     // Phase 3: the files, DIR_FILES_AT_ONCE at a time, with a shared progress
@@ -25475,8 +25508,8 @@ async fn sftp_upload_dir(
     let sent = transferred.load(Ordering::Relaxed);
     match ended {
         DirFilesEnd::Done => {
-            emit_progress(sent, total_bytes, "done", None);
-            Ok(())
+            emit_progress(sent, total_bytes, "done", left_out.clone());
+            Ok(left_out)
         }
         DirFilesEnd::Stopped(notes) => {
             emit_progress(sent, total_bytes, "cancelled", (!notes.is_empty()).then(|| notes.join(" ")));
@@ -27957,18 +27990,31 @@ fn own_remote_folder(remote_path: &str) -> Result<String, String> {
     }
 }
 
-/// The note on a finished folder-download card when the walk skipped names
-/// this computer can't store (see is_safe_dir_entry_name) or folders the path
-/// policy refuses.
-fn skipped_names_note(skipped: u64) -> Option<String> {
-    match skipped {
-        0 => None,
-        1 => Some("1 item skipped: its name or place isn't allowed on this computer".into()),
-        n => Some(format!(
-            "{} items skipped: their names or places aren't allowed on this computer",
-            n
+/// What a folder's copy left out, for its finished card and a script's log:
+/// names this computer can't store (see is_safe_dir_entry_name) or folders the
+/// path policy refuses, links, and files whose place another one has. `None`:
+/// nothing.
+fn left_out_note(names: u64, links: u64, same_place: &[String]) -> Option<String> {
+    let mut parts = Vec::new();
+    match names {
+        0 => {}
+        1 => parts.push("1 item skipped: its name or place isn't allowed on this computer".to_string()),
+        n => parts.push(format!("{n} items skipped: their names or places aren't allowed on this computer")),
+    }
+    match links {
+        0 => {}
+        1 => parts.push("1 link skipped: links aren't followed".to_string()),
+        n => parts.push(format!("{n} links skipped: links aren't followed")),
+    }
+    match same_place {
+        [] => {}
+        [one] => parts.push(format!("{one} skipped: another file's name is the same on this computer but for upper and lower case")),
+        [one, rest @ ..] => parts.push(format!(
+            "{one} and {} more skipped: other files' names are the same on this computer but for upper and lower case",
+            rest.len()
         )),
     }
+    (!parts.is_empty()).then(|| parts.join(". "))
 }
 
 /// A local path the way it is shown and handed back to us. On Windows,
@@ -30083,9 +30129,25 @@ mod tests {
     }
 
     #[test]
-    fn skipped_names_note_counts() {
-        assert_eq!(skipped_names_note(0), None);
-        assert!(skipped_names_note(1).unwrap().starts_with("1 item skipped"));
-        assert!(skipped_names_note(7).unwrap().starts_with("7 items skipped"));
+    fn a_folders_copy_says_what_it_left_out() {
+        assert_eq!(left_out_note(0, 0, &[]), None);
+        assert!(left_out_note(1, 0, &[]).unwrap().starts_with("1 item skipped"));
+        assert!(left_out_note(7, 0, &[]).unwrap().starts_with("7 items skipped"));
+        assert_eq!(left_out_note(0, 1, &[]).unwrap(), "1 link skipped: links aren't followed");
+        let all = left_out_note(2, 3, &["a/report.csv".into(), "b".into()]).unwrap();
+        assert!(all.contains("2 items skipped") && all.contains(". 3 links skipped") && all.contains(". a/report.csv and 1 more skipped"), "{all}");
+    }
+
+    #[test]
+    fn two_names_with_one_place_on_this_disk_are_one_download() {
+        let file = |rel: &str, size| (format!("/srv/{rel}"), rel.to_string(), size);
+        let mut tree = DownloadTree {
+            files: vec![file("Report.csv", 10), file("report.csv", 20), file("Q1/a.txt", 1), file("q1/A.txt", 2), file("q1/b.txt", 4)],
+            total_bytes: 37,
+            ..Default::default()
+        };
+        assert_eq!(tree.drop_case_clashes(), ["report.csv", "q1/A.txt"]);
+        assert_eq!(tree.files.iter().map(|f| f.1.as_str()).collect::<Vec<_>>(), ["Report.csv", "Q1/a.txt", "q1/b.txt"]);
+        assert_eq!(tree.total_bytes, 15);
     }
 }
