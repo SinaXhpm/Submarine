@@ -1202,6 +1202,43 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                       )}
                     </div>
                   )}
+                  {/* RD Gateway (#475): synced with the server, like the rest of its route;
+                      for the built-in client and for an RDP app that reads .rdp files
+                      (rdp.rs, GATEWAY_NOT_HERE for the others). A computer only. */}
+                  {!IS_MOBILE && (
+                    <div className="space-y-1.5">
+                      <div className="flex justify-between items-center gap-3">
+                        <label htmlFor="rdp-gateway" className="text-[11px] font-bold text-zinc-400 shrink-0">{t("RD Gateway")}</label>
+                        <input
+                          id="rdp-gateway"
+                          className="flex-1 min-w-0 h-9 bg-shade-1a1a1e rounded-lg px-3 text-[12px] text-zinc-300 border border-white/10 outline-none focus:border-primary/50 focus:bg-shade-232328 transition-all shadow-inner"
+                          placeholder="gateway.example.com"
+                          autoCapitalize="off"
+                          autoCorrect="off"
+                          spellCheck={false}
+                          value={newNode.rdpGateway || ""}
+                          onChange={(e) => setNewNode({ ...newNode, rdpGateway: e.target.value })}
+                        />
+                      </div>
+                      <p className="text-[10.5px] text-zinc-500 leading-snug ml-1">
+                        {t("Leave it empty to connect straight. The gateway is reached over HTTPS, on port 443 unless another is given.")}
+                      </p>
+                      {(newNode.rdpGateway || "").trim() && (
+                        <div className="flex justify-between items-center gap-3">
+                          <label htmlFor="rdp-gateway-login" className="text-[11px] font-bold text-zinc-400 shrink-0">{t("Gateway login")}</label>
+                          <select
+                            id="rdp-gateway-login"
+                            className="flex-1 min-w-0 h-9 bg-shade-1a1a1e rounded-lg px-3 text-[12px] text-zinc-300 border border-white/10 outline-none focus:border-primary/50 focus:bg-shade-232328 transition-all shadow-inner"
+                            value={newNode.rdpGatewayLogin || ""}
+                            onChange={(e) => setNewNode({ ...newNode, rdpGatewayLogin: e.target.value })}
+                          >
+                            <option value="" className="bg-shade-1a1a1e text-zinc-300">{t("Same as the server")}</option>
+                            {credentials?.map((c: any) => <option key={c.id} value={c.id.toString()} className="bg-shade-1a1a1e text-zinc-300">{c.name} ({c.username})</option>)}
+                          </select>
+                        </div>
+                      )}
+                    </div>
+                  )}
                   {builtin ? (<>
                     <div role="note" className="flex gap-2 p-2.5 rounded-lg border border-amber-500/25 bg-amber-500/5 text-[10.5px] leading-snug text-amber-200/90">
                       <FlaskConical size={13} className="shrink-0 mt-px text-amber-300" aria-hidden="true" />

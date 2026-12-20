@@ -11,7 +11,7 @@
 //! allows it, or changes that value themselves.
 //!
 //! The same goes for where a server connects to (`host`, `port`, `protocol`,
-//! its proxy and jump host): what was allowed for one address isn't allowed
+//! its proxy, jump host and RD Gateway): what was allowed for one address isn't allowed
 //! for another, so a move holds the move itself and all of the above again. A
 //! held move doesn't stop the server from connecting: opening it asks first
 //! (`hold_moved`).
@@ -95,7 +95,7 @@ pub fn create_schema(conn: &Connection) -> Result<(), String> {
            DELETE FROM held_approvals WHERE uuid = NEW.uuid AND item LIKE '{MOVED}%'
              AND (NEW.host IS NOT OLD.host OR NEW.port IS NOT OLD.port OR NEW.protocol IS NOT OLD.protocol
                   OR NEW.proxy_type IS NOT OLD.proxy_type OR NEW.proxy_host IS NOT OLD.proxy_host OR NEW.proxy_port IS NOT OLD.proxy_port
-                  OR NEW.jump_host_id IS NOT OLD.jump_host_id);
+                  OR NEW.jump_host_id IS NOT OLD.jump_host_id OR NEW.rdp_gateway IS NOT OLD.rdp_gateway);
          END;
          CREATE TRIGGER servers_held_ad AFTER DELETE ON servers FOR EACH ROW WHEN OLD.uuid IS NOT NULL
          BEGIN DELETE FROM held_approvals WHERE uuid = OLD.uuid; END;
@@ -171,7 +171,8 @@ pub enum Snapshot {
 }
 
 /// Where a server's connections go: what a move changes. `jump` is the jump
-/// host's uuid, `proxy` is empty with no proxy.
+/// host's uuid, `proxy` is empty with no proxy, `gateway` an RDP server's RD
+/// Gateway (#475), empty with none: the gateway gets the login.
 #[derive(PartialEq)]
 pub struct Target {
     protocol: String,
@@ -179,6 +180,7 @@ pub struct Target {
     port: i64,
     proxy: String,
     jump: Option<String>,
+    gateway: String,
 }
 
 impl Target {
@@ -196,13 +198,16 @@ impl Target {
         if !self.proxy.is_empty() {
             out += &format!(" through the proxy {}", self.proxy);
         }
+        if !self.gateway.is_empty() {
+            out += &format!(" through the RD Gateway {}", self.gateway);
+        }
         out
     }
 }
 
 fn target(conn: &Connection, uuid: &str) -> Option<Target> {
     conn.query_row(
-        "SELECT COALESCE(s.protocol, 'ssh'), COALESCE(s.host, ''), COALESCE(s.port, 0), COALESCE(s.proxy_type, 'none'), COALESCE(s.proxy_host, ''), COALESCE(s.proxy_port, 0), j.uuid
+        "SELECT COALESCE(s.protocol, 'ssh'), COALESCE(s.host, ''), COALESCE(s.port, 0), COALESCE(s.proxy_type, 'none'), COALESCE(s.proxy_host, ''), COALESCE(s.proxy_port, 0), j.uuid, COALESCE(s.rdp_gateway, '')
            FROM servers s LEFT JOIN servers j ON j.id = s.jump_host_id WHERE s.uuid = ?1",
         [uuid],
         |r| {
@@ -213,6 +218,7 @@ fn target(conn: &Connection, uuid: &str) -> Option<Target> {
                 port: r.get(2)?,
                 proxy: if kind.is_empty() || kind == "none" { String::new() } else { format!("{kind} {host}:{port}") },
                 jump: r.get(6)?,
+                gateway: r.get(7)?,
             })
         },
     )
@@ -807,7 +813,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE servers(id INTEGER PRIMARY KEY, name TEXT, host TEXT, port INTEGER, proxy_type TEXT, proxy_host TEXT, proxy_port INTEGER, tunnels TEXT, autostart INTEGER NOT NULL DEFAULT 0,
-                                  run_on_connect TEXT NOT NULL DEFAULT '', run_on_connect_every INTEGER, auto_open INTEGER, jump_host_id INTEGER, protocol TEXT, position INTEGER NOT NULL DEFAULT 0, uuid TEXT);
+                                  run_on_connect TEXT NOT NULL DEFAULT '', run_on_connect_every INTEGER, auto_open INTEGER, jump_host_id INTEGER, protocol TEXT, rdp_gateway TEXT, position INTEGER NOT NULL DEFAULT 0, uuid TEXT);
              CREATE TABLE monitor_configs(node_id INTEGER PRIMARY KEY, enabled_metrics TEXT, custom_metrics TEXT, paused INTEGER NOT NULL DEFAULT 1, uuid TEXT);
              CREATE TABLE scripts(id INTEGER PRIMARY KEY, title TEXT, body TEXT, keep_going INTEGER, uuid TEXT);
              CREATE TABLE known_hosts(id INTEGER PRIMARY KEY, host TEXT, port INTEGER, fingerprint TEXT, key_type TEXT);
@@ -947,7 +953,7 @@ mod tests {
         let old = Connection::open_in_memory().unwrap();
         old.execute_batch(
             "CREATE TABLE servers(id INTEGER PRIMARY KEY, name TEXT, host TEXT, port INTEGER, proxy_type TEXT, proxy_host TEXT, proxy_port INTEGER, tunnels TEXT, autostart INTEGER NOT NULL DEFAULT 0,
-                                  run_on_connect TEXT NOT NULL DEFAULT '', jump_host_id INTEGER, protocol TEXT, uuid TEXT);
+                                  run_on_connect TEXT NOT NULL DEFAULT '', jump_host_id INTEGER, protocol TEXT, rdp_gateway TEXT, uuid TEXT);
              CREATE TABLE monitor_configs(node_id INTEGER PRIMARY KEY, custom_metrics TEXT, uuid TEXT);
              CREATE TABLE sync_flags(key TEXT PRIMARY KEY, val INTEGER NOT NULL);",
         )
@@ -1134,6 +1140,8 @@ mod tests {
             ("protocol='serial', host='COM3'", "COM3 (SERIAL)"),
             ("proxy_type='socks5', proxy_host='p.example', proxy_port=1080", "old.example:22 through the proxy socks5 p.example:1080"),
             ("jump_host_id=2", "old.example:22 through jump"),
+            // An RDP server's RD Gateway gets the login (#475).
+            ("rdp_gateway='gw.example'", "old.example:22 through the RD Gateway gw.example"),
         ] {
             let conn = with_allowed_server();
             merge_set(&conn, "u1", set);
