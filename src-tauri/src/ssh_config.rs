@@ -161,7 +161,7 @@ impl Env for RealEnv {
         if !meta.is_file() || meta.len() > MAX_CONFIG_BYTES {
             return None;
         }
-        std::fs::read_to_string(path).ok()
+        std::fs::read(path).ok().map(text_of)
     }
     fn list(&self, dir: &Path) -> Vec<String> {
         let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
@@ -170,6 +170,19 @@ impl Env for RealEnv {
             .take(MAX_GLOB)
             .filter_map(|e| e.file_name().into_string().ok())
             .collect()
+    }
+}
+
+/// The text of an OpenSSH file. A byte that isn't UTF-8 (a comment saved in
+/// an old Windows code page) is read as `�`, where it used to make the whole
+/// file count as missing. The mark some Windows editors put at the start goes:
+/// with it the first `Host` line isn't one, and its settings would count for
+/// every server.
+pub(crate) fn text_of(bytes: Vec<u8>) -> String {
+    let text = String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+    match text.strip_prefix('\u{feff}') {
+        Some(rest) => rest.to_string(),
+        None => text,
     }
 }
 
@@ -459,7 +472,7 @@ fn yes_no(v: &str) -> Option<bool> {
 }
 
 /// `Directive value` or `Directive=value`.
-fn split_directive(line: &str) -> (&str, &str) {
+pub(crate) fn split_directive(line: &str) -> (&str, &str) {
     match line.find(|c: char| c.is_whitespace() || c == '=') {
         Some(i) => (&line[..i], line[i..].trim_start_matches(|c: char| c.is_whitespace() || c == '=')),
         None => (line, ""),
@@ -467,13 +480,16 @@ fn split_directive(line: &str) -> (&str, &str) {
 }
 
 /// The arguments of a line, split on whitespace, a double-quoted one kept
-/// whole. Backslashes are left as they are (Windows paths are full of them).
-fn arguments(rest: &str) -> Vec<String> {
+/// whole, up to a comment (a word that starts with `#`), as OpenSSH.
+/// Backslashes are left as they are (Windows paths are full of them).
+pub(crate) fn arguments(rest: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut chars = rest.trim().chars().peekable();
     while let Some(&c) = chars.peek() {
         if c.is_whitespace() {
             chars.next();
+        } else if c == '#' {
+            break;
         } else if c == '"' {
             chars.next();
             out.push(chars.by_ref().take_while(|&c| c != '"').collect());
@@ -492,7 +508,7 @@ fn arguments(rest: &str) -> Vec<String> {
     out
 }
 
-fn first_argument(rest: &str) -> Option<String> {
+pub(crate) fn first_argument(rest: &str) -> Option<String> {
     arguments(rest).into_iter().next().filter(|a| !a.is_empty())
 }
 
@@ -1079,6 +1095,16 @@ mod tests {
     }
 
     #[test]
+    fn a_comment_at_the_end_of_a_line_is_no_argument() {
+        let text = "Host web # db\n  User root # not \"admin\n  IdentityFile \"~/my #1 key\"  # the new one\n  ProxyCommand nc %h %p # kept\n";
+        let c = cfg(text, "web");
+        assert_eq!((c.user.as_deref(), c.identity_files.as_slice()), (Some("root"), &["~/my #1 key".to_string()][..]));
+        // OpenSSH hands the whole line to the shell, comment and all.
+        assert_eq!(c.proxy, Some(Proxy::Command("nc %h %p # kept".into())));
+        assert_eq!(cfg(text, "db"), HostConfig::default());
+    }
+
+    #[test]
     fn comments_and_other_settings_are_ignored() {
         let c = cfg("# IdentityAgent /commented.sock\nHost *\n  ForwardAgent no\n  identityagent   /x.sock   \n", "h");
         assert_eq!(c.identity_agent.as_deref(), Some("/x.sock"));
@@ -1134,6 +1160,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(home.join(".ssh").join("config")).unwrap();
         assert_eq!(evaluate(&env, &Lookup { address: "real".into(), name: None, user: None }), None);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// As Windows editors save it: a mark in front of the first line, and a
+    /// comment in an old code page. The first `Host` still is one (its settings
+    /// would count for every server else), and the file is read at all.
+    #[test]
+    fn a_config_saved_by_a_windows_editor_is_read() {
+        let home = std::env::temp_dir().join(format!("sublab-sshcfg-odd-{}", std::process::id()));
+        std::fs::create_dir_all(home.join(".ssh")).unwrap();
+        let mut bytes = "\u{feff}Host web\r\n  HostName 10.1.1.1\r\n  User root # B".as_bytes().to_vec();
+        bytes.extend_from_slice(b"\xfcro\r\nHost db\r\n  Port 2201\r\n");
+        std::fs::write(home.join(".ssh").join("config"), bytes).unwrap();
+        let env = RealEnv { home: home.to_string_lossy().into_owned() };
+        let cfg = |address: &str| evaluate(&env, &lookup(address)).expect("read");
+        assert_eq!((cfg("web").hostname.as_deref(), cfg("web").user.as_deref()), (Some("10.1.1.1"), Some("root")));
+        assert_eq!((cfg("db").hostname, cfg("db").port), (None, Some(2201)));
+        assert_eq!(cfg("other"), HostConfig::default());
         let _ = std::fs::remove_dir_all(&home);
     }
 

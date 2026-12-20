@@ -39,14 +39,11 @@ pub(crate) fn key_type_family(key_type: &str) -> String {
 }
 
 /// The plain host key offered by the server, or `None` for a host
-/// CERTIFICATE. Certificates are refused, fail-closed: there is no CA trust
-/// store yet (no `@cert-authority` equivalent), so a certificate's CA
-/// signature, principals and validity window can't be verified — and trusting
-/// the key embedded in it would answer a question russh never asked. In
-/// practice this never fires: `ssh_preferred_algorithms` leaves
-/// `host_key_certificates` empty, so no `*-cert-v01@openssh.com` host-key
-/// algorithm is advertised and a compliant server presents its plain host key
-/// (the TOFU path).
+/// CERTIFICATE. Only an `@cert-authority` line in the user's known_hosts can
+/// vouch for a certificate (known_hosts.rs): trusting the key embedded in one
+/// would answer a question russh never asked. Where no such line covers the
+/// host, none is asked for (`apply_host_key_algorithms`) and a compliant
+/// server presents its plain host key (the TOFU path).
 pub fn plain_host_key(offered: &PublicKeyOrCertificate) -> Option<&PublicKey> {
     match offered {
         PublicKeyOrCertificate::PublicKey { key, .. } => Some(key),
@@ -130,6 +127,67 @@ fn host_key_outcome(verdict: HostKeyVerdict, listed: Vec<String>) -> (bool, bool
     }
 }
 
+/// What this device knows about the host key a server shows, see `check_host_key`.
+#[derive(Debug, PartialEq)]
+pub(crate) enum HostKeyCheck {
+    /// Trusted: why, and what the user's known_hosts says against it, if
+    /// anything (it lists another key, and this one was accepted in the app).
+    Trusted { why: String, note: Option<String> },
+    /// Refused, whatever the user would say, and why.
+    Refused(String),
+    /// Only the user can say: a first-time host, or (`changed`) one that was
+    /// trusted with the keys in `prior`. `note` is what known_hosts adds.
+    Ask { changed: bool, prior: Vec<String>, note: Option<String> },
+}
+
+/// Whether the key `offered` for `host:port` is trusted on this device: by the
+/// user's known_hosts files (`trust`), then by the keys accepted in the app.
+///
+/// The one place this is decided. A session (`ClientHandler`) puts its prompt
+/// on top; monitoring, which can't ask, says why it stayed out. Monitoring had
+/// a check of its own, and refused servers the terminal opened (#492).
+pub(crate) fn check_host_key(
+    db: &std::sync::Mutex<Option<rusqlite::Connection>>,
+    trust: Option<&crate::known_hosts::HostTrust>,
+    host: &str,
+    port: u16,
+    offered: &PublicKeyOrCertificate,
+) -> HostKeyCheck {
+    use crate::known_hosts::Verdict;
+    // What known_hosts says decides first: a certificate from a trusted CA, a
+    // listed key, a revoked one. `listed`: the keys it has for this host when
+    // it has another of this kind and not this one.
+    let (note, listed) = match trust.map(|t| t.check(offered)) {
+        Some(Verdict::Trusted(why)) => return HostKeyCheck::Trusted { why, note: None },
+        Some(Verdict::Refused(why)) => return HostKeyCheck::Refused(why),
+        Some(Verdict::Changed { note, listed }) => (Some(note), listed),
+        Some(Verdict::Undecided(note)) => (note, Vec::new()),
+        None => (None, Vec::new()),
+    };
+    let Some(key) = plain_host_key(offered) else {
+        return HostKeyCheck::Refused(
+            "the server presented a host certificate, and no @cert-authority line in your known_hosts covers this host".into(),
+        );
+    };
+    // Every key accepted for this host:port (judge_host_key). A list that
+    // can't be read fails closed, instead of treating the host as unknown,
+    // which would hide a possible man-in-the-middle behind a first-time prompt.
+    let verdict = match db.lock() {
+        Ok(guard) => match guard.as_ref() {
+            Some(conn) => judge_host_key(conn, host, port, &host_key_fingerprint(key)).ok(),
+            None => Some(HostKeyVerdict::New),
+        },
+        Err(_) => None,
+    };
+    let Some(verdict) = verdict else {
+        return HostKeyCheck::Refused("the trusted host keys couldn't be read; restart the app".into());
+    };
+    match host_key_outcome(verdict, listed) {
+        (true, _, _) => HostKeyCheck::Trusted { why: "Host fingerprint found in known_hosts database. Verified.".into(), note },
+        (false, changed, prior) => HostKeyCheck::Ask { changed, prior, note },
+    }
+}
+
 /// Persist a host key the user just approved in the fingerprint prompt.
 ///
 /// When the prompt was a KEY-CHANGED warning (`replace`), every key on file
@@ -170,19 +228,10 @@ fn save_approved_host_key(
     result
 }
 
-/// Public-key auth with the `bool` contract callers relied on under russh
-/// 0.40. Picks the RSA hash the server advertises (no-op for non-RSA keys).
-pub async fn authenticate_with_key<H: client::Handler>(
-    session: &mut client::Handle<H>,
-    user: &str,
-    key: PrivateKey,
-) -> Result<bool, russh::Error> {
-    Ok(authenticate_with_key_result(session, user, key).await?.success())
-}
-
-/// [`authenticate_with_key`] with the server's full answer — the methods it
-/// still offers and whether the key was a partial success — so the caller can
-/// decide what to try next.
+/// Public-key auth. Picks the RSA hash the server advertises (no-op for
+/// non-RSA keys). The server's full answer — the methods it still offers and
+/// whether the key was a partial success — lets the caller decide what to try
+/// next.
 pub async fn authenticate_with_key_result<H: client::Handler>(
     session: &mut client::Handle<H>,
     user: &str,
@@ -252,13 +301,65 @@ fn sign_appended(key: &PrivateKey, hash_alg: Option<HashAlg>, data: &mut Vec<u8>
     Ok(())
 }
 
-/// Password auth with the `bool` contract callers relied on under russh 0.40.
-pub async fn authenticate_with_password<H: client::Handler>(
+/// How a login with nothing but a saved password ended.
+#[derive(Debug, PartialEq)]
+pub(crate) enum PasswordLogin {
+    In,
+    Rejected,
+    /// The password was taken, or not even asked for, and the server wants
+    /// something else: a code, say.
+    WantsMore,
+}
+
+/// Log in with a saved password where nobody can be asked (monitoring). A
+/// server without the password method that asks for the password through
+/// keyboard-interactive (FreeBSD's default) gets it there, as a session gives
+/// it (#145): once, and only as the answer to the server's own password
+/// question. Any other question ends the login.
+///
+/// A server that has the password method has given its answer with it. The same
+/// password a second way would only be a second failed login to it.
+pub(crate) async fn authenticate_with_saved_password<H: client::Handler>(
     session: &mut client::Handle<H>,
     user: &str,
     password: &str,
-) -> Result<bool, russh::Error> {
-    Ok(session.authenticate_password(user, password).await?.success())
+) -> Result<PasswordLogin, russh::Error> {
+    use client::{AuthResult, KeyboardInteractiveAuthResponse as Reply};
+    use russh::MethodKind;
+    let remaining = match session.authenticate_password(user, password).await? {
+        AuthResult::Success => return Ok(PasswordLogin::In),
+        AuthResult::Failure { partial_success: true, .. } => return Ok(PasswordLogin::WantsMore),
+        // russh reports a dropped connection as a failure too.
+        AuthResult::Failure { .. } if session.is_closed() => return Err(russh::Error::Disconnect),
+        AuthResult::Failure { remaining_methods, .. } => remaining_methods,
+    };
+    if remaining.contains(&MethodKind::Password) || !remaining.contains(&MethodKind::KeyboardInteractive) {
+        return Ok(PasswordLogin::Rejected);
+    }
+    let mut answered = false;
+    // Rounds the server asked nothing in: one could go on with them for ever.
+    let mut empty_rounds = 0;
+    let mut reply = session.authenticate_keyboard_interactive_start(user.to_string(), None).await?;
+    loop {
+        let answers = match reply {
+            Reply::Success => return Ok(PasswordLogin::In),
+            Reply::Failure { partial_success: true, .. } => return Ok(PasswordLogin::WantsMore),
+            Reply::Failure { .. } if session.is_closed() => return Err(russh::Error::Disconnect),
+            Reply::Failure { .. } => return Ok(PasswordLogin::Rejected),
+            Reply::InfoRequest { prompts, .. } if prompts.is_empty() && empty_rounds < crate::MAX_EMPTY_KBI_ROUNDS => {
+                empty_rounds += 1;
+                Vec::new()
+            }
+            Reply::InfoRequest { prompts, .. }
+                if !answered && prompts.len() == 1 && crate::is_password_prompt(&prompts[0].prompt, prompts[0].echo) =>
+            {
+                answered = true;
+                vec![password.to_string()]
+            }
+            Reply::InfoRequest { .. } => return Ok(PasswordLogin::WantsMore),
+        };
+        reply = session.authenticate_keyboard_interactive_respond(answers).await?;
+    }
 }
 
 /// Per-terminal command. We deliberately split data from resize at the
@@ -1366,104 +1467,43 @@ impl client::Handler for ClientHandler {
             self.fp_outcome.store(0, std::sync::atomic::Ordering::SeqCst);
             return Ok(false);
         }
-        // What known_hosts says decides first: a certificate from a trusted
-        // CA, a listed key, a revoked one (see known_hosts.rs).
         let log = |msg: &str, ty: &str| {
             println!("[LOG-{}] {}", self.session_id, msg);
             let _ = self.app.emit(&format!("session-log-{}", self.session_id), serde_json::json!({"msg": msg, "type": ty}));
         };
-        let trust_verdict = match (offered, &self.host_trust) {
-            (PublicKeyOrCertificate::Certificate(cert), Some(trust)) => {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                Some(trust.check_certificate(cert, now))
-            }
-            (PublicKeyOrCertificate::PublicKey { key, .. }, Some(trust)) => Some(trust.check_key(key)),
-            _ => None,
-        };
-        // What the user's known_hosts lists for this host, when it has another
-        // key of this kind and not this one.
-        let mut listed = Vec::new();
-        match trust_verdict {
-            Some(crate::known_hosts::Verdict::Trusted(why)) => {
+        // The key itself (none for a host certificate), as the prompt shows it
+        // and the app keeps it. The algorithm is its own: `ssh-rsa` for any
+        // RSA key.
+        let shown = plain_host_key(offered).map(|key| (key.algorithm().to_string(), host_key_fingerprint(key)));
+        if let Some((key_type, fp_str)) = &shown {
+            log(&format!("Server offered key ({key_type}): {fp_str}"), "info");
+        }
+        let check = check_host_key(&self.db, self.host_trust.as_deref(), &self.server_host, self.server_port, offered);
+        if let HostKeyCheck::Trusted { note: Some(note), .. } | HostKeyCheck::Ask { note: Some(note), .. } = &check {
+            log(note, "warn");
+        }
+        let (mismatch, prior_fingerprints) = match check {
+            HostKeyCheck::Trusted { why, .. } => {
                 log(&why, "success");
+                // No prompt was shown, and the connect driver knows the host
+                // key wasn't what a later failure is about.
                 self.fp_outcome.store(1, std::sync::atomic::Ordering::SeqCst);
                 return Ok(true);
             }
-            Some(crate::known_hosts::Verdict::Refused(why)) => {
+            HostKeyCheck::Refused(why) => {
                 log(&format!("Host key refused: {why}."), "error");
                 if let Ok(mut r) = self.host_key_refusal.lock() {
                     *r = Some(why);
                 }
+                // A host-key failure (not a transport / algorithm error).
                 self.fp_outcome.store(0, std::sync::atomic::Ordering::SeqCst);
                 return Ok(false);
             }
-            Some(crate::known_hosts::Verdict::Changed { note, listed: keys }) => {
-                log(&note, "warn");
-                listed = keys;
-            }
-            Some(crate::known_hosts::Verdict::Undecided(Some(note))) => log(&note, "warn"),
-            Some(crate::known_hosts::Verdict::Undecided(None)) | None => {}
-        }
-        let Some(server_public_key) = plain_host_key(offered) else {
-            log(
-                "Server presented an SSH host CERTIFICATE, and no @cert-authority line in your known_hosts covers this host, so it can't be checked; the connection was refused.",
-                "error",
-            );
-            if let Ok(mut r) = self.host_key_refusal.lock() {
-                *r = Some("the server presented a host certificate, and no @cert-authority line in your known_hosts covers this host".into());
-            }
-            // A host-key failure (not a transport / algorithm error).
-            self.fp_outcome.store(0, std::sync::atomic::Ordering::SeqCst);
-            return Ok(false);
+            HostKeyCheck::Ask { changed, prior, .. } => (changed, prior),
         };
-        // The key's own algorithm (`ssh-rsa` for any RSA key).
-        let key_type = server_public_key.algorithm().to_string();
+        // A certificate is trusted or refused above, never asked about.
+        let Some((key_type, fp_str)) = shown else { return Ok(false) };
         let key_type = key_type.as_str();
-        let fp_str = host_key_fingerprint(server_public_key);
-
-        let _ = self.app.emit(&format!("session-log-{}", self.session_id), serde_json::json!({
-            "msg": format!("Server offered key ({}): {}", key_type, fp_str),
-            "type": "info"
-        }));
-
-        // Every key on file for this host:port (judge_host_key): the offered
-        // one among them → trusted; others on file but not it → KEY CHANGED,
-        // whatever their kind; nothing on file → the first-time prompt.
-        // Read in a SCOPED block — the std mutex guard mustn't cross any
-        // `.await` (the !Send guard would break the future's Send bound). A
-        // poisoned mutex or a failed lookup fails closed instead of silently
-        // treating the host as unknown (which would re-prompt the user and
-        // hide a possible MITM).
-        let verdict = match self.db.lock() {
-            Ok(guard) => match guard.as_ref() {
-                Some(conn) => judge_host_key(conn, &self.server_host, self.server_port, &fp_str).ok(),
-                None => Some(HostKeyVerdict::New),
-            },
-            Err(_) => None,
-        };
-        let Some(verdict) = verdict else {
-            let _ = self.app.emit(&format!("session-log-{}", self.session_id), serde_json::json!({
-                "msg": "Couldn't read the trusted host keys — refusing connection. Restart the app.",
-                "type": "error"
-            }));
-            return Ok(false);
-        };
-        let (is_known, mismatch, prior_fingerprints) = host_key_outcome(verdict, listed);
-
-        if is_known {
-            let _ = self.app.emit(&format!("session-log-{}", self.session_id), serde_json::json!({
-                "msg": "Host fingerprint found in known_hosts database. Verified.",
-                "type": "success"
-            }));
-            // Mark as auto-accepted (no prompt was shown) so the connect
-            // driver knows host-key wasn't the failure mode for any
-            // downstream error.
-            self.fp_outcome.store(1, std::sync::atomic::Ordering::SeqCst);
-            return Ok(true);
-        }
 
         if !self.prompt_allowed {
             // A dedicated SFTP / port-forwarding connection can't show a
@@ -2380,6 +2420,29 @@ mod tests {
         conn.execute_batch("DROP TRIGGER no_insert;").unwrap();
         save_approved_host_key(&conn, "h", 22, "NEW_RSA", "ssh-rsa", true).unwrap();
         assert_eq!(fingerprints(&conn, "h", 22).len(), 1);
+    }
+
+    /// Monitoring's login with a saved password, against real (in-process)
+    /// servers. One that asks for the password through keyboard-interactive
+    /// only gets it there; a wrong one or a question for something else ends
+    /// the login, and a server with the password method sees one try, not two.
+    #[tokio::test]
+    async fn a_saved_password_logs_in_the_way_the_server_takes_it() {
+        use crate::ssh_test_server::{handshake, TestServer};
+        use std::sync::atomic::Ordering;
+        for (what, server, password, ended, tries) in [
+            ("password method", TestServer::accepting_password("test"), "test", PasswordLogin::In, 1),
+            ("password method, a wrong one", TestServer::accepting_password("test"), "wrong", PasswordLogin::Rejected, 1),
+            ("asked", TestServer::asking(&["Password: "]), "test", PasswordLogin::In, 1),
+            ("asked, a wrong one", TestServer::asking(&["Password: "]), "wrong", PasswordLogin::Rejected, 1),
+            ("asked, then a code", TestServer::asking(&["Password: ", "Verification code: "]), "test", PasswordLogin::WantsMore, 1),
+            ("only a code", TestServer::asking(&["Verification code: "]), "test", PasswordLogin::WantsMore, 0),
+        ] {
+            let tried = Arc::clone(&server.password_tries);
+            let mut session = handshake(server, client::Config::default()).await.expect("handshake");
+            assert_eq!(authenticate_with_saved_password(&mut session, "u", password).await.unwrap(), ended, "{what}");
+            assert_eq!(tried.load(Ordering::SeqCst), tries, "{what}");
+        }
     }
 
     /// B2 regression, against a real (in-process) SSH connection: a large paste

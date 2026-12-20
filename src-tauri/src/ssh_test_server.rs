@@ -45,6 +45,14 @@ pub(crate) struct TestServer {
     /// After that key, ask for a password too (`AuthenticationMethods
     /// publickey,password`).
     second_factor: bool,
+    /// The one password taken; any when unset.
+    accept_password: Option<&'static str>,
+    /// No password method: these are asked one after another through
+    /// keyboard-interactive, and "test" answers each.
+    kbi_questions: Option<&'static [&'static str]>,
+    kbi_asked: usize,
+    /// Answers the client has given where a password is due, by either method.
+    pub password_tries: Arc<AtomicUsize>,
     /// How an `sftp` subsystem request is answered.
     sftp: SftpAnswer,
     /// Run each `exec` command with this machine's `sh` (unix): a server
@@ -136,6 +144,17 @@ impl TestServer {
     /// password is asked for too. Passwords are always accepted.
     pub(crate) fn accepting_key(key: Option<russh::keys::PublicKey>, second_factor: bool) -> Self {
         Self { accept_key: key, second_factor, ..Self::default() }
+    }
+
+    /// A server that takes `password` and no other.
+    pub(crate) fn accepting_password(password: &'static str) -> Self {
+        Self { accept_password: Some(password), ..Self::default() }
+    }
+
+    /// A server without the password method that asks `questions` through
+    /// keyboard-interactive (FreeBSD's sshd, or one that wants a code).
+    pub(crate) fn asking(questions: &'static [&'static str]) -> Self {
+        Self { kbi_questions: Some(questions), ..Self::default() }
     }
 
     /// A server that answers an `sftp` subsystem request with `answer`.
@@ -258,8 +277,38 @@ impl TestServer {
 impl server::Handler for TestServer {
     type Error = russh::Error;
 
-    async fn auth_password(&mut self, _user: &str, _password: &str) -> Result<Auth, Self::Error> {
-        Ok(Auth::Accept)
+    async fn auth_password(&mut self, _user: &str, password: &str) -> Result<Auth, Self::Error> {
+        if self.kbi_questions.is_some() {
+            return Ok(Auth::Reject {
+                proceed_with_methods: Some(russh::MethodSet::from(
+                    &[russh::MethodKind::PublicKey, russh::MethodKind::KeyboardInteractive][..],
+                )),
+                partial_success: false,
+            });
+        }
+        self.password_tries.fetch_add(1, Ordering::SeqCst);
+        Ok(if self.accept_password.is_none_or(|p| p == password) { Auth::Accept } else { Auth::reject() })
+    }
+
+    async fn auth_keyboard_interactive<'a>(
+        &'a mut self,
+        _user: &str,
+        _submethods: &str,
+        response: Option<server::Response<'a>>,
+    ) -> Result<Auth, Self::Error> {
+        let Some(questions) = self.kbi_questions else { return Ok(Auth::reject()) };
+        match response {
+            None => self.kbi_asked = 0,
+            Some(mut answers) => {
+                self.password_tries.fetch_add(1, Ordering::SeqCst);
+                if answers.next().as_deref() != Some(&b"test"[..]) {
+                    return Ok(Auth::reject());
+                }
+            }
+        }
+        let Some(question) = questions.get(self.kbi_asked) else { return Ok(Auth::Accept) };
+        self.kbi_asked += 1;
+        Ok(Auth::Partial { name: "".into(), instructions: "".into(), prompts: vec![((*question).into(), false)].into() })
     }
 
     async fn auth_publickey_offered(
@@ -622,7 +671,8 @@ impl client::Handler for TestClient {
     }
 }
 
-fn host_key() -> russh::keys::PrivateKey {
+/// The key every test server has (Ed25519); `tweak` in `serve` can add others.
+pub(crate) fn host_key() -> russh::keys::PrivateKey {
     use russh::keys::ssh_key::private::{Ed25519Keypair, Ed25519PrivateKey};
     russh::keys::PrivateKey::from(Ed25519Keypair::from(Ed25519PrivateKey::from_bytes(&[42u8; 32])))
 }
