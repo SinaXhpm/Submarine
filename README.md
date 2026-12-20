@@ -309,7 +309,7 @@ Pick a binary from the [latest release](https://github.com/sinaxhpm/submarine/re
 | macOS (Apple Silicon and Intel) | `.dmg` or `.app.zip` |
 | Debian / Ubuntu / Mint | `.deb` — `sudo apt install ./Submarine_*.deb` |
 | Fedora / RHEL 10 (with EPEL) / openSUSE | `.rpm` — `sudo dnf install ./Submarine-*.rpm` |
-| Arch / Manjaro / EndeavourOS | `.pkg.tar.zst` — `sudo pacman -U submarine-*.pkg.tar.zst` |
+| Arch / Manjaro / EndeavourOS | `.pkg.tar.zst` — `sudo pacman -U submarine-*.pkg.tar.zst`. After 0.6.0-beta.1 the package is named `submarine-ssh`: `sudo pacman -U submarine-ssh-*.pkg.tar.zst`, and say yes when pacman asks to remove `submarine` |
 | Any Linux | `.AppImage` — `chmod +x` and double-click; a Flatpak can be built from `packaging/flatpak` |
 | Linux on arm64 (Asahi, Raspberry Pi, ARM laptops) | the `_arm64.deb`, the `aarch64.rpm` or the `aarch64.AppImage` |
 | Android 7.0+ | `.apk` — sideload, no Play Store required |
