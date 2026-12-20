@@ -5,11 +5,13 @@ import { useTextPrompt } from "../ui/confirm";
 import { RoleBadge } from "./shareRoles";
 import { useT } from "../i18n";
 
-// Profiles OTHER people shared with you, shown in the Cloud panel (which the
-// profile picker owns). This is the only half of sharing that can't live inside
-// a profile: taking one of these CREATES a local profile, so it belongs where
-// profiles are born. Everything about a profile you already have — who can see
-// it, their roles, revoking — is in that profile's own Profile panel.
+// Profiles OTHER people shared with you, and the ones you share yourself, shown
+// in the Cloud panel (which the profile picker owns). This is the only half of
+// sharing that can't live inside a profile: taking one of these CREATES a local
+// profile, so it belongs where profiles are born. Everything about a profile
+// you already have — who can see it, their roles, revoking — is in that
+// profile's own Profile panel. Your own are here for a device that doesn't have
+// them: once a profile is shared, your own copy in the cloud stays as it was.
 
 interface ShareInfo { share_id: string; name: string; role: string; status: string; owner_email: string; }
 
@@ -28,8 +30,7 @@ export default function InvitesSection({ onLocalProfilesChanged }: Props) {
 
   const load = useCallback(async () => {
     try {
-      const all = await invoke<ShareInfo[]>("list_shares");
-      setShares(all.filter((s) => s.role !== "owner"));
+      setShares(await invoke<ShareInfo[]>("list_shares"));
     } catch {
       // Identity not set up yet (or offline) — nothing to show, not an error.
       setShares([]);
@@ -60,13 +61,13 @@ export default function InvitesSection({ onLocalProfilesChanged }: Props) {
 
   if (shares.length === 0 && !err && !ok) return null;
 
+  const groups = [
+    { title: t("Shared with you"), list: shares.filter((s) => s.role !== "owner") },
+    { title: t("Shared by you"), list: shares.filter((s) => s.role === "owner") },
+  ].filter((g) => g.list.length > 0);
+
   return (
     <div className="mt-4 pt-4 border-t border-white/5 space-y-2">
-      <div className="flex items-center gap-2 text-zinc-300">
-        <Users size={14} className="text-indigo-300" />
-        <span className="text-[12.5px] font-bold">{t("Shared with you")}</span>
-      </div>
-
       {err && (
         <div className="px-3 py-2 rounded bg-rose-500/10 border border-rose-500/30 text-rose-200 text-[11.5px] flex items-start gap-2">
           <AlertTriangle size={12} className="mt-0.5 shrink-0" />
@@ -78,15 +79,23 @@ export default function InvitesSection({ onLocalProfilesChanged }: Props) {
         <div className="px-3 py-2 rounded bg-emerald-500/10 border border-emerald-500/30 text-emerald-200 text-[11.5px]">{ok}</div>
       )}
 
-      {shares.map((s) => (
-        <InviteRow
-          key={s.share_id}
-          share={s}
-          ensureIdentity={ensureIdentity}
-          onDone={() => { load(); onLocalProfilesChanged(); }}
-          onError={fail}
-          onOk={flash}
-        />
+      {groups.map((g) => (
+        <div key={g.title} className="space-y-2">
+          <div className="flex items-center gap-2 text-zinc-300">
+            <Users size={14} className="text-indigo-300" />
+            <span className="text-[12.5px] font-bold">{g.title}</span>
+          </div>
+          {g.list.map((s) => (
+            <InviteRow
+              key={s.share_id}
+              share={s}
+              ensureIdentity={ensureIdentity}
+              onDone={() => { load(); onLocalProfilesChanged(); }}
+              onError={fail}
+              onOk={flash}
+            />
+          ))}
+        </div>
       ))}
     </div>
   );
@@ -109,6 +118,7 @@ function InviteRow({ share, ensureIdentity, onDone, onError, onOk }: {
   const [busy, setBusy] = useState(false);
 
   const pending = share.status === "pending";
+  const own = share.role === "owner";
 
   const take = async () => {
     if (pw.length < 8) { onError(t("Local password must be at least 8 characters.")); return; }
@@ -131,7 +141,7 @@ function InviteRow({ share, ensureIdentity, onDone, onError, onOk }: {
         <Users size={13} className="text-indigo-300 shrink-0" />
         <div className="min-w-0 flex-1">
           <div className="text-[12.5px] text-zinc-100 font-semibold truncate">{share.name}</div>
-          <div className="text-[10.5px] text-zinc-500 truncate">{t("from {email}", { email: share.owner_email })}</div>
+          <div className="text-[10.5px] text-zinc-500 truncate">{own ? t("For another device of yours") : t("from {email}", { email: share.owner_email })}</div>
         </div>
         <RoleBadge role={share.role} />
         <button
@@ -144,7 +154,9 @@ function InviteRow({ share, ensureIdentity, onDone, onError, onOk }: {
       {open && (
         <div className="mt-2 pt-2 border-t border-white/5 space-y-2">
           <p className="text-[10.5px] text-zinc-500 leading-relaxed">
-            {t("This makes a copy on this device. The password below is yours alone — it locks the copy on this machine and has nothing to do with {email}'s password.", { email: share.owner_email })}
+            {own
+              ? t("This makes a copy on this device, locked with the password below. If this device has the profile already, open that one instead: its Profile page offers to use the shared one.")
+              : t("This makes a copy on this device. The password below is yours alone — it locks the copy on this machine and has nothing to do with {email}'s password.", { email: share.owner_email })}
           </p>
           <input
             value={name}

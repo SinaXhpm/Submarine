@@ -174,6 +174,14 @@ const TunnelsPanel = ({ sessionId, serverId, disabled = false }: TunnelsPanelPro
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId, nodeId]);
 
+  // The server's saved forwards changed outside this tab (the server form, a
+  // sync): the rules here are those now (forget_session_rules).
+  useEffect(() => {
+    const sub = listen(`tunnel-rules-${sessionId}`, () => { reloadRules(); });
+    return () => { sub.then((fn) => fn()); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionId, nodeId]);
+
   // Connection log: per-session stream of accepted / refused / closed
   // connections. Kept in a rolling buffer so the panel scrolls back through
   // recent activity without unbounded memory growth.

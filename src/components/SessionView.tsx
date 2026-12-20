@@ -30,6 +30,7 @@ import { useSlideOverFocus } from "../ui/slideOverFocus";
 import { useConfirm } from "../ui/confirm";
 import { ErrorBoundary } from "../ui/ErrorBoundary";
 import { parseObjectList } from "../util/serverJson";
+import { heldAsShown, heldChanged } from "../util/held";
 import { tk, tn, tx, useT } from "../i18n";
 import NotConnected from "./NotConnected";
 import { useWaitToConnect } from "../hooks/useWaitToConnect";
@@ -2022,11 +2023,20 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
               return;
             }
             try {
-              await invoke("allow_held", { serverId: session.serverId, items: ["run_on_connect"] });
+              await invoke("allow_held", {
+                serverId: session.serverId,
+                items: ["run_on_connect"],
+                shown: heldAsShown({ run_on_connect: session.runOnConnect, run_on_connect_every: session.runOnConnectEvery }),
+              });
               window.dispatchEvent(new Event("submarine-held-changed"));
             } catch (e) {
               onConnectAllowedRef.current = false;
-              addLog(t("ALLOW_FAILED: {error}", { error: String(e) }), "error");
+              if (heldChanged(e)) {
+                window.dispatchEvent(new Event("submarine-held-changed"));
+                addLog(t("On-connect commands for {server} not run: they were changed again meanwhile. Close the tab and open the server to see the new ones.", { server: session.serverName }), "info");
+              } else {
+                addLog(t("ALLOW_FAILED: {error}", { error: String(e) }), "error");
+              }
               return;
             }
             typeThem();

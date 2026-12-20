@@ -12,6 +12,7 @@ import { RoleBadge, roleBlurb } from "./shareRoles";
 import { hostOf } from "./SyncServerSetting";
 import { t, tk, tn, tx, useT } from "../i18n";
 import { joinSentences } from "../util/sentences";
+import { shareGoneFrom } from "../util/held";
 
 interface RecentEdit { name: string; edited_by: string; updated_at: string; }
 interface SyncDiff { in_sync: number; needs_push: number; needs_pull: number; out_of_sync_nodes: string[]; }
@@ -67,6 +68,7 @@ interface ShareStatus {
 }
 
 interface MemberInfo { user_id: number; email: string; role: string; status: string; }
+interface ShareInfo { share_id: string; name: string; }
 // A member who wasn't given a share's new key after a removal, and why.
 interface LeftOut { email: string; reason: string; }
 // What came of replacing a share's key. `first_seen`: members who got the new
@@ -93,6 +95,8 @@ const keyResultText = (r: KeyResult) =>
 
 type Props = {
   onSync: () => Promise<void> | void;
+  /** The profile left its share, or ended it: what the Servers page says about that share goes. */
+  onShareLeft: () => void;
   syncing: boolean;
   lastSyncLabel: string | null;
   autoSync: boolean;
@@ -101,17 +105,21 @@ type Props = {
   onToggleAutoSync: () => void;
 };
 
-export default function ProfilePanel({ onSync, syncing, lastSyncLabel, autoSync, syncIntervalMin, onSetInterval, onToggleAutoSync }: Props) {
+export default function ProfilePanel({ onSync, onShareLeft, syncing, lastSyncLabel, autoSync, syncIntervalMin, onSetInterval, onToggleAutoSync }: Props) {
   const t = useT();
   const confirm = useConfirm();
   const textPrompt = useTextPrompt();
 
   const [st, setSt] = useState<ShareStatus | null>(null);
   const [members, setMembers] = useState<MemberInfo[] | null>(null);
-  // The share key's fingerprint, and a new key's while it waits for an OK.
-  const [keys, setKeys] = useState<{ current: string | null; pending: string | null } | null>(null);
-  // A removal went through but replacing the key didn't: Replace the key shows.
-  const [keyRetry, setKeyRetry] = useState(false);
+  // Why there is no list of them: the server's words.
+  const [membersErr, setMembersErr] = useState<string | null>(null);
+  // The share this profile became on another of the user's devices.
+  const [elsewhere, setElsewhere] = useState<ShareInfo | null>(null);
+  // The share key's fingerprint, and a new key's while it waits for an OK,
+  // whether the server has one this device couldn't read yet, and whether it
+  // is still to be replaced after a removal (Replace the key then shows).
+  const [keys, setKeys] = useState<{ current: string | null; pending: string | null; grant_unread: boolean; replace_due: boolean } | null>(null);
   const [stats, setStats] = useState<SyncStats | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -133,14 +141,22 @@ export default function ProfilePanel({ onSync, syncing, lastSyncLabel, autoSync,
     try {
       const s = await invoke<ShareStatus>("profile_share_status");
       setSt(s);
-      if (s.share_id) {
-        try { setMembers(await invoke<MemberInfo[]>("share_member_list", { shareId: s.share_id })); }
-        catch { setMembers(null); }
-      } else {
-        setMembers(null);
-      }
       try { setKeys(await invoke("share_key_state")); }
       catch { setKeys(null); }
+      if (s.share_id) {
+        setElsewhere(null);
+        try {
+          setMembers(await invoke<MemberInfo[]>("share_member_list", { shareId: s.share_id }));
+          setMembersErr(null);
+        } catch (e) {
+          setMembers(null);
+          setMembersErr(String(e));
+        }
+      } else {
+        setMembers(null);
+        setMembersErr(null);
+        setElsewhere(s.signed_in ? await invoke<ShareInfo | null>("shared_elsewhere").catch(() => null) : null);
+      }
     } catch (e) { fail(e); }
   }, []);
 
@@ -252,14 +268,12 @@ export default function ProfilePanel({ onSync, syncing, lastSyncLabel, autoSync,
       // Removing someone replaces the key, which needs the sharing identity.
       if (!(await ensureIdentity())) return;
       const r = await invoke<KeyResult>("share_revoke", { shareId: st!.share_id, memberUserId: m.user_id });
-      setKeyRetry(false);
       await refresh();
       loadStats(); // the removal synced
       if (keyResultText(r)) fail(joinSentences(t("{email} removed.", { email: m.email }), keyResultText(r)));
       else flash(t("{email} removed.", { email: m.email }));
     } catch (e) {
-      // Out of the share, but the key wasn't replaced: offer to finish it.
-      if (String(e).includes("REVOKED_BUT_KEY_NOT_ROTATED")) setKeyRetry(true);
+      // Out of the share, but the key wasn't replaced, maybe: the refresh tells.
       await refresh();
       loadStats();
       fail(e);
@@ -271,7 +285,6 @@ export default function ProfilePanel({ onSync, syncing, lastSyncLabel, autoSync,
     try {
       if (!(await ensureIdentity())) return;
       const r = await invoke<KeyResult>("share_replace_key");
-      setKeyRetry(false);
       await refresh();
       loadStats();
       if (keyResultText(r)) fail(joinSentences(t("Key replaced."), keyResultText(r)));
@@ -292,6 +305,7 @@ export default function ProfilePanel({ onSync, syncing, lastSyncLabel, autoSync,
     setBusy(true);
     try {
       await invoke("stop_sharing");
+      onShareLeft();
       await refresh();
       flash(owner ? t("Sharing stopped — this profile is private again.") : t("You left the share."));
     } catch (e) { fail(e); } finally { setBusy(false); }
@@ -305,6 +319,10 @@ export default function ProfilePanel({ onSync, syncing, lastSyncLabel, autoSync,
 
   const shared = !!st?.share_id;
   const isOwner = st?.role === "owner";
+  // Can use the profile, not change it: what they do here stays on this device.
+  const isViewer = shared && st?.role !== "owner" && st?.role !== "editor";
+  // Not in the share any more, or it's gone: nothing comes in or goes out.
+  const gone = shared ? shareGoneFrom(membersErr) : null;
   const signedIn = st?.signed_in === true;
   // A profile linked to another server than the one in use doesn't sync: its
   // data and keys only ever go to the server it syncs with.
@@ -325,6 +343,25 @@ export default function ProfilePanel({ onSync, syncing, lastSyncLabel, autoSync,
       await refresh();
       flash(t("This profile now syncs with {to}.", { to }));
       if (signedIn) await doSync();
+    } catch (e) { fail(e); } finally { setBusy(false); }
+  };
+
+  // This profile was shared on another of the user's devices: go on here as
+  // that share, not as the copy nobody else has.
+  const useShared = async () => {
+    if (!elsewhere) return;
+    if (!(await confirm({
+      title: t("Use the shared profile here?"),
+      message: t("This copy becomes the shared profile \"{name}\". What is different here goes to everyone it's shared with, and their changes come here. Where both changed the same thing, the later change stays.", { name: elsewhere.name }),
+      okLabel: t("Use the shared one"),
+    }))) return;
+    setBusy(true); setErr(null);
+    try {
+      if (!(await ensureIdentity())) return;
+      await invoke("join_own_share", { shareId: elsewhere.share_id });
+      await refresh();
+      flash(t("This is the shared profile now."));
+      await doSync();
     } catch (e) { fail(e); } finally { setBusy(false); }
   };
 
@@ -426,6 +463,36 @@ export default function ProfilePanel({ onSync, syncing, lastSyncLabel, autoSync,
             )}
           </div>
         )}
+        {gone && (
+          <div className="px-3 py-2 rounded-lg bg-amber-500/10 border border-amber-500/25 text-amber-100 text-[12px] flex items-start gap-2">
+            <AlertTriangle size={13} className="mt-0.5 shrink-0 text-amber-300" />
+            <span className="flex-1 break-words">
+              {gone === "ended"
+                ? t("This profile isn't shared any more, so it doesn't sync. What's here stays on this device.")
+                : t("You aren't in this shared profile any more, so it doesn't sync. What's here stays on this device.")}{" "}
+              {isOwner
+                ? t("Stop sharing it here too, and it syncs as your own again.")
+                : t("Leave it, and this copy becomes yours alone.")}
+            </span>
+          </div>
+        )}
+        {elsewhere && !otherServer && (
+          <div className="px-3 py-2 rounded-lg bg-amber-500/10 border border-amber-500/25 text-amber-100 text-[12px] space-y-2">
+            <div className="flex items-start gap-2">
+              <AlertTriangle size={13} className="mt-0.5 shrink-0 text-amber-300" />
+              <span className="flex-1 break-words">
+                {t("You shared this profile on another device. This copy isn't the shared one: changes made there don't come here, and yours don't go there.")}
+              </span>
+            </div>
+            <button
+              onClick={useShared}
+              disabled={busy || syncing}
+              className="h-8 px-3 rounded-lg bg-amber-500/20 border border-amber-400/30 text-amber-100 text-[12px] font-bold hover:bg-amber-500/30 disabled:opacity-40"
+            >
+              {t("Use the shared one here")}
+            </button>
+          </div>
+        )}
         {st?.cloud_deleted && (
           <div className="px-3 py-2 rounded-lg bg-amber-500/10 border border-amber-500/25 text-amber-100 text-[12px] space-y-2">
             <div className="flex items-start gap-2">
@@ -463,7 +530,9 @@ export default function ProfilePanel({ onSync, syncing, lastSyncLabel, autoSync,
                 <>
                   <span className="flex items-center gap-1.5 text-emerald-300/90">
                     <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse-brief" />
-                    {t("Auto-sync is on — your changes are saved to the cloud automatically.")}
+                    {isViewer
+                      ? t("Auto-sync is on: others' changes come here by themselves. You can only view this profile, so yours stay on this device.")
+                      : t("Auto-sync is on — your changes are saved to the cloud automatically.")}
                   </span>
                   <button onClick={onToggleAutoSync} className="text-zinc-400 hover:text-zinc-200 underline underline-offset-2 shrink-0">{t("Turn off")}</button>
                 </>
@@ -506,7 +575,7 @@ export default function ProfilePanel({ onSync, syncing, lastSyncLabel, autoSync,
               if (pending === 0) {
                 return (
                   <div className="flex items-center gap-1.5 text-[11.5px] text-emerald-300/90">
-                    <CheckCircle2 size={12} /> {t("Everything is in sync with the cloud.")}
+                    <CheckCircle2 size={12} /> {isViewer ? t("You have everything that's in the cloud.") : t("Everything is in sync with the cloud.")}
                   </div>
                 );
               }
@@ -528,8 +597,16 @@ export default function ProfilePanel({ onSync, syncing, lastSyncLabel, autoSync,
                   {/* Only offered once syncing has demonstrably stopped helping.
                       Items that won't come down are almost always unreadable to
                       this device (pushed under a different key by a stray copy of
-                      the vault), and no amount of syncing can ever clear them. */}
-                  {stuck && (
+                      the vault), and no amount of syncing can ever clear them.
+                      In a shared profile that key is the share's new one, and
+                      taking it is what clears them: the cloud copy is everyone's
+                      and can't be replaced from here. */}
+                  {stuck && shared && (keys?.pending || keys?.grant_unread) && (
+                    <div className="pl-[18px] pt-1 text-[10.5px] text-zinc-500 leading-relaxed">
+                      {t("These come with this shared profile's new key. Deal with its notice in Servers, and the next sync brings them.")}
+                    </div>
+                  )}
+                  {stuck && !shared && (
                     <div className="pl-[18px] pt-1 space-y-1">
                       <div className="text-[10.5px] text-zinc-500 leading-relaxed">
                         {t("Still {count} to receive after syncing. These are almost certainly items this device can't read — pushed by another copy of this profile that had its own key. Syncing will never clear them.", { count: d.needs_pull })}
@@ -652,7 +729,9 @@ export default function ProfilePanel({ onSync, syncing, lastSyncLabel, autoSync,
 
             {/* Roster */}
             <div className="pt-1 space-y-1">
-              {members === null ? (
+              {members === null && membersErr ? (
+                !gone && <div className="text-[11.5px] text-zinc-500 break-words">{t("The list of people couldn't be loaded: {error}", { error: clean(membersErr) })}</div>
+              ) : members === null ? (
                 <div className="text-[11.5px] text-zinc-500 flex items-center gap-1.5">
                   <Loader2 size={11} className="animate-spin" /> {t("Loading people…")}
                 </div>
@@ -709,7 +788,7 @@ export default function ProfilePanel({ onSync, syncing, lastSyncLabel, autoSync,
                 {tx("A new key ({key}) is waiting for your OK in Servers. Until you accept it, your changes aren't uploaded.", { key: <span className="font-mono">{keys.pending}</span> })}
               </p>
             )}
-            {isOwner && keyRetry && (
+            {isOwner && keys?.replace_due && !gone && (
               <div className="flex items-center gap-2 text-[11px] text-amber-200/90">
                 <span className="flex-1">{t("The key wasn't replaced, so whoever you removed still holds it.")}</span>
                 <button
