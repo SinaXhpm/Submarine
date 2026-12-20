@@ -167,7 +167,7 @@ Most SSH clients feel like they were built a decade ago and never updated. Subma
 - **Tag colours and icons** on every server, so production and staging are never confused
 - **Five server types**: SSH, FTP and FTPS, Telnet, VNC and RDP — one list, one vault
 - **Cards or a list**: each server shows its kind of connection, its login and port, and a dot when its tab is open
-- **Jump hosts and proxies** per server: another saved server as a jump host, or a SOCKS5 or HTTP proxy
+- **Jump hosts and proxies** per server: another saved server as a jump host (reached through its own proxy, if it has one), or a SOCKS5 or HTTP proxy
 - **Import** from Termius, PuTTY `.reg`, MobaXterm `.mxtsessions`, an OpenSSH config, or a Submarine JSON export; **generate a key** right from the server form
 - **Import from Termius**: Termius has no export, so Submarine reads the hosts from the Termius app on your computer (Windows, macOS, Linux) with their logins, passwords, keys, groups (as folders), proxies and port forwards (saved stopped), plus the host keys Termius already trusts and your snippets (into the Library), using the key Termius keeps in your system's keychain; nothing is written anywhere but your encrypted vault. On a phone, or from the Mac App Store version, paste a CSV in Termius's import-template columns instead
 - **Quick connect** for a host you haven't saved yet — it is added to your root folder (with what you typed, password or key included), so remove it afterwards if you don't want it kept

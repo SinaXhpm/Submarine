@@ -42,6 +42,7 @@ pub async fn connect<A: ToSocketAddrs>(addr: A) -> io::Result<TcpStream> {
 /// a family the card has are tried, and on Android the name is looked up on
 /// the card's network.
 pub async fn connect_via(host: &str, port: u16, card: Option<&crate::netcard::Found>) -> io::Result<TcpStream> {
+    let host = bare_host(host);
     let Some(card) = card else { return connect((host, port)).await };
     let found = crate::netcard::lookup(card, host, port).await?;
     let found = crate::netcard::reachable(card, found)?;
@@ -53,18 +54,131 @@ pub async fn connect_via(host: &str, port: u16, card: Option<&crate::netcard::Fo
     .await
 }
 
-/// A connection through the SOCKS5 proxy at `proxy_host:proxy_port`, whose
-/// name is reached as [`connect_via`] reaches one, by `card` when given.
-/// (`Socks5Stream::connect` looks the name up with a blocking call and tries
-/// its addresses one by one.)
-pub async fn socks5<'t>(
-    proxy_host: &str,
-    proxy_port: u16,
-    target: impl tokio_socks::IntoTargetAddr<'t>,
+/// `host` as a lookup, a proxy and an SSH server take it: an IPv6 address
+/// without the brackets it may have been typed with, as in a URL.
+pub fn bare_host(host: &str) -> &str {
+    let host = host.trim();
+    match host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        Some(inside) if inside.contains(':') => inside,
+        _ => host,
+    }
+}
+
+/// The proxy a server row says to go through, SOCKS5 or HTTP (CONNECT).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Proxy {
+    pub kind: ProxyKind,
+    pub host: String,
+    pub port: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProxyKind {
+    Socks5,
+    Http,
+}
+
+impl Proxy {
+    /// The row's proxy (`proxy_type`, `proxy_host`, `proxy_port`), when it
+    /// has one. A proxy without a host is a mistake to report, not "no
+    /// proxy". The ports when none is saved are the SSH connect's.
+    pub fn of_row(kind: Option<&str>, host: Option<&str>, port: Option<i64>) -> Result<Option<Proxy>, String> {
+        let kind = match kind.map(str::trim) {
+            Some("socks5") => ProxyKind::Socks5,
+            Some("http") => ProxyKind::Http,
+            _ => return Ok(None),
+        };
+        let name = kind.name();
+        let host = host.map(str::trim).unwrap_or_default();
+        if host.is_empty() {
+            return Err(format!("The {name} proxy has no host"));
+        }
+        crate::telnet::check_host(host).map_err(|e| format!("The {name} proxy: {e}"))?;
+        let saved = port.and_then(|p| u16::try_from(p).ok()).filter(|p| *p > 0);
+        let port = saved.unwrap_or(match kind {
+            ProxyKind::Socks5 => 1080,
+            ProxyKind::Http => 8080,
+        });
+        Ok(Some(Proxy { kind, host: host.to_string(), port }))
+    }
+
+    /// "the SOCKS5 proxy host:port".
+    pub fn describe(&self) -> String {
+        format!("the {} proxy {}", self.kind.name(), crate::telnet::address(&self.host, self.port))
+    }
+}
+
+impl ProxyKind {
+    /// The word a server row keeps for it (`proxy_type`).
+    pub fn saved(self) -> &'static str {
+        match self {
+            ProxyKind::Socks5 => "socks5",
+            ProxyKind::Http => "http",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            ProxyKind::Socks5 => "SOCKS5",
+            ProxyKind::Http => "HTTP",
+        }
+    }
+}
+
+/// Why a connection through a proxy didn't come about: which end it was.
+#[derive(Debug)]
+pub enum ThroughError {
+    /// The proxy itself wasn't reached.
+    Proxy(io::Error),
+    /// The proxy was, and didn't get on to the server.
+    Server(String),
+}
+
+impl ThroughError {
+    /// The failure in words, for a connection to `host:port` through `proxy`.
+    pub fn describe(&self, proxy: &Proxy, host: &str, port: u16) -> String {
+        let target = crate::telnet::address(host, port);
+        match self {
+            ThroughError::Proxy(e) => format!("Couldn't reach {}: {e}", proxy.describe()),
+            ThroughError::Server(why) => format!("Couldn't reach {target} through {}: {why}", proxy.describe()),
+        }
+    }
+}
+
+/// A connection to `host:port` through `proxy`, which is reached as
+/// [`connect_via`] reaches any host, by `card` when given. (Its name isn't
+/// looked up with the blocking call of `Socks5Stream::connect`.) Reaching the
+/// proxy and its way on to the server have `limit` each: a server that is
+/// silent isn't the proxy's fault.
+pub async fn through(
+    proxy: &Proxy,
+    host: &str,
+    port: u16,
     card: Option<&crate::netcard::Found>,
-) -> Result<tokio_socks::tcp::Socks5Stream<TcpStream>, tokio_socks::Error> {
-    let socket = connect_via(proxy_host, proxy_port, card).await?;
-    tokio_socks::tcp::Socks5Stream::connect_with_socket(socket, target).await
+    limit: Duration,
+) -> Result<TcpStream, ThroughError> {
+    let late = || format!("no answer within {} seconds", limit.as_secs());
+    let mut tcp = match tokio::time::timeout(limit, connect_via(&proxy.host, proxy.port, card)).await {
+        Ok(reached) => reached.map_err(ThroughError::Proxy)?,
+        Err(_) => return Err(ThroughError::Proxy(io::Error::new(io::ErrorKind::TimedOut, late()))),
+    };
+    // Every packet at once: what goes through here is typed in, or a login.
+    let _ = tcp.set_nodelay(true);
+    let on = async {
+        match proxy.kind {
+            ProxyKind::Socks5 => tokio_socks::tcp::Socks5Stream::connect_with_socket(&mut tcp, (bare_host(host), port))
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string()),
+            ProxyKind::Http => http_tunnel(&mut tcp, host, port).await,
+        }
+    };
+    let answer = tokio::time::timeout(limit, on).await;
+    match answer {
+        Ok(Ok(())) => Ok(tcp),
+        Ok(Err(why)) => Err(ThroughError::Server(why)),
+        Err(_) => Err(ThroughError::Server(late())),
+    }
 }
 
 /// Asks an HTTP proxy, on `io`, for a tunnel to `host:port` (CONNECT) and
@@ -315,6 +429,110 @@ mod tests {
         let e = tokio::time::timeout(Duration::from_secs(10), connect_via("127.0.0.1", port, Some(&v6))).await.unwrap().unwrap_err();
         assert_eq!(e.to_string(), "the network card Test card has no IPv4 address, and the server has only IPv4 ones");
     }
+
+    #[test]
+    fn a_rows_proxy_is_read_as_the_ssh_connect_reads_it() {
+        assert_eq!(Proxy::of_row(None, Some("p"), Some(1)), Ok(None));
+        assert_eq!(Proxy::of_row(Some("none"), Some("p"), Some(1)), Ok(None));
+        let socks = Proxy::of_row(Some("socks5"), Some(" proxy.lan "), None).unwrap().unwrap();
+        assert_eq!(socks, Proxy { kind: ProxyKind::Socks5, host: "proxy.lan".into(), port: 1080 });
+        assert_eq!(socks.describe(), "the SOCKS5 proxy proxy.lan:1080");
+        let http = Proxy::of_row(Some("http"), Some("::1"), Some(3128)).unwrap().unwrap();
+        assert_eq!((http.kind, http.port, http.describe().as_str()), (ProxyKind::Http, 3128, "the HTTP proxy [::1]:3128"));
+        assert_eq!(Proxy::of_row(Some("http"), Some("p"), Some(0)).unwrap().unwrap().port, 8080);
+        assert_eq!(Proxy::of_row(Some("http"), Some("p"), Some(70000)).unwrap().unwrap().port, 8080);
+        assert_eq!(Proxy::of_row(Some("socks5"), Some("  "), Some(1080)), Err("The SOCKS5 proxy has no host".into()));
+        assert!(Proxy::of_row(Some("socks5"), None, None).is_err());
+        assert!(Proxy::of_row(Some("http"), Some("a b"), None).unwrap_err().starts_with("The HTTP proxy: "));
+    }
+
+    #[test]
+    fn an_ipv6_address_is_dialled_without_its_brackets() {
+        for (typed, bare) in [("[2001:db8::1]", "2001:db8::1"), (" [::1] ", "::1"), ("::1", "::1"), ("[fe80::1%12]", "fe80::1%12"), ("[name]", "[name]"), ("a.test", "a.test")] {
+            assert_eq!(bare_host(typed), bare);
+        }
+        for typed in ["::1", "[::1]"] {
+            assert_eq!(crate::telnet::address(typed, 22), "[::1]:22");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bracketed_address_is_reached() {
+        let Ok(server) = tokio::net::TcpListener::bind("[::1]:0").await else { return }; // no IPv6 here
+        let port = server.local_addr().unwrap().port();
+        let conn = tokio::time::timeout(Duration::from_secs(10), connect_via("[::1]", port, None)).await.unwrap().unwrap();
+        assert_eq!(conn.peer_addr().unwrap().port(), port);
+    }
+
+    /// A proxy on a port of its own that takes one connection and then does
+    /// `then` with it.
+    async fn proxy_that<F: Future<Output = ()> + Send + 'static>(kind: ProxyKind, then: impl FnOnce(TcpStream) -> F + Send + 'static) -> Proxy {
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (conn, _) = server.accept().await.unwrap();
+            then(conn).await;
+        });
+        Proxy { kind, host: "127.0.0.1".into(), port }
+    }
+
+    /// The far end is named when it is the one that failed, and the proxy when
+    /// it is: a typo in the proxy's name used to read "could not resolve
+    /// hostname <server>".
+    #[tokio::test]
+    async fn a_failure_names_the_end_it_is_at() {
+        let limit = Duration::from_millis(300);
+        let silent = proxy_that(ProxyKind::Socks5, |conn| async move {
+            let _open = conn;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        })
+        .await;
+        let e = through(&silent, "web.test", 22, None, limit).await.unwrap_err();
+        assert_eq!(e.describe(&silent, "web.test", 22), format!("Couldn't reach web.test:22 through the SOCKS5 proxy 127.0.0.1:{}: no answer within 0 seconds", silent.port));
+
+        let refusing = proxy_that(ProxyKind::Http, |mut conn| async move {
+            let mut asked = [0u8; 256];
+            let _ = conn.read(&mut asked).await;
+            let _ = conn.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
+        })
+        .await;
+        let e = through(&refusing, "web.test", 22, None, Duration::from_secs(5)).await.unwrap_err();
+        assert!(matches!(&e, ThroughError::Server(why) if why == "the proxy refused: HTTP/1.1 502 Bad Gateway"), "{e:?}");
+
+        // Nobody listens there any more: the proxy's own failure.
+        let gone = { let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(); l.local_addr().unwrap().port() };
+        let gone = Proxy { kind: ProxyKind::Socks5, host: "127.0.0.1".into(), port: gone };
+        let e = through(&gone, "web.test", 22, None, Duration::from_secs(10)).await.unwrap_err();
+        assert!(matches!(e, ThroughError::Proxy(_)) && e.describe(&gone, "web.test", 22).starts_with("Couldn't reach the SOCKS5 proxy 127.0.0.1:"), "{e:?}");
+    }
+
+    /// SOCKS5 end to end: the proxy is asked for the server by name, and an
+    /// IPv6 address goes as an address. What follows its answer is the server's.
+    #[tokio::test]
+    async fn a_socks5_proxy_is_asked_for_the_server() {
+        for (host, asked_for) in [("web.test", [&[3u8, 8][..], b"web.test"].concat()), ("[::1]", [&[4u8][..], &std::net::Ipv6Addr::LOCALHOST.octets()].concat())] {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let proxy = proxy_that(ProxyKind::Socks5, move |mut conn| async move {
+                let mut hello = [0u8; 3];
+                conn.read_exact(&mut hello).await.unwrap();
+                conn.write_all(&[5, 0]).await.unwrap();
+                let mut asked = vec![0u8; 64];
+                let n = conn.read(&mut asked).await.unwrap();
+                asked.truncate(n);
+                let _ = tx.send(asked);
+                conn.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
+                conn.write_all(b"SSH-2.0-x").await.unwrap();
+            })
+            .await;
+            let mut conn = through(&proxy, host, 22, None, Duration::from_secs(10)).await.unwrap();
+            let asked = rx.await.unwrap();
+            assert_eq!(asked, [&[5u8, 1, 0][..], &asked_for, &[0, 22]].concat(), "{host}");
+            let mut banner = [0u8; 9];
+            conn.read_exact(&mut banner).await.unwrap();
+            assert_eq!(&banner, b"SSH-2.0-x");
+        }
+    }
+
     /// A pretend HTTP proxy at the other end of a pipe: reads the CONNECT
     /// request, then sends `answer` in one write and hangs up. Gives what
     /// `http_tunnel` made of it, the request, and what was left to read.

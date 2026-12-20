@@ -2056,10 +2056,13 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
 
     const unlistenFailed = listen(`connection-failed-${session.id}`, (event: any) => {
       pushLog({ msg: t("Connection failed: {reason}", { reason: String(event.payload?.reason) }), type: 'error' });
-      const isAuth = !!event.payload?.is_auth_error;
+      // The box for another password is for this server's own login: a jump
+      // host that refused its login asks for its password at the next try,
+      // and what is typed here would go to the server behind it.
+      const ownLogin = !!event.payload?.is_auth_error && !event.payload?.at_jump_host;
       setStatus('failed');
       setDisconnectReason(String(event.payload?.reason ?? ""));
-      setIsAuthError(isAuth);
+      setIsAuthError(ownLogin);
       resetSecondaryStatus();
       addLog(t("SSH_CONNECTION_FAILED [{server}]: {reason}", { server: session.serverName, reason: String(event.payload?.reason) }), "error");
       // Try again in a few seconds — the first connect too — when waiting can
