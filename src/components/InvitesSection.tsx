@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Users, Check, Loader2, Download, AlertTriangle, X } from "lucide-react";
-import { useTextPrompt } from "../ui/confirm";
+import { useSharingUnlock } from "../hooks/useSharingUnlock";
 import { RoleBadge } from "./shareRoles";
 import { useT } from "../i18n";
 
@@ -19,7 +19,7 @@ type Props = { onLocalProfilesChanged: () => void };
 
 export default function InvitesSection({ onLocalProfilesChanged }: Props) {
   const t = useT();
-  const textPrompt = useTextPrompt();
+  const unlockSharing = useSharingUnlock();
   const [shares, setShares] = useState<ShareInfo[]>([]);
   const [err, setErr] = useState<string | null>(null);
   const [ok, setOk] = useState<string | null>(null);
@@ -44,20 +44,19 @@ export default function InvitesSection({ onLocalProfilesChanged }: Props) {
   const ensureIdentity = useCallback(async (): Promise<boolean> => {
     const s = await invoke<{ unlocked: boolean; exists_on_server: boolean }>("identity_status");
     if (s.unlocked) return true;
-    const pass = await textPrompt({
+    const got = await unlockSharing({
       title: t("Unlock sharing"),
       message:
         t("Sharing has its own passphrase — it protects the key these profiles are locked to. Enter yours, or pick one now if this is your first time. It never leaves this device."),
       placeholder: t("Sharing passphrase (min 8)"),
-      password: true,
       okLabel: t("Continue"),
       validate: (v) => (v.length < 8 ? t("At least 8 characters") : null),
     });
-    if (!pass) return false;
-    await invoke("setup_identity", { encPassphrase: pass });
+    if (!got) return false;
+    if (got === "reset") flash(t("Sharing key reset. Profiles shared with you need new invitations from their owners."));
     await load();
     return true;
-  }, [textPrompt, load, t]);
+  }, [unlockSharing, load, t]);
 
   if (shares.length === 0 && !err && !ok) return null;
 

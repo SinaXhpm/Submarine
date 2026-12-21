@@ -4,7 +4,8 @@ import {
   Cloud, CloudOff, RefreshCw, Share2, UserPlus, X, Loader2, Users,
   AlertTriangle, CheckCircle2, ShieldOff, Pencil, Eye, History, HardDrive, KeyRound,
 } from "lucide-react";
-import { useConfirm, useTextPrompt } from "../ui/confirm";
+import { useConfirm } from "../ui/confirm";
+import { useSharingUnlock } from "../hooks/useSharingUnlock";
 import QuickUnlockCard from "./QuickUnlockCard";
 import PasscodeCard from "./PasscodeCard";
 import FolderCopyCard from "./FolderCopyCard";
@@ -109,7 +110,7 @@ type Props = {
 export default function ProfilePanel({ onSync, onShareLeft, syncing, lastSyncLabel, autoSync, syncIntervalMin, onSetInterval, onToggleAutoSync }: Props) {
   const t = useT();
   const confirm = useConfirm();
-  const textPrompt = useTextPrompt();
+  const unlockSharing = useSharingUnlock();
 
   const [st, setSt] = useState<ShareStatus | null>(null);
   const [members, setMembers] = useState<MemberInfo[] | null>(null);
@@ -209,20 +210,24 @@ export default function ProfilePanel({ onSync, onShareLeft, syncing, lastSyncLab
     const cur = await invoke<ShareStatus>("profile_share_status");
     setSt(cur);
     if (cur.identity_unlocked) return true;
-    const pass = await textPrompt({
+    const got = await unlockSharing({
       title: t("Unlock sharing"),
       message:
         t("Sharing has its own passphrase — it protects the key that shared profiles are locked to. Enter yours, or pick one now if this is your first share. It never leaves this device."),
       placeholder: t("Sharing passphrase (min 8)"),
-      password: true,
       okLabel: t("Continue"),
       validate: (v) => (v.length < 8 ? t("At least 8 characters") : null),
     });
-    if (!pass) return false;
-    await invoke("setup_identity", { encPassphrase: pass });
+    if (!got) return false;
+    if (got === "reset") {
+      // An owner's own access moves to the new key with a sync (the grant is
+      // sealed again), before what needs it: an invitation, a new key.
+      await onSync();
+      flash(t("Sharing key reset."));
+    }
     await refresh();
     return true;
-  }, [textPrompt, refresh, t]);
+  }, [unlockSharing, onSync, refresh, t]);
 
   const startSharing = async () => {
     setBusy(true); setErr(null);
