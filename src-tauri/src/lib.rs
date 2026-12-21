@@ -1459,7 +1459,7 @@ fn apply_remote_inner(
     // of the merge's transaction: if it can't be recorded, nothing lands. It's
     // done once the batch is in: a server's jump host lands in the repair pass.
     let shared = approvals::ready(&tx) && approvals::profile_is_shared(&tx);
-    let mut watched = Vec::new();
+    let mut watched: Vec<(&str, String, Option<approvals::Snapshot>)> = Vec::new();
     // A viewer's rows go nowhere, so a password they saved here is theirs alone
     // (each person typing their own is a normal way to share a server list),
     // and a record with none says nothing about it. The record lands, without
@@ -1469,6 +1469,11 @@ fn apply_remote_inner(
     for spec in ENTITIES {
         let watch = shared && approvals::watches(spec.table);
         for rec in records.iter().filter(|r| !r.deleted && r.entity_type == spec.table) {
+            // A server's monitor settings from 0.3.0 to 0.3.3 have an id of
+            // their own (`settle_monitor_ids`): they land under the one made
+            // from the server's, as everyone else's do.
+            let as_derived = if spec.table == "monitor_configs" { monitor_record_as_derived(key, rec) } else { None };
+            let rec = as_derived.as_ref().unwrap_or(rec);
             // In a shared profile, a record that empties a saved key or
             // password waits for this device's user, like an SSH key's
             // deletion (approvals::hold_wipe). A personal profile takes it.
@@ -1483,7 +1488,7 @@ fn apply_remote_inner(
                 continue;
             }
             if watch {
-                watched.push((spec.table, &rec.uuid, before));
+                watched.push((spec.table, rec.uuid.clone(), before));
             }
             if shared {
                 approvals::release_wipe(&tx, rec)?;
@@ -1582,6 +1587,54 @@ fn remember_links_sql(table: &str, id: &str, uuid: &str) -> Vec<String> {
 
 /// A server's address in SQL, as `approvals::Target` words it for an SSH one.
 const HOST_PORT: &str = "COALESCE(h.host, '') || ':' || COALESCE(h.port, 0)";
+
+/// A monitor settings record whose id isn't the one made from its server's
+/// (`sync_derived_uuid`), with that id. Apps from 0.3.0 to 0.3.3 gave each
+/// device's row an id of its own, so two devices sent one server's settings
+/// under two ids; each turned the other's down (one row per server), and the
+/// Profile page said "1 to receive" for good while every sync fetched
+/// everything again (#462). None when the record has the right id already, or
+/// can't be read (the merge turns it down as before).
+fn monitor_record_as_derived(key: &[u8; 32], rec: &SyncRecord) -> Option<SyncRecord> {
+    let blob = rec.blob.as_deref().filter(|b| b.len() <= MAX_RECORD_BLOB_HEX)?;
+    let payload: serde_json::Value = serde_json::from_slice(&decrypt_entity(blob, key).ok()?).ok()?;
+    let server = payload.get("node_uuid")?.as_str()?.to_string();
+    let derived = derived_entity_uuid("monitor_configs", &[Some(server)])?;
+    (derived != rec.uuid).then(|| SyncRecord { uuid: derived, ..rec.clone() })
+}
+
+/// The same for this device's own rows, once (`monitor_record_as_derived`):
+/// each takes the id made from its server's, and the old id goes out as
+/// deleted, so that the copy of it in the cloud stops coming back. Returns
+/// whether any row changed.
+fn settle_monitor_ids(conn: &Connection) -> Result<bool, String> {
+    let rows: Vec<(i64, String, String)> = conn
+        .prepare(
+            "SELECT mc.node_id, mc.uuid, s.uuid FROM monitor_configs mc JOIN servers s ON s.id = mc.node_id
+              WHERE mc.uuid IS NOT NULL AND s.uuid IS NOT NULL",
+        )
+        .and_then(|mut stmt| stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect())
+        .map_err(|e| format!("[SYNC] MONITOR_IDS: {e}"))?;
+    let mut changed = false;
+    for (node, old, server) in rows {
+        let Some(derived) = derived_entity_uuid("monitor_configs", &[Some(server)]) else { continue };
+        if derived == old {
+            continue;
+        }
+        // The time of its last edit stays, so that the later edit wins as
+        // before (an id isn't one of the columns the trigger stamps for).
+        conn.execute("UPDATE monitor_configs SET uuid = ?1 WHERE node_id = ?2", rusqlite::params![derived, node])
+            .map_err(|e| format!("[SYNC] MONITOR_IDS: {e}"))?;
+        conn.execute(
+            "INSERT INTO sync_tombstones(uuid, entity_type, updated_at) VALUES (?1, 'monitor_configs', hlc_now())
+             ON CONFLICT(uuid) DO UPDATE SET updated_at = excluded.updated_at, entity_type = excluded.entity_type",
+            [&old],
+        )
+        .map_err(|e| format!("[SYNC] MONITOR_IDS: {e}"))?;
+        changed = true;
+    }
+    Ok(changed)
+}
 
 /// Ties the links in `lost_links` whose other end is here (again). A row that
 /// has another one by now keeps that (an older app version sets links without
@@ -6149,6 +6202,53 @@ mod sync_engine_tests {
         assert_eq!(meta(&c, "key_replace_due"), None);
     }
 
+    // Monitor settings made by 0.3.0 to 0.3.3 have an id of their own on each
+    // device, and the two devices turned down each other's record for good
+    // ("1 to receive", a full sync each time). Opened in this version, both
+    // take the id made from the server's, with the time of their last edit,
+    // so the later edit wins as before; the old ids go out as deleted, and a
+    // record from a device still on an old version lands under the new id.
+    #[test]
+    fn old_monitor_ids_end_up_as_one() {
+        let (a, ha) = device("A");
+        a.execute("INSERT INTO servers(name,host,port) VALUES('s','h',22)", []).unwrap();
+        let (b, hb) = device("B");
+        apply_remote_records(&b, &KEY, &collect_local_records(&a, &KEY, "").unwrap(), &hb).unwrap();
+        let add = |c: &Connection, metric: &str, id: &str, ms: u64| {
+            c.execute(
+                "INSERT INTO monitor_configs(node_id,enabled_metrics,custom_metrics,uuid,updated_at) VALUES((SELECT id FROM servers),?1,'[]',?2,?3)",
+                rusqlite::params![format!("[\"{metric}\"]"), id, ahead(ms)],
+            )
+            .unwrap();
+        };
+        add(&a, "a", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 60_000);
+        add(&b, "b", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", 30_000);
+        let stamp = |c: &Connection| -> String { c.query_row("SELECT updated_at FROM monitor_configs", [], |r| r.get(0)).unwrap() };
+        let edited_on_a = stamp(&a);
+        for c in [&a, &b] {
+            assert!(settle_monitor_ids(c).unwrap());
+            assert!(!settle_monitor_ids(c).unwrap(), "once");
+        }
+        assert_eq!(stamp(&a), edited_on_a, "the time of the last edit stays");
+        let id = |c: &Connection| -> String { c.query_row("SELECT uuid FROM monitor_configs", [], |r| r.get(0)).unwrap() };
+        assert_eq!(id(&a), id(&b));
+        let sent = collect_local_records(&a, &KEY, "").unwrap();
+        assert!(sent.iter().any(|r| r.deleted && r.uuid == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), "the old id goes out as deleted");
+        assert_eq!(apply_remote_records(&b, &KEY, &sent, &hb).unwrap(), 0);
+        assert_eq!(apply_remote_records(&a, &KEY, &collect_local_records(&b, &KEY, "").unwrap(), &ha).unwrap(), 0);
+        let metrics = |c: &Connection| -> String { c.query_row("SELECT enabled_metrics FROM monitor_configs", [], |r| r.get(0)).unwrap() };
+        assert_eq!((metrics(&a), metrics(&b)), ("[\"a\"]".to_string(), "[\"a\"]".to_string()), "the later edit");
+
+        // A device still on an old version sends its own id, with a newer edit.
+        let (c, _hc) = device("C");
+        apply_remote_records(&c, &KEY, &collect_local_records(&a, &KEY, "").unwrap(), &hb).unwrap();
+        c.execute("UPDATE monitor_configs SET uuid='cccccccccccccccccccccccccccccccc', enabled_metrics='[\"c\"]', updated_at=?1", [ahead(90_000)]).unwrap();
+        let old_style: Vec<SyncRecord> = collect_local_records(&c, &KEY, "").unwrap().into_iter().filter(|r| r.entity_type == "monitor_configs").collect();
+        assert_eq!(apply_remote_records(&a, &KEY, &old_style, &ha).unwrap(), 0, "not turned down");
+        assert_eq!((metrics(&a), id(&a) == id(&b)), ("[\"c\"]".to_string(), true));
+        assert_eq!(count(&a, "monitor_configs"), 1);
+    }
+
     // Which servers' forwards a merge changed: their tabs read them again.
     #[test]
     fn the_saved_forwards_a_merge_changed_are_seen() {
@@ -9034,6 +9134,9 @@ async fn setup_master_db_inner(
     // this device's OK (see approvals.rs).
     approvals::create_schema(&conn)?;
     create_share_pins(&conn)?;
+    if settle_monitor_ids(&conn)? {
+        needs_resave = true;
+    }
 
     // Per-profile sync metadata (the DEK, and later the identity/grant state).
     // Created here so an existing vault gains it on first open under a v6 build.
@@ -12781,6 +12884,18 @@ struct AgentSlot {
 }
 
 impl AgentSlot {
+    /// The server took a password before any key (`AuthenticationMethods
+    /// password,publickey`), and wants a key now: the keys it turned down
+    /// before the password are this login's to offer again, the files'
+    /// (`identities_tried`) and the agent's.
+    fn after_a_password(&mut self) {
+        self.identities_tried = false;
+        self.turned_down.clear();
+        if let Some(agent) = self.agent.as_mut() {
+            agent.forget_offered();
+        }
+    }
+
     /// `setting` is the device's "Use keys from an ssh-agent" setting;
     /// `agent_server`: the server is set to log in with an agent's keys, which
     /// goes before it. With neither, the slot starts as looked-and-none, so no
@@ -13420,12 +13535,44 @@ async fn node_security_key<H: russh::client::Handler>(
     }
 }
 
+/// A server's own key, for a login that needs it after the password too.
+#[derive(Clone, Copy)]
+struct OwnKey<'a> {
+    private_key: &'a str,
+    label: &'a str,
+    saved_passphrase: Option<&'a str>,
+    slot: SecretSlot,
+}
+
+/// The second half of a login that took the password first and wants a key
+/// now (`AuthenticationMethods password,publickey`): the server's own key,
+/// then this device's (key files from ~/.ssh/config, the ssh-agent's). The
+/// ones turned down before the password are offered again: then it was only
+/// too early for them.
+async fn key_after_password<H: russh::client::Handler>(
+    session: &mut russh::client::Handle<H>,
+    user: &str,
+    own_key: Option<OwnKey<'_>>,
+    ctx: &SecretPromptCtx<'_>,
+) -> Result<KeyLogin, russh::Error> {
+    ctx.agent.lock().await.after_a_password();
+    if let Some(key) = own_key {
+        let passphrase = key.saved_passphrase.map(|p| zeroize::Zeroizing::new(p.to_string()));
+        match authenticate_key_prompting(session, user, key.private_key, key.label, passphrase, key.slot, ctx).await? {
+            KeyLogin::Refused => {}
+            done => return Ok(done),
+        }
+    }
+    Ok(try_agent_keys(session, user, agent_auth::Offer::Rest, None, ctx).await?.into())
+}
+
 /// The login of a server with its own key, and with the password after it
 /// where one is due: the server wants both (`AuthenticationMethods
 /// publickey,password`), or it turned the key down and there is a password,
 /// `typed` for this try or the one that worked in this tab before (for its
-/// other connections). `Ok(false)` leaves the keyboard-interactive fallback to
-/// finish it, as for a password login.
+/// other connections). A server that wants the password first gets the key
+/// again after it (`key_after_password`). `Ok(false)` leaves the
+/// keyboard-interactive fallback to finish it, as for a password login.
 #[allow(clippy::too_many_arguments)]
 async fn login_with_own_key<H: russh::client::Handler>(
     session: &mut russh::client::Handle<H>,
@@ -13439,6 +13586,9 @@ async fn login_with_own_key<H: russh::client::Handler>(
     ctx: &SecretPromptCtx<'_>,
     handoff: Option<&mut Option<KbiHandoff>>,
 ) -> Result<bool, russh::Error> {
+    // Kept for a server that wants the key again, after the password.
+    let saved = saved_passphrase.as_ref().map(|p| zeroize::Zeroizing::new(p.to_string()));
+    let own_key = OwnKey { private_key, label: key_label, saved_passphrase: saved.as_deref().map(String::as_str), slot: passphrase_slot };
     match authenticate_key_prompting(session, user, private_key, key_label, saved_passphrase, passphrase_slot, ctx).await? {
         KeyLogin::In => return Ok(true),
         KeyLogin::Partial(next) if next.contains(&russh::MethodKind::Password) => {
@@ -13451,7 +13601,7 @@ async fn login_with_own_key<H: russh::client::Handler>(
         }
         KeyLogin::Refused => return Ok(false),
     }
-    authenticate_password_prompting(session, user, host, typed, None, password_slot, ctx, handoff, true).await
+    authenticate_password_prompting(session, user, host, typed, None, password_slot, ctx, handoff, true, Some(own_key)).await
 }
 
 /// Let the ssh-agent go once the login is over.
@@ -13665,6 +13815,8 @@ async fn authenticate_password_prompting<H: russh::client::Handler>(
     mut handoff: Option<&mut Option<KbiHandoff>>,
     // The login's keys had their turn (`login_with_own_key`).
     mut keys_tried: bool,
+    // The server's own key, for one that wants a key after the password.
+    own_key: Option<OwnKey<'_>>,
 ) -> Result<bool, russh::Error> {
     let cached = cache_get_secret(ctx.cache, ctx.base, slot).await;
     let candidates = secret_candidates(override_password, cached, saved_password);
@@ -13785,6 +13937,17 @@ async fn authenticate_password_prompting<H: russh::client::Handler>(
                     }
                     if source != SecretSource::Given {
                         cache_store_secret(ctx.cache, ctx.base, slot, password).await;
+                    }
+                    // A key after the password (`AuthenticationMethods
+                    // password,publickey`). None was offered then, and the
+                    // login ended there.
+                    if remaining_methods.contains(&russh::MethodKind::PublicKey) {
+                        ctx.log("The server accepted the password and wants a key too.", "info");
+                        match key_after_password(session, user, own_key, ctx).await? {
+                            KeyLogin::In => return Ok(true),
+                            // A code after both: keyboard-interactive asks for it.
+                            KeyLogin::Partial(_) | KeyLogin::Refused => {}
+                        }
                     }
                     return Ok(false);
                 }
@@ -16731,6 +16894,7 @@ async fn login_hop(
                 &prompt_ctx,
                 Some(&mut handoff),
                 false,
+                None,
             ))
             .await
             .unwrap_or(Err(russh::Error::ConnectionTimeout))
@@ -17715,6 +17879,7 @@ async fn initiate_connection(
                             // Only when keyboard-interactive runs below.
                             (allow_kbi || kbi_password_only).then_some(&mut handoff),
                             false,
+                            None,
                         ))
                         .await
                         .unwrap_or(Err(russh::Error::ConnectionTimeout))

@@ -1013,7 +1013,7 @@ pub async fn dry_run(
 
     let mut entries = Vec::new();
     let mut total_bytes: u64 = 0;
-    let mut seen = HashSet::new();
+    let mut seen = HashMap::new();
     // walk_remote goes first and only takes down what the server has.
     // walk_local then does the bulk of the work: for every local file it
     // decides upload-* / download-* / skip via compare_files (size,
@@ -1588,7 +1588,8 @@ pub async fn shell_sync_push(
 /// whether the remote copy is missing / equal / newer / older, then pick a
 /// direction using the mirror's `conflict_resolution` setting. Every
 /// visited rel path goes into `seen` so remote_only can identify which
-/// remote files weren't covered here and need a download-new entry.
+/// remote files weren't covered here and need a download-new entry, with the
+/// file's time and size then, for changed_during.
 /// `scanned` increments once per file visited (for progress UI). Files the
 /// filter doesn't take are left out, and folders it skips with all in them.
 ///
@@ -1605,7 +1606,7 @@ async fn walk_local(
     tree: &mut RemoteTree,
     out: &mut Vec<DryRunEntry>,
     total: &mut u64,
-    seen: &mut HashSet<String>,
+    seen: &mut HashMap<String, Option<Stamp>>,
     scanned: &mut u32,
     dirs: &mut Vec<String>,
     tidy: Tidy,
@@ -1646,7 +1647,7 @@ async fn walk_local(
             let remote_path = match local_to_remote(&path, root, remote_root) {
                 Some(r) => r, None => continue,
             };
-            seen.insert(rel.clone());
+            seen.insert(rel.clone(), stamp(&meta));
             let size = meta.len();
             // The listing answers for most files, in no time. The server is
             // asked about those it can't speak for.
@@ -2075,9 +2076,9 @@ async fn walk_remote(
 /// others (`seen`), and what is left becomes a download-new entry, if the
 /// filter takes it, no other name differs from it only in case, and no link
 /// on this device stands in its place or above it.
-fn remote_only(tree: &RemoteTree, filter: &Filter, seen: &HashSet<String>, out: &mut Vec<DryRunEntry>, total: &mut u64) {
+fn remote_only(tree: &RemoteTree, filter: &Filter, seen: &HashMap<String, Option<Stamp>>, out: &mut Vec<DryRunEntry>, total: &mut u64) {
     for (rel, attr) in &tree.found {
-        if attr.file_type().is_dir() || seen.contains(rel) || !filter.keeps(rel, false) || tree.case.hits(rel) || tree.links_here.cover(rel) {
+        if attr.file_type().is_dir() || seen.contains_key(rel) || !filter.keeps(rel, false) || tree.case.hits(rel) || tree.links_here.cover(rel) {
             continue;
         }
         let size = attr.size.unwrap_or(0);
@@ -2301,11 +2302,13 @@ async fn run_mirror(
     // Separate from initial-sync state so a big tree doesn't look hung while
     // compare_files chews through SFTP metadata + hash compares.
     set_state(&app, &status, "scanning", None).await;
+    // The files the first sync writes here, as each was written.
+    let mut downloaded: HashMap<String, Stamp> = HashMap::new();
     emit_log(&app, &session_id, &mirror_id, "info", "scan-start",
              Some(spec.local.clone()), None);
     let mut work = Vec::new();
     let mut total = 0u64;
-    let mut seen = HashSet::new();
+    let mut seen = HashMap::new();
     let mut scanned = 0u32;
     let mut local_dirs = Vec::new();
     let mut remote_dirs = HashSet::new();
@@ -2469,6 +2472,12 @@ async fn run_mirror(
             };
             match res {
                 Ok(_) => {
+                    if is_download {
+                        let local_path = local_root.join(entry.path.replace('/', std::path::MAIN_SEPARATOR_STR));
+                        if let Some(wrote) = tokio::fs::metadata(&local_path).await.ok().as_ref().and_then(stamp) {
+                            downloaded.insert(entry.path.clone(), wrote);
+                        }
+                    }
                     {
                         let mut s = status.lock().await;
                         if is_download {
@@ -2519,6 +2528,7 @@ async fn run_mirror(
     // channel so the async loop can `select!` cleanly with stop_rx.
     let (raw_tx, raw_rx) = std::sync::mpsc::channel();
     let (tok_tx, mut tok_rx) = tokio::sync::mpsc::channel::<Vec<PathBuf>>(256);
+    let catch_up = tok_tx.clone();
     let mut debouncer = new_debouncer(Duration::from_millis(500), raw_tx)
         .map_err(|e| format!("debouncer init: {}", e))?;
     debouncer.watcher()
@@ -2573,6 +2583,22 @@ async fn run_mirror(
     let mut backlog: std::collections::VecDeque<PathBuf> = std::collections::VecDeque::new();
     const BACKLOG_AT_ONCE: usize = 16;
     let mut links = std::mem::take(&mut tree.links_here);
+    // What changed here while the first sync ran goes now, as the watcher's
+    // own events do: it is watching from here on, and wasn't then. A big
+    // folder takes a while to go through, and Stop doesn't wait for it.
+    let missed = match unless_stopped(&mut stop_rx, changed_during(&local_root, &filter, &tree.case, &seen, &downloaded)).await {
+        Some(missed) => missed,
+        None => {
+            shutdown(debouncer, forward_join).await;
+            return Ok(());
+        }
+    };
+    if !missed.is_empty() {
+        emit_log(&app, &session_id, &mirror_id, "info", "catch-up", None,
+                 Some(format!("{} changed here during the first sync", missed.len())));
+        let _ = catch_up.send(missed).await;
+    }
+    drop(catch_up);
 
     loop {
         tokio::select! {
@@ -2640,6 +2666,73 @@ async fn run_mirror(
             }
         }
     }
+}
+
+/// A local file as the first sync saw or wrote it: its time and size. An
+/// edit changes one or the other (an editor that puts the time back mostly
+/// still changes the size).
+type Stamp = (SystemTime, u64);
+
+fn stamp(meta: &std::fs::Metadata) -> Option<Stamp> {
+    meta.modified().ok().map(|at| (at, meta.len()))
+}
+
+/// What changed on this device while a mirror's first sync ran, for the
+/// watcher, which was started only after it, to take as it takes its own
+/// events. A file edited then stayed as the server had it until its next
+/// change, or the next start, while the card said "watching".
+///
+/// It goes by what the scan found (`seen`), not by the clock: a file that
+/// differs from how the scan found it changed, a file the scan didn't find is
+/// new (a copy may keep an old time), and a file it found that is gone was
+/// deleted. What the sync itself wrote here (`downloaded`) is no change while
+/// it stays as written. What the scan leaves alone, it leaves alone: the
+/// patterns' skips, names that clash in case, and links, which it doesn't
+/// follow.
+async fn changed_during(
+    local_root: &Path,
+    filter: &Filter,
+    case: &CaseClashes,
+    seen: &HashMap<String, Option<Stamp>>,
+    downloaded: &HashMap<String, Stamp>,
+) -> Vec<PathBuf> {
+    let mut changed = Vec::new();
+    let mut here = HashSet::new();
+    let mut dirs = vec![local_root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let Ok(mut entries) = tokio::fs::read_dir(&dir).await else { continue };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let path = entry.path();
+            let Some(rel) = path.strip_prefix(local_root).ok().map(|p| p.to_string_lossy().replace('\\', "/")) else { continue };
+            // In the scan's order (walk_local).
+            if case.hits(&rel) || filter.skips(&rel, false) {
+                continue;
+            }
+            let Ok(kind) = entry.file_type().await else { continue };
+            if kind.is_dir() {
+                if !filter.skips(&rel, true) {
+                    dirs.push(path);
+                }
+                continue;
+            }
+            if !kind.is_file() || !filter.keeps(&rel, false) {
+                continue;
+            }
+            let now = entry.metadata().await.ok().as_ref().and_then(stamp);
+            let differs = match (downloaded.get(&rel), seen.get(&rel)) {
+                (Some(wrote), _) => now.is_some_and(|now| now != *wrote),
+                (None, Some(found)) => now.is_some_and(|now| found.is_some_and(|found| found != now)),
+                (None, None) => true,
+            };
+            if differs {
+                changed.push(path);
+            }
+            here.insert(rel);
+        }
+    }
+    let gone = seen.keys().filter(|rel| !here.contains(*rel));
+    changed.extend(gone.map(|rel| local_root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR))));
+    changed
 }
 
 /// Why a mirror stops when the folder it mirrors goes away.
@@ -3239,6 +3332,56 @@ mod tests {
         }
     }
 
+    // Made, edited, copied in and deleted here while the first sync ran: each
+    // is the watcher's then. What is as the scan found it (however new: the
+    // e2e makes its files just before the start), what the sync wrote itself,
+    // and what the scan leaves alone isn't.
+    #[tokio::test]
+    async fn what_changed_during_the_first_sync_is_found() {
+        let root = std::env::temp_dir().join(format!("sub-catchup-{}", now_ms()));
+        std::fs::create_dir_all(root.join("sub").join("node_modules")).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        let file = |rel: &str, body: &str, at: Option<SystemTime>| {
+            let path = root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+            std::fs::write(&path, body).unwrap();
+            if let Some(at) = at {
+                std::fs::File::options().write(true).open(&path).unwrap().set_modified(at).unwrap();
+            }
+        };
+        let stamp_of = |rel: &str| stamp(&std::fs::metadata(root.join(rel)).unwrap()).unwrap();
+        // As the scan found them: from long ago, and from just before it.
+        file("kept", "kept", Some(old));
+        file("fresh", "fresh", None);
+        file("sub/edited", "v1", Some(old));
+        file("deleted", "deleted", Some(old));
+        let seen: HashMap<String, Option<Stamp>> =
+            ["kept", "fresh", "sub/edited", "deleted"].into_iter().map(|rel| (rel.to_string(), Some(stamp_of(rel)))).collect();
+        // While it ran: what it wrote here, and what the user did.
+        file("pulled", "pulled", None);
+        file("pulled-then-edited", "pulled", None);
+        let downloaded: HashMap<String, Stamp> =
+            ["pulled", "pulled-then-edited"].into_iter().map(|rel| (rel.to_string(), stamp_of(rel))).collect();
+        file("pulled-then-edited", "pulled, then edited", None);
+        file("sub/edited", "v2", None);
+        file("sub/new", "new", None);
+        file("copied", "copied", Some(old));
+        file("sub/node_modules/x", "x", None);
+        file("Clash", "clash", None);
+        std::fs::remove_file(root.join("deleted")).unwrap();
+        let server: BTreeMap<String, FileAttributes> =
+            ["Clash", "clash"].into_iter().map(|rel| (rel.to_string(), FileAttributes::empty())).collect();
+        let case = CaseClashes::of_server(true, &server);
+        let filter = Filter::new(&spec_with(&[], &[], "both")).unwrap();
+        let mut found: Vec<String> = changed_during(&root, &filter, &case, &seen, &downloaded)
+            .await
+            .into_iter()
+            .map(|p| p.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/"))
+            .collect();
+        found.sort();
+        assert_eq!(found, ["copied", "deleted", "pulled-then-edited", "sub/edited", "sub/new"]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn shell_sync_join_puts_a_path_below_the_home_folder() {
         assert_eq!(shell_sync_join("/home/alice", ".zshrc"), "/home/alice/.zshrc");
@@ -3391,7 +3534,7 @@ mod tests {
         std::fs::write(root.join("a/b/deep.txt"), b"22").unwrap();
         std::fs::write(root.join("node_modules/x/skip.txt"), b"3").unwrap();
         let lab = Lab::new(&[("/srv", Dir)], &[], &[]).await;
-        let (mut out, mut total, mut seen, mut scanned, mut dirs) = (Vec::new(), 0, HashSet::new(), 0, Vec::new());
+        let (mut out, mut total, mut seen, mut scanned, mut dirs) = (Vec::new(), 0, HashMap::new(), 0, Vec::new());
         walk_local(&root, &root, "/srv", &Filter::default(), &lab.sftp, "local", &mut RemoteTree::default(), &mut out, &mut total, &mut seen, &mut scanned, &mut dirs, Tidy::default())
             .await
             .unwrap();
@@ -3433,7 +3576,7 @@ mod tests {
     /// What both walks would move for `spec`, as a run of it does.
     async fn scan_spec(lab: &Lab, root: &Path, remote: &str, spec: &MirrorSpec, tidy: Tidy) -> Vec<(String, String)> {
         let (filter, direction) = (Filter::new(spec).unwrap(), Direction::of(spec).unwrap());
-        let (mut out, mut total, mut seen, mut scanned, mut tree) = (Vec::new(), 0, HashSet::new(), 0, RemoteTree::default());
+        let (mut out, mut total, mut seen, mut scanned, mut tree) = (Vec::new(), 0, HashMap::new(), 0, RemoteTree::default());
         walk_remote(&lab.sftp, remote, remote, &filter, &mut tree, &mut scanned, &mut HashSet::new(), tidy)
             .await
             .unwrap();
@@ -3498,7 +3641,7 @@ mod tests {
         let mut tree = RemoteTree::default();
         let (filter, mut dirs) = (Filter::default(), HashSet::new());
         walk_remote(&lab.sftp, "/srv", "/srv", &filter, &mut tree, &mut 0, &mut dirs, Tidy::default()).await.unwrap();
-        walk_local(&root, &root, "/srv", &filter, &lab.sftp, "local", &mut tree, &mut Vec::new(), &mut 0, &mut HashSet::new(), &mut 0, &mut Vec::new(), Tidy::default())
+        walk_local(&root, &root, "/srv", &filter, &lab.sftp, "local", &mut tree, &mut Vec::new(), &mut 0, &mut HashMap::new(), &mut 0, &mut Vec::new(), Tidy::default())
             .await
             .unwrap();
         assert_eq!(tree.left_there(), ["uploads"]);
@@ -4372,7 +4515,7 @@ mod tests {
     /// case (`on`) as on Windows or macOS, and the names it left alone.
     async fn scan_case(lab: &Lab, root: &Path, on: bool) -> (Vec<(String, String)>, Vec<String>) {
         let filter = Filter::default();
-        let (mut out, mut total, mut seen, mut scanned, mut tree) = (Vec::new(), 0, HashSet::new(), 0, RemoteTree::default());
+        let (mut out, mut total, mut seen, mut scanned, mut tree) = (Vec::new(), 0, HashMap::new(), 0, RemoteTree::default());
         walk_remote(&lab.sftp, "/srv", "/srv", &filter, &mut tree, &mut scanned, &mut HashSet::new(), Tidy::default())
             .await
             .unwrap();
