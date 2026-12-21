@@ -2264,10 +2264,20 @@ async fn sync_with(
             let opened = me.as_ref().and_then(|(_, my_secret)| {
                 hex::decode(&grant.sealed_dek).ok().and_then(|raw| identity::unseal(my_secret, &raw).ok())
             });
-            let conn_g = db_state.conn.lock().map_err(|_| "[STATE] LOCK_CONN")?;
-            let conn = conn_g.as_ref().ok_or("[STATE] DB_NOT_OPEN")?;
-            db_state.still_open(generation)?;
-            note_share_grant(conn, &grant.sealed_dek, &grant.role, opened.as_deref(), me.is_some())?;
+            let reseal = {
+                let conn_g = db_state.conn.lock().map_err(|_| "[STATE] LOCK_CONN")?;
+                let conn = conn_g.as_ref().ok_or("[STATE] DB_NOT_OPEN")?;
+                db_state.still_open(generation)?;
+                let reseal = if me.is_some() && opened.is_none() { own_grant_to_reseal(conn, &grant.sealed_dek) } else { None };
+                note_share_grant(conn, &grant.sealed_dek, &grant.role, opened.as_deref(), me.is_some())?;
+                reseal
+            };
+            if let (Some(key), Some((my_pub, _))) = (reseal, me.as_ref()) {
+                // Best-effort, as the grant's fetch: the next sync tries again.
+                if let Err(e) = reseal_own_grant(app, db_state, cloud, session, sid, &key, my_pub, generation).await {
+                    eprintln!("[SHARE] sealing the owner's grant to the new sharing key failed: {e}");
+                }
+            }
         }
     }
 
@@ -2890,6 +2900,69 @@ fn note_share_grant(conn: &Connection, sealed_dek: &str, role: &str, opened: Opt
     Ok(())
 }
 
+/// The key of a profile this device's user shares, when their own grant of it
+/// is to be sealed again: it won't open with the sharing key that is unlocked
+/// (they reset it, `reset_identity`), and it is the grant this device last
+/// knew, so the key in it is the one this device has. A grant that changed
+/// since (another device replaced the profile's key) stays as it is: this
+/// device's key may be the old one. Sealing the profile's key to its owner's
+/// own key gives nothing away, whatever the server sent.
+fn own_grant_to_reseal(conn: &Connection, sealed_dek: &str) -> Option<[u8; 32]> {
+    let meta = |k: &str| conn.query_row("SELECT value FROM sync_meta WHERE key=?1", [k], |r| r.get::<_, String>(0)).ok();
+    if meta("share_role").as_deref() != Some("owner")
+        || meta("share_grant") != Some(grant_tag(sealed_dek))
+        || meta("pending_dek").is_some()
+    {
+        return None;
+    }
+    hex_to_32(&meta("dek")?).ok()
+}
+
+/// Seals the open profile's key to its owner's sharing key as it is now, in
+/// place of their own grant on the server (`/shares/create` replaces it, with
+/// the share's name as it is), and remembers that grant as the one it knows.
+#[allow(clippy::too_many_arguments)]
+async fn reseal_own_grant(
+    app: &tauri::AppHandle,
+    db_state: &DbState,
+    cloud: &cloud::CloudState,
+    session: &cloud::Session,
+    share_id: &str,
+    key: &[u8; 32],
+    my_pub: &[u8; 32],
+    generation: u64,
+) -> Result<(), String> {
+    let name = {
+        let conn_g = db_state.conn.lock().map_err(|_| "[STATE] LOCK_CONN")?;
+        let conn = conn_g.as_ref().ok_or("[STATE] DB_NOT_OPEN")?;
+        db_state.still_open(generation)?;
+        conn.query_row("SELECT value FROM sync_meta WHERE key='share_name'", [], |r| r.get::<_, String>(0)).ok()
+    };
+    // Another name would rename the share for every member.
+    let name = match name {
+        Some(n) => n,
+        None => cloud::list_shares(app, cloud, session)
+            .await?
+            .into_iter()
+            .find(|s| s.share_id == share_id)
+            .map(|s| s.name)
+            .ok_or("[SHARE] NOT_SHARED: the server doesn't list this share")?,
+    };
+    let sealed = hex::encode(identity::seal_to(my_pub, key)?);
+    cloud::create_share(app, cloud, session, share_id, &name, &sealed).await?;
+    {
+        let conn_g = db_state.conn.lock().map_err(|_| "[STATE] LOCK_CONN")?;
+        let conn = conn_g.as_ref().ok_or("[STATE] DB_NOT_OPEN")?;
+        db_state.still_open(generation)?;
+        conn.execute(
+            "INSERT INTO sync_meta(key,value) VALUES('share_grant',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [grant_tag(&sealed)],
+        )
+        .map_err(|e| format!("[SHARE] STORE_GRANT: {e}"))?;
+    }
+    save_vault_async(db_state).await
+}
+
 /// The grant waiting to be read is one a sync tried with sharing unlocked, and
 /// it wouldn't open, so unlocking won't help. The two have to name the same
 /// grant: a newer one hasn't been tried.
@@ -3116,6 +3189,39 @@ mod share_binding_tests {
         assert_eq!(meta("pending_dek"), None, "the server agrees again");
     }
 
+    // After a reset of the sharing key, the owner's own grant is sealed again
+    // with the key this device has, but only the grant it knew: one that
+    // changed since may hold a newer key. Never for a member, nor with a new
+    // key waiting for the user's OK.
+    #[test]
+    fn an_owners_grant_is_sealed_again_only_when_it_is_the_one_known() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute("CREATE TABLE sync_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)", []).unwrap();
+        let set = |k: &str, v: &str| {
+            conn.execute("INSERT INTO sync_meta(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [k, v]).unwrap();
+        };
+        set("share_role", "owner");
+        assert_eq!(own_grant_to_reseal(&conn, "aa"), None, "no key here");
+        set("dek", &hex::encode([7u8; 32]));
+        set("share_grant", &grant_tag("aa"));
+        assert_eq!(own_grant_to_reseal(&conn, "aa"), Some([7u8; 32]));
+        assert_eq!(own_grant_to_reseal(&conn, "bb"), None, "a grant that changed since");
+        set("share_role", "editor");
+        assert_eq!(own_grant_to_reseal(&conn, "aa"), None, "a member's");
+        set("share_role", "owner");
+        set("pending_dek", &hex::encode([8u8; 32]));
+        assert_eq!(own_grant_to_reseal(&conn, "aa"), None, "a new key waiting");
+    }
+
+    #[test]
+    fn a_refused_key_reset_says_why() {
+        let wrong = "[CLOUD] reauth_required: Setting your sharing key needs your account password (current_password).";
+        assert!(reset_identity_error(wrong.to_string()).starts_with("[SHARE] WRONG_PASSWORD"));
+        // Anything else (a limit, a network error) goes on as it came.
+        let other = "[CLOUD] rate_limited: slow down".to_string();
+        assert_eq!(reset_identity_error(other.clone()), other);
+    }
+
     #[test]
     fn key_fingerprints_are_short_stable_and_differ() {
         let a = key_fingerprint(&hex::encode([1u8; 32])).unwrap();
@@ -3179,10 +3285,10 @@ async fn setup_identity(
         let pub_hex = existing.public_key.ok_or("[SHARE] MISSING_PUB")?;
         let salt = hex::decode(&salt_hex).map_err(|_| "[SHARE] BAD_SALT")?;
         let secret = identity::unwrap_secret(&enc_passphrase, &salt, &wrapped).map_err(|_| {
-            "[SHARE] WRONG_PASSPHRASE: that passphrase doesn't match your sharing identity. If you forgot it, reset your identity (regenerates keys — you'll need to re-share)."
+            "[SHARE] WRONG_PASSPHRASE: that isn't your sharing passphrase. If you forgot it, Reset sharing key makes a new key."
         })?;
         if hex::encode(identity::public_of(&secret)) != pub_hex {
-            return Err("[SHARE] KEY_MISMATCH: stored identity is inconsistent — reset your identity to regenerate.".into());
+            return Err("[SHARE] KEY_MISMATCH: your sharing key on the server doesn't fit together. Reset sharing key makes a new one.".into());
         }
         cloud.set_identity(identity::public_of(&secret), secret).await;
         return Ok(IdentityStatus { exists_on_server: true, unlocked: true, public_key: Some(pub_hex) });
@@ -3202,31 +3308,51 @@ async fn setup_identity(
     let mut salt = [0u8; 16];
     rand::rng().fill_bytes(&mut salt);
     let wrapped = identity::wrap_secret(&enc_passphrase, &salt, &kp.secret)?;
-    cloud::publish_identity(&app, &cloud, &session, &hex::encode(kp.public), &wrapped, &hex::encode(salt)).await?;
+    cloud::publish_identity(&app, &cloud, &session, &hex::encode(kp.public), &wrapped, &hex::encode(salt), None).await?;
     cloud.set_identity(kp.public, kp.secret).await;
     Ok(IdentityStatus { exists_on_server: true, unlocked: true, public_key: Some(hex::encode(kp.public)) })
 }
 
-/// Deliberately regenerate the sharing identity (e.g. forgotten passphrase).
-/// Rotates the published key; grants sealed to the OLD key stop working, so the
-/// caller must re-share afterwards. Overwrites unconditionally.
+/// A new sharing key, with a new passphrase, for someone who forgot theirs
+/// (Reset sharing key). The server takes it only with the account's password,
+/// so a stolen token can't swap the key everything shared with the account is
+/// sealed to. What was sealed to the old key doesn't open with the new one:
+/// the owner's own grant of each profile they share is sealed anew by its next
+/// sync (`own_grant_to_reseal`), and what was shared with them takes a new
+/// invitation from its owner.
 #[tauri::command]
 async fn reset_identity(
     app: tauri::AppHandle,
     cloud: tauri::State<'_, std::sync::Arc<cloud::CloudState>>,
     enc_passphrase: String,
+    current_password: String,
 ) -> Result<IdentityStatus, String> {
+    let current_password = zeroize::Zeroizing::new(current_password);
     if enc_passphrase.chars().count() < 8 {
         return Err("[SHARE] WEAK_PASSPHRASE: use at least 8 characters".into());
+    }
+    if current_password.is_empty() {
+        return Err("[SHARE] NO_PASSWORD: enter your account password.".into());
     }
     let session = cloud.session().await?;
     let kp = identity::generate_keypair();
     let mut salt = [0u8; 16];
     rand::rng().fill_bytes(&mut salt);
     let wrapped = identity::wrap_secret(&enc_passphrase, &salt, &kp.secret)?;
-    cloud::publish_identity(&app, &cloud, &session, &hex::encode(kp.public), &wrapped, &hex::encode(salt)).await?;
+    cloud::publish_identity(&app, &cloud, &session, &hex::encode(kp.public), &wrapped, &hex::encode(salt), Some(current_password.as_str()))
+        .await
+        .map_err(reset_identity_error)?;
     cloud.set_identity(kp.public, kp.secret).await;
     Ok(IdentityStatus { exists_on_server: true, unlocked: true, public_key: Some(hex::encode(kp.public)) })
+}
+
+/// What the user is told when the server turns a key reset away.
+fn reset_identity_error(e: String) -> String {
+    if e.contains("reauth_required") {
+        "[SHARE] WRONG_PASSWORD: that isn't this account's password. Your sharing key wasn't changed.".to_string()
+    } else {
+        e
+    }
 }
 
 #[derive(serde::Serialize)]
