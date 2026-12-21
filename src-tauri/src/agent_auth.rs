@@ -205,6 +205,13 @@ impl AgentSession {
         }
     }
 
+    /// The server took a password before any key (`AuthenticationMethods
+    /// password,publickey`): the keys it turned down then are offered again.
+    /// What the server counts as tries stays counted.
+    pub(crate) fn forget_offered(&mut self) {
+        self.offered.clear();
+    }
+
     /// Whether the agent holds `key` itself (see `is_copy_of`).
     pub(crate) fn holds(&self, key: &PublicKey) -> bool {
         self.identities.iter().any(|identity| is_copy_of(identity, key))
