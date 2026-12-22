@@ -288,9 +288,10 @@ mod desktop {
     use tokio::sync::{mpsc, oneshot, watch};
 
     /// How long a read or write waits before looking whether the port should
-    /// close. On Windows a read and a write on one port take turns, so this is
-    /// also the most a key waits behind a read.
+    /// close.
     const POLL: Duration = Duration::from_millis(20);
+    /// How long the reader rests when nothing has come in (see `read_waiting`).
+    const LOOK: Duration = Duration::from_millis(5);
     /// How long a break holds the line (Cisco's password recovery wants one
     /// of at least a quarter second).
     pub const BREAK: Duration = Duration::from_millis(500);
@@ -384,6 +385,32 @@ mod desktop {
         }
     }
 
+    /// What the reader needs of a port.
+    pub(super) trait Incoming: Read {
+        /// How many bytes have come in and wait to be read.
+        fn waiting(&self) -> std::io::Result<u32>;
+    }
+
+    impl Incoming for Box<dyn serialport::SerialPort> {
+        fn waiting(&self) -> std::io::Result<u32> {
+            Ok(self.bytes_to_read()?)
+        }
+    }
+
+    /// Read what has come in, and never wait in the read for more. On Windows
+    /// the port is one file that does one thing at a time, and nobody keeps
+    /// the turns: a reader that waits in one read after the other gets in again
+    /// before a write that has been waiting, over and over, and a typed key
+    /// went out seconds later (#481). Resting out here leaves the port free.
+    /// Nothing there is `TimedOut`, as from a read.
+    pub(super) fn read_waiting(port: &mut impl Incoming, buf: &mut [u8]) -> std::io::Result<usize> {
+        if port.waiting()? == 0 {
+            std::thread::sleep(LOOK);
+            return Err(ErrorKind::TimedOut.into());
+        }
+        port.read(buf)
+    }
+
     /// Open `name` with `settings`. Blocking (run it off the async threads);
     /// `rt` drives the bridge. The stream ends when the port does (unplugged,
     /// or an error), and dropping it closes the port.
@@ -428,7 +455,9 @@ mod desktop {
             .spawn(move || {
                 let mut buf = vec![0u8; 16 * 1024];
                 while !read_stop.load(Ordering::SeqCst) {
-                    match reader.read(&mut buf) {
+                    // Elsewhere a read holds up no write.
+                    let read = if cfg!(windows) { read_waiting(&mut reader, &mut buf) } else { reader.read(&mut buf) };
+                    match read {
                         Ok(0) => break,
                         Ok(n) => {
                             if read_rt.block_on(to_page.write_all(&buf[..n])).is_err() {
@@ -510,7 +539,14 @@ mod desktop {
                     // Should a driver say it at once, this doesn't spin.
                     std::thread::sleep(Duration::from_millis(1));
                 }
-                Ok(n) => data = &data[n..],
+                Ok(n) => {
+                    data = &data[n..];
+                    // A long paste goes out in many writes: the reader gets in
+                    // between them (see `read_waiting`).
+                    if cfg!(windows) && !data.is_empty() {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
                 Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::Interrupted | ErrorKind::WouldBlock) => {
                     if stop.load(Ordering::SeqCst) {
                         return Err(e);
@@ -566,6 +602,48 @@ mod held_back_tests {
         static STOP: AtomicBool = AtomicBool::new(false);
         let mut port = Held { held: usize::MAX, got: Vec::new(), stop_at: Some((usize::MAX - 4, &STOP)) };
         assert!(write_all(&mut port, b"x", &STOP).is_err());
+    }
+}
+
+#[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]
+mod reader_tests {
+    use super::desktop::{read_waiting, Incoming};
+    use std::io::{Error, ErrorKind, Read};
+
+    /// A port with these bytes waiting, or one that is gone. A read with
+    /// nothing there would keep a typed key from going out.
+    struct Port(Option<&'static [u8]>);
+
+    impl Read for Port {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let waiting = self.0.filter(|w| !w.is_empty()).expect("read with nothing waiting");
+            let n = waiting.len().min(buf.len());
+            buf[..n].copy_from_slice(&waiting[..n]);
+            self.0 = Some(&waiting[n..]);
+            Ok(n)
+        }
+    }
+
+    impl Incoming for Port {
+        fn waiting(&self) -> std::io::Result<u32> {
+            self.0.map(|w| w.len() as u32).ok_or_else(|| Error::from(ErrorKind::BrokenPipe))
+        }
+    }
+
+    #[test]
+    fn the_reader_never_sits_in_a_read() {
+        let mut port = Port(Some(b"login: "));
+        let mut buf = [0u8; 4];
+        assert_eq!(read_waiting(&mut port, &mut buf).unwrap(), 4);
+        assert_eq!(&buf, b"logi");
+        assert_eq!(read_waiting(&mut port, &mut buf).unwrap(), 3);
+        assert_eq!(&buf[..3], b"n: ");
+        assert_eq!(read_waiting(&mut port, &mut buf).unwrap_err().kind(), ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn a_port_that_is_gone_ends_the_reader() {
+        assert_eq!(read_waiting(&mut Port(None), &mut [0u8; 4]).unwrap_err().kind(), ErrorKind::BrokenPipe);
     }
 }
 
