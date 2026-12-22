@@ -2,6 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useLayoutEffect, use
 import { createPortal } from "react-dom";
 import { AlertTriangle, X } from "lucide-react";
 import { useT } from "../i18n";
+import type { CommandVar } from "../util/commandVars";
 
 // Focus trap for our modal portals. When a prompt opens (`openId` is its id,
 // null while that kind of prompt is closed), remember the element that had
@@ -147,17 +148,30 @@ export interface UnsavedPromptOptions {
   cancelLabel?: string;
 }
 
+// The values of a Library command's variables (util/commandVars). Returned from
+// useVariablesPrompt(): what was typed for each name, or null when cancelled.
+export interface VariablesPromptOptions {
+  title: string;
+  vars: CommandVar[];
+  /** The command with these values in it, as it will be sent. Null for a
+   *  secret one: it isn't shown, and what is typed is masked. */
+  preview: ((values: ReadonlyMap<string, string>) => string) | null;
+  okLabel: string;
+}
+
 const ConfirmContext = createContext<((opts: ConfirmOptions | string) => Promise<boolean>) | null>(null);
 const OverwriteContext = createContext<((opts: OverwritePromptOptions) => Promise<OverwriteChoice>) | null>(null);
 const TextPromptContext = createContext<((opts: TextPromptOptions) => Promise<string | null>) | null>(null);
 const UnsavedContext = createContext<((opts: UnsavedPromptOptions) => Promise<UnsavedChoice>) | null>(null);
+const VariablesContext = createContext<((opts: VariablesPromptOptions) => Promise<Map<string, string> | null>) | null>(null);
 
 // A request for a prompt, waiting for its turn or on screen.
 type Pending =
   | { id: number; kind: "confirm"; opts: ConfirmOptions; resolve: Resolver }
   | { id: number; kind: "overwrite"; opts: OverwritePromptOptions; resolve: (c: OverwriteChoice) => void }
   | { id: number; kind: "text"; opts: TextPromptOptions; resolve: (v: string | null) => void }
-  | { id: number; kind: "unsaved"; opts: UnsavedPromptOptions; resolve: (c: UnsavedChoice) => void };
+  | { id: number; kind: "unsaved"; opts: UnsavedPromptOptions; resolve: (c: UnsavedChoice) => void }
+  | { id: number; kind: "variables"; opts: VariablesPromptOptions; resolve: (v: Map<string, string> | null) => void };
 
 // How long a prompt that took another one's place ignores clicks and keys.
 // The second click of a double-click, or a second quick Enter, was aimed at
@@ -192,6 +206,110 @@ const ignoreLaterClicks = (e: React.MouseEvent) => {
   if (e.detail > 1) e.stopPropagation();
 };
 
+// The form for a command's variables. A component of its own, keyed by its
+// prompt, so each one starts from its own defaults.
+const VariablesDialog = ({ id, opts, onClose }: { id: number; opts: VariablesPromptOptions; onClose: (v: Map<string, string> | null) => void }) => {
+  const t = useT();
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  useFocusTrap(id, panelRef);
+  const [values, setValues] = useState(() => new Map(opts.vars.map((v) => [v.name, v.fallback ?? ""])));
+  // The variable OK was pressed without a value for.
+  const [missing, setMissing] = useState<string | null>(null);
+
+  // One without a default needs a value: left out, `rm -r /srv/{{folder}}`
+  // would be a different command.
+  const submit = () => {
+    const empty = opts.vars.findIndex((v) => v.fallback === null && !values.get(v.name)?.trim());
+    if (empty >= 0) {
+      setMissing(opts.vars[empty].name);
+      panelRef.current?.querySelectorAll("input")[empty]?.focus();
+      return;
+    }
+    onClose(values);
+  };
+
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") { e.preventDefault(); if (!e.repeat) closeRef.current(null); }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  return createPortal(
+    <div className="fixed inset-0 z-[9999] bg-black/60 backdrop-blur-sm flex items-center justify-center p-4"
+         onClickCapture={ignoreLaterClicks}
+         onClick={() => onClose(null)}>
+      <div ref={panelRef}
+           role="dialog"
+           aria-modal="true"
+           aria-labelledby="variables-modal-title"
+           onClick={(e) => e.stopPropagation()}
+           className="w-full max-w-[440px] bg-shade-121214 border border-white/10 rounded-xl shadow-2xl p-4 font-mono text-[12px] animate-in zoom-in-95 fade-in duration-150">
+        <div className="flex items-start justify-between gap-3 mb-3">
+          <span id="variables-modal-title" className="text-[12px] font-semibold text-zinc-200 break-words min-w-0">
+            {opts.title}
+          </span>
+          <button aria-label={t("Close")} onClick={() => onClose(null)} className="p-[14px] -m-[14px] sm:p-0 sm:m-0 text-zinc-500 hover:text-white shrink-0">
+            <X size={12} />
+          </button>
+        </div>
+        <div className="space-y-2.5 max-h-[40vh] overflow-y-auto custom-scrollbar">
+          {opts.vars.map((v, i) => (
+            <div key={v.name}>
+              <label htmlFor={`variable-${id}-${i}`} className="block mb-1 text-[11px] font-semibold text-zinc-400 break-words">{v.name}</label>
+              <input
+                id={`variable-${id}-${i}`}
+                data-default-focus={i === 0 ? true : undefined}
+                type={opts.preview ? "text" : "password"}
+                autoComplete="off"
+                autoCapitalize="off"
+                autoCorrect="off"
+                spellCheck={false}
+                value={values.get(v.name) ?? ""}
+                onFocus={(e) => e.currentTarget.select()}
+                onChange={(e) => { setValues(new Map(values).set(v.name, e.target.value)); setMissing(null); }}
+                onKeyDown={(e) => {
+                  // An Enter that picks a word in an input method isn't an answer.
+                  if (e.key !== "Enter" || e.nativeEvent.isComposing || e.keyCode === 229) return;
+                  e.preventDefault();
+                  // A question that follows (a secret, several lines) is up
+                  // before this Enter reaches the window, where it listens:
+                  // the same press would answer that one too.
+                  e.stopPropagation();
+                  if (!e.repeat) submit();
+                }}
+                aria-invalid={missing === v.name || undefined}
+                className="w-full h-10 px-3 bg-black/40 border border-white/10 rounded-lg text-[13px] text-zinc-100 outline-none focus:border-primary/50"
+              />
+              {missing === v.name && (
+                <p role="alert" className="mt-1 text-[11px] text-rose-300">{t("This one has no default: type a value.")}</p>
+              )}
+            </div>
+          ))}
+        </div>
+        {/* Scrolls, as in the confirm dialog: the command is shown whole. */}
+        <p data-variables-preview className="mt-3 p-2 bg-black/40 border border-white/5 rounded text-[12px] text-zinc-300 leading-relaxed whitespace-pre-wrap break-all max-h-[30vh] overflow-y-auto custom-scrollbar">
+          {opts.preview ? opts.preview(values) : t("Secret command — its content is hidden.")}
+        </p>
+        <div className="flex justify-end gap-2 mt-4">
+          <button onClick={() => onClose(null)}
+                  className="px-3 h-10 sm:h-8 rounded text-[12px] font-semibold bg-white/[0.04] border border-white/10 text-zinc-300 hover:bg-white/[0.08] hover:text-white">
+            {t("Cancel")}
+          </button>
+          <button onClick={submit}
+                  className="px-3 h-10 sm:h-8 rounded text-[12px] font-semibold bg-primary/15 border border-primary/40 text-primary hover:bg-primary/25">
+            {opts.okLabel}
+          </button>
+        </div>
+      </div>
+    </div>,
+    document.body
+  );
+};
+
 export const ConfirmProvider = ({ children }: { children: React.ReactNode }) => {
   const t = useT();
   // Every request, of any kind, waits in one line, and only the first in line
@@ -222,6 +340,7 @@ export const ConfirmProvider = ({ children }: { children: React.ReactNode }) => 
   const owState = active?.kind === "overwrite" ? active : null;
   const tpState = active?.kind === "text" ? active : null;
   const usState = active?.kind === "unsaved" ? active : null;
+  const vaState = active?.kind === "variables" ? active : null;
 
   // Refs to each modal's panel — the focus trap needs a DOM anchor to
   // determine "inside vs outside" for the Tab-cycle logic.
@@ -282,6 +401,12 @@ export const ConfirmProvider = ({ children }: { children: React.ReactNode }) => 
     });
   }, [enqueue]);
 
+  const variablesPrompt = useCallback((opts: VariablesPromptOptions) => {
+    return new Promise<Map<string, string> | null>((resolve) => {
+      enqueue({ id: nextIdRef.current++, kind: "variables", opts, resolve });
+    });
+  }, [enqueue]);
+
   // Take the prompt on screen out of the line and bring up the next one.
   // False when `p` is not the one on screen any more (already answered), or
   // only just took another prompt's place (see CHAIN_GRACE_MS): the caller
@@ -331,6 +456,9 @@ export const ConfirmProvider = ({ children }: { children: React.ReactNode }) => 
   };
   const closeUnsaved = (choice: UnsavedChoice) => {
     if (usState && advance(usState)) usState.resolve(choice);
+  };
+  const closeVariables = (values: Map<string, string> | null) => {
+    if (vaState && advance(vaState)) vaState.resolve(values);
   };
   // An answer by the pointer, unless the click came with the one that opened
   // the question (see UNSAVED_POINTER_GRACE_MS): a later click of a
@@ -445,6 +573,7 @@ export const ConfirmProvider = ({ children }: { children: React.ReactNode }) => 
      <OverwriteContext.Provider value={overwritePrompt}>
       <TextPromptContext.Provider value={textPrompt}>
       <UnsavedContext.Provider value={unsavedPrompt}>
+      <VariablesContext.Provider value={variablesPrompt}>
       {children}
       {/* Each dialog is keyed by its prompt, so one that follows another of
           the same kind is a new dialog (it animates in and its default
@@ -676,11 +805,19 @@ export const ConfirmProvider = ({ children }: { children: React.ReactNode }) => 
         </div>,
         document.body
       )}
+      {vaState && <VariablesDialog key={vaState.id} id={vaState.id} opts={vaState.opts} onClose={closeVariables} />}
+      </VariablesContext.Provider>
       </UnsavedContext.Provider>
       </TextPromptContext.Provider>
      </OverwriteContext.Provider>
     </ConfirmContext.Provider>
   );
+};
+
+export const useVariablesPrompt = () => {
+  const ctx = useContext(VariablesContext);
+  if (!ctx) throw new Error("useVariablesPrompt must be used within <ConfirmProvider>");
+  return ctx;
 };
 
 export const useUnsavedPrompt = () => {

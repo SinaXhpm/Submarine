@@ -18,6 +18,7 @@ import PasswordField from "./components/PasswordField";
 import type { QuickAuth, QuickSaved } from "./components/QuickConnectModal";
 import { fromWorkspace, loadWorkspace, workspaceNow } from "./workspaceLoader";
 import SecretTextarea from "./components/SecretTextarea";
+import { VARIABLE_EXAMPLE } from "./util/commandVars";
 import { tagsProblem } from "./util/commandTags";
 import { commandFolders } from "./util/commandFolders";
 import { LibraryCommands } from "./components/LibraryCommands";
@@ -4695,6 +4696,7 @@ function DesktopApp() {
               ) : (
                 <textarea className="w-full flex-1 bg-black rounded-lg p-3 text-[13px] text-zinc-300 font-mono border border-white/10 outline-none focus:border-primary/50 focus:bg-zinc-900/50 transition-all shadow-inner custom-scrollbar resize-none" placeholder="sudo apt update && sudo apt upgrade -y" value={editCommandData.content} onChange={e => setEditCommandData({ ...editCommandData, content: e.target.value })} />
               )}
+              <p className="text-[11px] text-zinc-500 ml-1 leading-snug">{t("{example} asks for a value when you run or paste the command. The text after the colon is the default and can be left out.", { example: VARIABLE_EXAMPLE })}</p>
             </div>
             <div className="space-y-1.5">
               <label className="text-[12px] font-bold text-zinc-400 ml-1">{t("Tags")}</label>
