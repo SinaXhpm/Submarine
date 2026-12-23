@@ -1,15 +1,14 @@
 //! A copy of a profile as it was, kept before a sync that deletes rows from it
 //! or empties a saved key or password in it.
 //!
-//! A tombstone from the sync server is `{uuid, type, stamp, deleted}`: nothing
-//! in it proves who sent it (the real fix is to authenticate them, which the
-//! sync protocol doesn't do yet). A compromised server, or anyone holding the
-//! account's token, can therefore delete every server, login and key of a
-//! personal profile at the next sync, and the merge is then saved over the only
-//! copy. Until deletions are authenticated, the sync that is about to delete
-//! rows first keeps the profile file as it stood: `<name>.submarine.bak-<unix
-//! time>`, next to it. The name doesn't end in `.submarine`, so the profile
-//! list doesn't show it.
+//! A deletion proves that a device with the profile's key made it, not that
+//! somebody meant it: another device, or the owner of a shared profile, can
+//! delete every server, login and key at the next sync, by mistake too, and the
+//! merge is then saved over the only copy. (One without that proof, which a
+//! compromised server could make up, is asked about first: `hold_deletions` in
+//! approvals.rs.) So the sync that is about to delete rows first keeps the
+//! profile file as it stood: `<name>.submarine.bak-<unix time>`, next to it. The
+//! name doesn't end in `.submarine`, so the profile list doesn't show it.
 //!
 //! Renaming a copy back by hand isn't enough: the deletions are still on the
 //! server with newer stamps, so the next sync would make them again. The
@@ -104,6 +103,33 @@ pub fn list(vault: &Path) -> Vec<KeptCopy> {
         .collect()
 }
 
+/// Removes every copy of `vault`: the profile was deleted, and each copy is a
+/// whole vault that opens with its password. A half-made one goes too. An
+/// error names the first that couldn't be removed; the others are gone.
+pub fn forget(vault: &Path) -> Result<(), String> {
+    let mut failed = None;
+    let half: Vec<PathBuf> = match (vault.parent(), stem(vault)) {
+        (Some(dir), Some(stem)) => fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| {
+                let name = e.file_name();
+                let when = name.to_str().and_then(|n| n.strip_prefix(&stem)?.strip_suffix(".tmp"));
+                when.is_some_and(|w| w.parse::<u64>().is_ok())
+            })
+            .map(|e| e.path())
+            .collect(),
+        _ => Vec::new(),
+    };
+    for path in existing(vault).into_iter().map(|(_, p)| p).chain(half) {
+        if let Err(e) = fs::remove_file(&path) {
+            failed.get_or_insert(format!("[BACKUP] REMOVE {}: {e}", path.display()));
+        }
+    }
+    failed.map_or(Ok(()), Err)
+}
+
 /// The mark `put_back` leaves next to `vault`, until a sync has dealt with it.
 fn put_back_mark(vault: &Path) -> Option<PathBuf> {
     Some(vault.with_file_name(format!("{}.put-back", vault.file_name()?.to_str()?)))
@@ -169,6 +195,27 @@ mod tests {
         assert!(!name.ends_with(".submarine"));
         // No half-copy is left lying around.
         assert!(fs::read_dir(&dir).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().ends_with(".tmp")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_deleted_profile_leaves_no_copy_of_itself() {
+        let dir = temp_dir("forget");
+        let vault = dir.join("p.submarine");
+        fs::write(&vault, b"v").unwrap();
+        for k in 0..3 {
+            assert!(keep(&vault, 2_000_000_000 + k * MIN_GAP_SECS).unwrap().is_some());
+        }
+        fs::write(dir.join("p.submarine.bak-2000000000.tmp"), b"half").unwrap();
+        // Another profile's copy, and a file that is no copy of this one.
+        for other in ["p.submarine.bak-notes", "pp.submarine.bak-2000000000"] {
+            fs::write(dir.join(other), b"x").unwrap();
+        }
+        forget(&vault).unwrap();
+        assert!(list(&vault).is_empty());
+        let mut left: Vec<String> = fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, ["p.submarine", "p.submarine.bak-notes", "pp.submarine.bak-2000000000"]);
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -46,6 +46,9 @@ pub struct Shared {
     dropped: StdMutex<HashMap<i64, HashSet<String>>>,
     /// Anthropic model limits and features, by provider and model.
     caps: StdMutex<HashMap<(i64, String), provider::ModelCaps>>,
+    /// Goes up when a provider was saved or deleted, or consent for one was
+    /// withdrawn: a reply under way then looks whether that was its own.
+    provider_edits: tokio::sync::watch::Sender<u64>,
     /// Calls waiting for the user's answer, by run and call.
     pub waiters: StdMutex<HashMap<(u64, String), tokio::sync::oneshot::Sender<act::Answer>>>,
     /// Full access, by session. Never saved: it ends when the session closes,
@@ -103,6 +106,7 @@ pub fn shared() -> &'static Arc<Shared> {
             next_run: std::sync::atomic::AtomicU64::new(1),
             dropped: StdMutex::new(HashMap::new()),
             caps: StdMutex::new(HashMap::new()),
+            provider_edits: tokio::sync::watch::Sender::new(0),
             waiters: StdMutex::new(HashMap::new()),
             full: StdMutex::new(FullAccess::default()),
         })
@@ -139,6 +143,15 @@ impl Shared {
         if let Ok(mut m) = self.caps.lock() {
             m.retain(|(p, _), _| *p != provider);
         }
+    }
+
+    fn provider_edited(&self) {
+        self.provider_edits.send_modify(|n| *n += 1);
+    }
+
+    /// Wakes for every edit of a provider from now on.
+    pub fn provider_edits(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.provider_edits.subscribe()
     }
 
     fn closed(&self) -> u64 {
@@ -464,7 +477,11 @@ fn moved(before: &ProviderView, after: &ProviderView) -> bool {
 
 #[tauri::command]
 pub async fn ai_provider_save(db: tauri::State<'_, crate::DbState>, input: ProviderInput) -> Result<ProviderView, String> {
-    let (view, changed) = with_store(profile_keys(&db)?, move |s| {
+    save_provider(profile_keys(&db)?, input).await
+}
+
+async fn save_provider(keys: ProfileKeys, input: ProviderInput) -> Result<ProviderView, String> {
+    let saved = with_store(keys, move |s| {
         let before = input.id.and_then(|id| s.provider(id).ok()).map(|p| p.view);
         let id = s.save_provider(&input)?;
         s.save()?;
@@ -472,7 +489,9 @@ pub async fn ai_provider_save(db: tauri::State<'_, crate::DbState>, input: Provi
         let changed = before.is_some_and(|b| moved(&b, &view));
         Ok((view, changed))
     })
-    .await?;
+    .await;
+    shared().provider_edited();
+    let (view, changed) = saved?;
     if changed {
         shared().forget_provider(view.id);
     }
@@ -481,11 +500,16 @@ pub async fn ai_provider_save(db: tauri::State<'_, crate::DbState>, input: Provi
 
 #[tauri::command]
 pub async fn ai_provider_delete(db: tauri::State<'_, crate::DbState>, id: i64) -> Result<(), String> {
-    let deleted = with_store(profile_keys(&db)?, move |s| {
+    delete_provider(profile_keys(&db)?, id).await
+}
+
+async fn delete_provider(keys: ProfileKeys, id: i64) -> Result<(), String> {
+    let deleted = with_store(keys, move |s| {
         s.delete_provider(id)?;
         s.save()
     })
     .await;
+    shared().provider_edited();
     shared().forget_provider(id);
     deleted
 }
@@ -510,11 +534,17 @@ pub async fn ai_consent(db: tauri::State<'_, crate::DbState>, provider_id: i64, 
 
 #[tauri::command]
 pub async fn ai_consent_withdraw(db: tauri::State<'_, crate::DbState>, provider_id: i64) -> Result<(), String> {
-    with_store(profile_keys(&db)?, move |s| {
+    withdraw_consent(profile_keys(&db)?, provider_id).await
+}
+
+async fn withdraw_consent(keys: ProfileKeys, provider_id: i64) -> Result<(), String> {
+    let withdrawn = with_store(keys, move |s| {
         s.set_consent(provider_id, None)?;
         s.save()
     })
-    .await
+    .await;
+    shared().provider_edited();
+    withdrawn
 }
 
 #[tauri::command]
@@ -1949,6 +1979,15 @@ mod tests {
         ProfileKeys { generation, key: Zeroizing::new([7u8; 32]), salt: vec![1u8; 16], vault: vault.to_path_buf() }
     }
 
+    /// An HTTP request that has arrived whole: its head, and as much after it
+    /// as the head says.
+    fn is_whole(got: &[u8]) -> bool {
+        let text = String::from_utf8_lossy(got).to_ascii_lowercase();
+        let Some((head, body)) = text.split_once("\r\n\r\n") else { return false };
+        let length = head.lines().find_map(|l| l.strip_prefix("content-length:")?.trim().parse().ok()).unwrap_or(0);
+        body.len() >= length
+    }
+
     /// The store, the runs and the rest are one per process: everything that
     /// uses them is in this one test, in order.
     #[tokio::test]
@@ -1986,6 +2025,73 @@ mod tests {
         }
         shared().remember_dropped(3, "temperature");
         shared().remember_caps(3, "m", provider::ModelCaps::default());
+
+        // A request under way ends once its provider has another key, no
+        // consent any more, or is gone, and its connection closes; another
+        // name for the provider is no matter.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let input = |id: Option<i64>, name: &str, key: serde_json::Value| -> ProviderInput {
+            serde_json::from_value(serde_json::json!({"id": id, "name": name, "kind": "compat", "base_url": base, "key": key, "model": "m", "route": {"mode": "direct"}})).unwrap()
+        };
+        let set = |key: &str| serde_json::json!({"action": "set", "value": key});
+        let id = save_provider(keys(&a, 1), input(None, "P", set("sk-one"))).await.unwrap().id;
+        let (soon, late) = (std::time::Duration::from_millis(300), std::time::Duration::from_secs(10));
+        for (edit, partial, why) in [
+            ("key", "", "the provider's settings changed"),
+            ("consent", "The disk", "consent for the chat's provider was withdrawn"),
+            ("delete", "The disk", "the chat's provider was deleted"),
+        ] {
+            let row = with_store_at(1, move |s| {
+                s.set_consent(id, Some(1))?;
+                s.provider(id)
+            })
+            .await
+            .unwrap();
+            let (text, mut shown) = tokio::sync::watch::channel(false);
+            let show = |e: AiEvent| {
+                if matches!(e, AiEvent::TextDelta { .. }) {
+                    text.send_replace(true);
+                }
+            };
+            let asked = run::ask_once(1, &row, &show);
+            tokio::pin!(asked);
+            // The provider has the whole request (an answer to part of one is
+            // a broken connection), and is silent, or in the middle of its reply.
+            let took = async {
+                let (mut c, _) = listener.accept().await.unwrap();
+                let mut got = Vec::new();
+                while !is_whole(&got) {
+                    assert!(tokio::io::AsyncReadExt::read_buf(&mut c, &mut got).await.unwrap() > 0);
+                }
+                c
+            };
+            let mut provider = tokio::select! {
+                c = took => c,
+                end = &mut asked => panic!("{edit}: {end:?}"),
+            };
+            if !partial.is_empty() {
+                let piece = format!("data: {}\n\n", serde_json::json!({"choices": [{"index": 0, "delta": {"content": partial}}]}));
+                let head = format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n{:x}\r\n{piece}\r\n", piece.len());
+                tokio::io::AsyncWriteExt::write_all(&mut provider, head.as_bytes()).await.unwrap();
+                tokio::select! {
+                    on = shown.changed() => on.unwrap(),
+                    end = &mut asked => panic!("{edit}: {end:?}"),
+                }
+            }
+            assert!(tokio::time::timeout(soon, &mut asked).await.is_err(), "{edit}: nothing was edited");
+            save_provider(keys(&a, 1), input(Some(id), edit, serde_json::json!({"action": "keep"}))).await.unwrap();
+            assert!(tokio::time::timeout(soon, &mut asked).await.is_err(), "{edit}: only its name changed");
+            match edit {
+                "key" => drop(save_provider(keys(&a, 1), input(Some(id), edit, set("sk-two"))).await.unwrap()),
+                "consent" => withdraw_consent(keys(&a, 1), id).await.unwrap(),
+                _ => delete_provider(keys(&a, 1), id).await.unwrap(),
+            }
+            let end = tokio::time::timeout(late, &mut asked).await.unwrap_or_else(|_| panic!("{edit}: the request goes on"));
+            assert_eq!(end, Some((format!("[AI] PROVIDER_CHANGED: {why} while it was answering"), partial.to_string())));
+            let closed = async { while tokio::io::AsyncReadExt::read(&mut provider, &mut [0u8; 1024]).await.is_ok_and(|n| n > 0) {} };
+            assert!(tokio::time::timeout(late, closed).await.is_ok(), "{edit}: the connection stayed open");
+        }
 
         // A closes: its store is saved and dropped, and nothing brings it back.
         profile_closing(1).await;

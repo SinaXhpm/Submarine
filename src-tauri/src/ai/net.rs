@@ -22,7 +22,8 @@ pub enum Route {
     #[default]
     System,
     Direct,
-    /// `http://`, `https://`, `socks5://` or `socks5h://` proxy.
+    /// `http://`, `https://`, `socks5://` or `socks5h://` proxy. The two SOCKS
+    /// ones are the same: the proxy looks the provider's name up.
     Manual { url: String },
     /// Through the open SSH session of a saved server (`route.rs`). The
     /// provider sees the server's address, not this device's.
@@ -168,11 +169,11 @@ pub fn client(base: &str, via: &Via) -> Result<reqwest::Client, String> {
         .redirect(reqwest::redirect::Policy::none());
     let plain = plain_http(base);
     match via {
-        Via::Proxy(url) => b = b.proxy(reqwest::Proxy::all(url).map_err(|e| format!("[AI] BAD_PROXY: {e}"))?),
+        Via::Proxy(url) => b = b.proxy(crate::http_proxy::by_name(url).map_err(|e| format!("[AI] BAD_PROXY: {e}"))?),
         Via::Direct => b = b.no_proxy(),
         // A server on this machine or network is reached directly.
         Via::System if plain || crate::cloud_config::base_is_loopback(base) => b = b.no_proxy(),
-        Via::System => {}
+        Via::System => b = crate::http_proxy::system(b, base),
     }
     if plain && !matches!(via, Via::Proxy(_)) {
         b = b.dns_resolver(Arc::new(LocalOnly));

@@ -84,8 +84,13 @@ function formatBytes(n: number): string {
   return `${v.toFixed(v >= 100 ? 0 : v >= 10 ? 1 : 2)} ${units[i]}`;
 }
 
-function parseUptime(line: string): string {
-  if (!line) return "—";
+// What a line of a server's answer is read up to. The patterns below look for
+// one thing after another, which on an endless line would hold up the window.
+const LINE_READ = 1000;
+
+function parseUptime(answer: string): string {
+  if (!answer) return "—";
+  const line = answer.slice(0, LINE_READ);
   const m = line.match(/up\s+(.+?),\s+\d+\s+user/);
   if (m) return m[1].trim();
   const m2 = line.match(/up\s+(.+?),\s+load/);
@@ -292,8 +297,10 @@ function parseNicsOneline(body: string): Nic[] {
   for (const raw of (linkPart || "").split(/\r?\n/)) {
     const line = raw.trim();
     if (!line) continue;
-    // "2: eth0: <BROADCAST,..> mtu 1500 .. state UP .. link/ether 52:54:.. brd .."
-    const m = line.match(/^\d+:\s*([^:@\s]+)[^:]*:\s*(.*)$/);
+    // "2: eth0: <BROADCAST,..> mtu 1500 .. state UP .. link/ether 52:54:.. brd ..",
+    // and "3: eth0.5@eth0: ..". Only an @ ends the name early: were anything
+    // to, a long line without a second colon would be tried at each length.
+    const m = line.match(/^\d+:\s*([^:@\s]+)(?:@[^:]*)?:\s*(.*)$/);
     if (!m) continue;
     const name = m[1];
     const rest = m[2];
@@ -329,7 +336,8 @@ function parseNicsOneline(body: string): Nic[] {
 function parseNicsIfconfig(body: string): Nic[] {
   const nics: Nic[] = [];
   let cur: Nic | null = null;
-  for (const raw of body.split(/\r?\n/)) {
+  for (const whole of body.split(/\r?\n/)) {
+    const raw = whole.slice(0, LINE_READ);
     if (!raw.trim()) continue;
     if (!/^\s/.test(raw)) {
       const nameM = raw.match(/^([^\s:]+)/);
@@ -571,6 +579,7 @@ function parseDns(section: string): DnsData {
   let stub = false;
   for (const line of body.split(/\r?\n/)) {
     for (let tok of line.split(/[\s,]+/)) {
+      if (tok.length > 100) continue; // longer than any address
       tok = tok.replace(/[.,;]+$/, "").split("%")[0];
       if (!isV4(tok) && !isV6(tok)) continue;
       if (isResolvedStub(tok)) { stub = true; continue; }

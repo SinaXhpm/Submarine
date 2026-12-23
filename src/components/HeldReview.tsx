@@ -3,6 +3,8 @@ import { createPortal } from "react-dom";
 import { ShieldAlert, X } from "lucide-react";
 import { useFocusTrap } from "../ui/confirm";
 import { isMove } from "../util/held";
+import { segments } from "../util/hiddenChars";
+import { ExactSegments } from "./ai/ExactText";
 import { t, useT } from "../i18n";
 
 // What this device holds back until its user allows it: a change someone else
@@ -155,7 +157,7 @@ export function HeldReview({ servers, onAllow, onClose }: {
                         <div className="text-[12px] text-zinc-200 break-words">{d.what}</div>
                         {d.detail && (
                           item === "run_on_connect" || item.startsWith("metric:") ? (
-                            <pre className="mt-1 max-h-32 overflow-auto custom-scrollbar rounded bg-black/40 border border-white/5 px-2 py-1 text-[11px] text-amber-200/90 whitespace-pre-wrap break-all">{d.detail}</pre>
+                            <pre className="mt-1 max-h-32 overflow-auto custom-scrollbar rounded bg-black/40 border border-white/5 px-2 py-1 text-[11px] text-amber-200/90 whitespace-pre-wrap break-all"><ExactSegments segs={segments(d.detail)} /></pre>
                           ) : (
                             <div className="mt-0.5 text-[11px] text-zinc-500">{d.detail}</div>
                           )

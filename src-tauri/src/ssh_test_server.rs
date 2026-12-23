@@ -91,6 +91,16 @@ pub(crate) struct TestServer {
     pub commands: Arc<std::sync::Mutex<Vec<String>>>,
     /// Every public key is accepted.
     accept_any_key: bool,
+    /// The "host port" of every `direct-tcpip` open, in the order they came.
+    pub asked_for: Arc<std::sync::Mutex<Vec<String>>>,
+    /// Never make room for more input than the first windows held, as a
+    /// command does that reads nothing.
+    reads_nothing: bool,
+    /// The columns and rows of every size the client has sent, in order.
+    pub sizes: Arc<std::sync::Mutex<Vec<(u32, u32)>>>,
+    /// While a test holds this, input stops the server: it takes nothing more
+    /// off the connection, as on a network that stalls.
+    pub stall: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// How a request is answered on a channel whose command has ended.
@@ -172,6 +182,11 @@ impl TestServer {
     /// A server that turns every channel open down.
     pub(crate) fn refusing_opens() -> Self {
         Self { refuse_opens: true, ..Self::default() }
+    }
+
+    /// A server whose commands read nothing: input stops once the window is full.
+    pub(crate) fn not_reading() -> Self {
+        Self { reads_nothing: true, ..Self::default() }
     }
 
     /// A server whose `publickey` auth accepts every key.
@@ -365,13 +380,14 @@ impl server::Handler for TestServer {
     async fn channel_open_direct_tcpip(
         &mut self,
         channel: Channel<Msg>,
-        _host_to_connect: &str,
-        _port_to_connect: u32,
+        host_to_connect: &str,
+        port_to_connect: u32,
         _originator_address: &str,
         _originator_port: u32,
         reply: server::ChannelOpenHandle,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
+        self.asked_for.lock().unwrap().push(format!("{host_to_connect} {port_to_connect}"));
         if self.no_answer_to_opens {
             std::mem::forget(reply);
             return Ok(());
@@ -585,6 +601,7 @@ impl server::Handler for TestServer {
         data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        drop(self.stall.lock().await);
         self.received.fetch_add(data.len(), Ordering::SeqCst);
         if self.echo.contains(&channel) || self.stdin_back.contains(&channel) {
             session.data(channel, data.to_vec())?;
@@ -630,6 +647,24 @@ impl server::Handler for TestServer {
             }
             Some(Answers::Never) | None => {}
         }
+        Ok(())
+    }
+
+    fn adjust_window(&mut self, _channel: ChannelId, current: u32) -> u32 {
+        // 0 would leave it as it is.
+        if self.reads_nothing { 1 } else { current }
+    }
+
+    async fn window_change_request(
+        &mut self,
+        _channel: ChannelId,
+        col_width: u32,
+        row_height: u32,
+        _pix_width: u32,
+        _pix_height: u32,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.sizes.lock().unwrap().push((col_width, row_height));
         Ok(())
     }
 

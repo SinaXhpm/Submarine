@@ -210,7 +210,7 @@ Most SSH clients feel like they were built a decade ago and never updated. Subma
 - **Compare** the local and the remote folder by name, size and time
 - Drag and drop between panes, from your file manager, and onto folders; **multi-select** with Ctrl/Shift-click, Select-All and Ctrl+A
 - **Archive** a selection and **extract** zip or tar files, in both panes
-- **Live edit** — double-click a remote file to open it in your editor; saves upload back automatically
+- **Live edit** — double-click a remote file to open it in your editor; saves upload back automatically, and an edit that couldn't be uploaded is kept on this computer
 - **Overwrite confirmation** for uploads and downloads, with "apply to all" for batches
 - Per-pane filter with `*` and `?` wildcards, folder **bookmarks per server**, a **start folder** for each side in the server's settings (or the folder you used last), columns you can drag wider or narrower, an **Owner** column, a path bar with clickable parts, chmod / chown (permissions grid)
 - **Root mode through sudo** for file operations
@@ -232,7 +232,7 @@ Pick a local folder, pick a remote folder, and Submarine keeps them in sync.
 - **Two-way initial sync** that compares size and content hash, not just timestamps
 - **Live watcher** — every save, create, rename or delete on the local folder reaches the server
 - **Conflict resolution per mirror**: **Local wins** (default), **Remote wins** or **Newer wins**; **excludes** such as `node_modules` and `*.log`
-- **Soft delete** — removed files move to `.submarine-trash/` on the server
+- **Soft delete** — removed files move to `.submarine-trash/` on the server, where what was deleted together is in one folder and keeps its path
 - A mirrored folder that goes away deletes nothing on the server, and a dry-run preview calls out what would be overwritten before each start
 
 ### Port forwarding
@@ -243,7 +243,7 @@ Pick a local folder, pick a remote folder, and Submarine keeps them in sync.
 
 ### Remote desktops: VNC, RDP and Telnet
 
-- **VNC** opens as the remote screen in the tab, directly or through an SSH server, on the PC and on the phone (touch, zoom, a keyboard button). Tight, ZRLE, TRLE, CopyRect and Raw encodings; the desktop takes the tab's size where the server allows it. **Speed and quality** per server on this device: the encoding, the colours (full, 16 or 8 bits), the most updates a second and the resolution, with quick choices (Standard, Less data, Least data). The **clipboard** is shared both ways, as plain ASCII text (links, commands): classic VNC carries no more. Plain VNC is **not encrypted**, and the form, the list and the tab say so.
+- **VNC** opens as the remote screen in the tab, directly or through an SSH server, on the PC and on the phone (touch, zoom, a keyboard button). Tight, ZRLE, CopyRect and Raw encodings; the desktop takes the tab's size where the server allows it. **Speed and quality** per server on this device: the encoding, the colours (full, 16 or 8 bits), the most updates a second and the resolution, with quick choices (Standard, Less data, Least data). The **clipboard** is shared both ways, as plain ASCII text (links, commands): classic VNC carries no more. Plain VNC is **not encrypted**, and the form, the list and the tab say so.
 - **RDP** opens in **this computer's RDP app** by default (Windows Remote Desktop Connection, Remmina or FreeRDP's SDL client on Linux, the system handler on macOS), with per-server full-screen, window size, clipboard and drive-sharing options kept on this device. Through an SSH server it gets the same loopback address every time, and Remote Desktop Connection on Windows gets the saved password (encrypted with DPAPI in its `.rdp` file, which is deleted once read). The **built-in RDP client** (in the tab, on the PC and the phone) is **experimental** and opt-in; its certificate is pinned like an SSH host key and checked before anything secret is sent. It also needs **NLA** (the server proves it knows the password before the client sends it): a server that answers "TLS only" is refused with nothing sent, unless you allow that one server ("Allow without NLA"). It shares the **clipboard** (text, both ways) and, on the PC, **files**: a folder or a whole drive, read only or not, which the server sees as `\\tsclient\<name>`; on a Windows server, **Open it on the server** in the tab's Files panel types its address into Run. **Speed and quality** per server: colours (32, 24 or 16 bits), desktop effects, the network's speed, RemoteFX and the resolution, with quick choices (Best picture, Balanced, Less data).
 - **Both remote screens** have a **connection mark** in the tab's bar (Good, Fair, Weak or Not answering, with the round trip, the data rates and the session's bytes; on a weak link it offers to use less data), change their speed and quality from the tab, and **pause while the tab is hidden** (on by default), so a tab nobody looks at sends no picture.
 - **Telnet** opens in a terminal tab, directly or through an SSH server, with proper option negotiation. It is **not encrypted** and says so.

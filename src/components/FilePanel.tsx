@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useLayoutEffect, useMemo, useRef, useImperativeHandle, forwardRef } from "react";
+import React, { useState, useEffect, useLayoutEffect, useMemo, useRef, useImperativeHandle, forwardRef, memo } from "react";
 import { createPortal, flushSync } from "react-dom";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
@@ -329,6 +329,149 @@ const COMPARE_ROW: Record<CompareMark, string> = {
   older: "border-zinc-500 bg-white/[0.03]",
 };
 
+// What a row's columns say.
+const formatRights = (isDir: boolean, perm?: number, isSymlink?: boolean) => {
+  const kind = isSymlink ? "l" : isDir ? "d" : "-";
+  if (perm === undefined) return kind + "---------";
+  const r = (v: number) => (v & 4 ? "r" : "-");
+  const w = (v: number) => (v & 2 ? "w" : "-");
+  const x = (v: number) => (v & 1 ? "x" : "-");
+  const u = (perm >> 6) & 7, g = (perm >> 3) & 7, o = perm & 7;
+  return kind + r(u) + w(u) + x(u) + r(g) + w(g) + x(g) + r(o) + w(o) + x(o);
+};
+const formatTime = (ts?: number) => {
+  if (!ts) return "-";
+  const d = new Date(ts * 1000);
+  const pad = (n: number) => n.toString().padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+};
+const formatSize = (bytes: number) => {
+  if (!bytes) return "0 B";
+  const k = 1024;
+  const sizes = ["B", "KB", "MB", "GB", "TB"];
+  const i = Math.floor(Math.log(bytes) / Math.log(k));
+  return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + " " + sizes[i];
+};
+const columnText = (column: MetaColumn, entry: FileEntry, owner: string) =>
+  column === "size" ? (entry.isDir ? "" : formatSize(entry.size))
+  : column === "modified" ? formatTime(entry.modified)
+  : column === "owner" ? owner
+  : formatRights(entry.isDir, entry.permissions, entry.isSymlink);
+
+// What a row does when used. It depends on far more than the row shows, and has
+// to see the pane as it is by then, so a row reaches it through a ref.
+interface RowActions {
+  mouseDown: (e: React.MouseEvent, entry: FileEntry) => void;
+  auxClick: (e: React.MouseEvent, entry: FileEntry) => void;
+  click: (e: React.MouseEvent, entry: FileEntry) => void;
+  open: (entry: FileEntry) => void;
+  menu: (e: React.MouseEvent, entry: FileEntry) => void;
+}
+
+// One row of the list. A component of its own, so that moving through a folder
+// of thousands, or selecting in it, draws only the rows that change: drawing
+// them all took the thread for a fifth of a second per key.
+const FileRow = memo(function FileRow({ entry, isSel, isCursor, outlined, inMode, columns, moved, owner, mark, actions }: {
+  entry: FileEntry;
+  isSel: boolean;
+  /** The keyboard is on it, and `outlined`: shows that it is. */
+  isCursor: boolean;
+  outlined: boolean;
+  inMode: boolean;
+  /** The columns shown, and those that gave way (see columnsThatFit). */
+  columns: MetaColumn[];
+  moved: MetaColumn[];
+  owner: string;
+  mark?: CompareMark;
+  actions: React.MutableRefObject<RowActions>;
+  /** Only so that another language draws the row again. */
+  language: string;
+}) {
+  const movedText = moved.map((c) => columnText(c, entry, owner)).filter(Boolean).join(" · ");
+  return (
+    <div
+      onMouseDown={(e) => actions.current.mouseDown(e, entry)}
+      onAuxClick={(e) => actions.current.auxClick(e, entry)}
+      onContextMenu={(e) => actions.current.menu(e, entry)}
+      onClick={(e) => actions.current.click(e, entry)}
+      onDoubleClick={() => actions.current.open(entry)}
+      data-fs-row-path={entry.path}
+      data-fs-row-isdir={entry.isDir ? "1" : "0"}
+      data-fs-row-selected={isSel ? "1" : "0"}
+      style={ROW_STYLE}
+      className={`group grid gap-x-1.5 px-2.5 py-1 border-l-2 cursor-pointer transition-colors items-center scroll-mt-8 ${
+        isSel
+          ? "bg-indigo-500/15 border-indigo-400 text-indigo-100"
+          : mark
+            ? `${COMPARE_ROW[mark]} text-zinc-200 hover:bg-white/5 hover:text-white`
+            : "border-transparent text-zinc-200 hover:bg-white/5 hover:text-white"
+      } ${outlined ? "ring-1 ring-inset ring-indigo-400/60" : ""}`}
+      title={mark ? t(COMPARE_LABEL[mark]) : undefined}
+      data-fs-compare={mark}
+    >
+      {/* Selection mode only. A click anywhere on the row does what
+          a click on its box would. */}
+      {inMode && (
+        <span className="flex items-center justify-center">
+          {isSel
+            ? <CheckSquare size={12} className="text-indigo-300" />
+            : <Square size={12} className="text-zinc-500 group-hover:text-zinc-300" />}
+        </span>
+      )}
+      <div className="flex items-center gap-2 min-w-0 pr-1">
+        <span
+          className="relative inline-flex shrink-0"
+          title={entry.isSymlink ? (entry.brokenLink ? t("Broken link: target is missing or not accessible") : t("Symbolic link")) : undefined}
+        >
+          {entry.isDir
+            ? <Folder size={12} className="text-indigo-300" />
+            : <File size={12} className={entry.brokenLink ? "text-rose-400/70" : "text-zinc-500"} />}
+          {entry.isSymlink && (
+            <Link2
+              size={8}
+              className={`absolute -bottom-1 -right-1.5 rounded-sm bg-zinc-950 ${entry.brokenLink ? "text-rose-400" : "text-sky-300"}`}
+            />
+          )}
+        </span>
+        <div title={entry.name} className={`min-w-0 flex-1 truncate text-[11px] ${entry.brokenLink ? "text-zinc-400 line-through decoration-rose-400/50" : "text-zinc-100"}`}>{entry.name}</div>
+        {mark && <span className="sr-only">{t(COMPARE_LABEL[mark])}</span>}
+      </div>
+      {columns.map((c) => (
+        <div key={c} className={`truncate ${COLUMN_CELL[c]}`} title={c === "owner" ? owner : undefined}>{columnText(c, entry, owner)}</div>
+      ))}
+      {/* The row's menu, for a pointer without a right button. Shown
+          on hover, on the selected rows and on the keyboard's row
+          (always on Android, which has no hover). */}
+      <button
+        type="button"
+        tabIndex={-1}
+        onMouseDown={(e) => e.stopPropagation()}
+        onClick={(e) => actions.current.menu(e, entry)}
+        title={t("Options")}
+        aria-label={t("Options")}
+        className={`flex items-center justify-center rounded text-zinc-400 hover:text-white hover:bg-white/10 hover:!opacity-100 ${
+          IS_MOBILE || isSel || isCursor ? "opacity-60" : "opacity-0 group-hover:opacity-60"
+        }`}
+      >
+        <MoreVertical size={11} />
+      </button>
+      {/* What the columns that gave way show: a line of its own
+          under the name, as wide as the row. */}
+      {movedText && (
+        <div
+          style={{ gridColumn: `${inMode ? 2 : 1} / -1` }}
+          className="row-start-2 pl-5 truncate text-[10px] text-zinc-500"
+        >
+          {movedText}
+        </div>
+      )}
+    </div>
+  );
+});
+
+// The path box suggests this many names at most: the rest is one more letter away.
+const SUGGESTIONS_MAX = 100;
+
 // The format last picked in the archive dialog, one per side: `zip` is a
 // good default on the desktop, `tar.gz` on a server, where `zip` is often
 // missing.
@@ -385,6 +528,9 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
   useEffect(() => { setBookmarks(bookmarksKey ? readBookmarks(bookmarksKey) : []); }, [bookmarksKey]);
   const [entries, setEntries] = useState<FileEntry[]>([]);
   const [loading, setLoading] = useState(false);
+  // Why nothing could be listed yet. The message about it is gone after a
+  // moment, and from then on the pane said "Empty".
+  const [loadError, setLoadError] = useState("");
   // Multi-selection lives as a Set of paths (see onRowClick for the clicks).
   // lastSelectedPathRef is the anchor a Shift-click or Shift-arrow ranges
   // from, and rangeBaseRef what was selected before a run of those began (see
@@ -433,9 +579,11 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; entry: FileEntry } | null>(null);
   // `orig`: the mode and owner the Properties dialog opened with, so Save
   // only sends what the user changed.
-  // "archive": v1 is the name without its extension, v2 the format, `items`
-  // what was selected when the dialog opened.
-  const [modal, setModal] = useState<{ type: "rename" | "mkdir" | "properties" | "move" | "move-bulk" | "archive"; entry?: FileEntry; items?: FileEntry[]; v1?: string; v2?: string; orig?: { mode: number; uid?: number } } | null>(null);
+  // "archive": v1 is the name without its extension, v2 the format.
+  // `dir` and `items`: the folder shown and what was selected when the dialog
+  // opened. That is what it acts on: the pane can move on under it, when it
+  // follows the terminal and a `cd` ends there.
+  const [modal, setModal] = useState<{ type: "rename" | "mkdir" | "properties" | "move" | "move-bulk" | "archive"; dir: string; entry?: FileEntry; items?: FileEntry[]; v1?: string; v2?: string; orig?: { mode: number; uid?: number } } | null>(null);
   const modalBackdrop = useBackdropClose(() => setModal(null));
   const [notification, setNotification] = useState<{ msg: string; type: "info" | "success" | "error" } | null>(null);
   const notifyTimerRef = useRef<number | null>(null);
@@ -583,31 +731,6 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
     if (notifyTimerRef.current !== null) window.clearTimeout(notifyTimerRef.current);
   }, []);
 
-  const formatRights = (isDir: boolean, perm?: number, isSymlink?: boolean) => {
-    const kind = isSymlink ? "l" : isDir ? "d" : "-";
-    if (perm === undefined) return kind + "---------";
-    const r = (v: number) => (v & 4 ? "r" : "-");
-    const w = (v: number) => (v & 2 ? "w" : "-");
-    const x = (v: number) => (v & 1 ? "x" : "-");
-    const u = (perm >> 6) & 7, g = (perm >> 3) & 7, o = perm & 7;
-    return kind + r(u) + w(u) + x(u) + r(g) + w(g) + x(g) + r(o) + w(o) + x(o);
-  };
-
-  const formatTime = (ts?: number) => {
-    if (!ts) return "-";
-    const d = new Date(ts * 1000);
-    const pad = (n: number) => n.toString().padStart(2, "0");
-    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
-  };
-
-  const formatSize = (bytes: number) => {
-    if (!bytes) return "0 B";
-    const k = 1024;
-    const sizes = ["B", "KB", "MB", "GB", "TB"];
-    const i = Math.floor(Math.log(bytes) / Math.log(k));
-    return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + " " + sizes[i];
-  };
-
   // ---- listing / navigation ---------------------------------------------------
 
   const pushRecent = (path: string) => {
@@ -661,6 +784,7 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
       if (seq !== listSeqRef.current) return false;
       const present = new Set(result.entries.map((e) => e.path));
       setEntries(result.entries);
+      setLoadError("");
       setViaShell(!!result.viaShell);
       setCurrentPath(result.currentPath);
       syncPathBox(result.currentPath);
@@ -705,57 +829,75 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
   // provider's home if that no longer exists — that way a saved path being
   // removed doesn't strand the user with an error screen. A start folder was
   // typed by the user, so one that can't be opened is said.
-  useEffect(() => {
+  const load = async () => {
     const seq = ++listSeqRef.current;
-    (async () => {
-      const tryFetch = async (path: string) => {
-        const result = await provider.list(path);
-        if (seq !== listSeqRef.current) return; // the user went elsewhere meanwhile
-        setEntries(result.entries);
-        setViaShell(!!result.viaShell);
-        setCurrentPath(result.currentPath);
-        syncPathBox(result.currentPath);
-        setSelected(new Set());
-        setAnchor(null);
-        setCursor(null);
-        onPathChange?.(result.currentPath);
-        pushRecent(result.currentPath);
-      };
-      const lastOrHome = async () => {
-        if (initialPath) {
-          try { await tryFetch(initialPath); return; }
-          catch { /* fall through to home */ }
-        }
-        const home = await provider.homePath();
-        await tryFetch(home);
-      };
-      setLoading(true);
-      try {
-        if (!startPath) { await lastOrHome(); return; }
-        // The local pane goes to the Desktop by itself; `~` is the home folder.
-        const home = () => (provider.id === "local" ? invoke<string>("local_home_dir") : provider.homePath());
-        try { await tryFetch(await expandHome(startPath, home)); }
-        catch (err) {
-          await lastOrHome();
-          if (seq === listSeqRef.current) notify(t("The start folder {path} can't be opened: {error}", { path: startPath, error: String(err) }), "error", 8000);
-        }
-      } catch (err: any) {
-        if (seq === listSeqRef.current) notify(t("Failed to load: {error}", { error: String(err) }), "error");
-      } finally {
-        if (seq === listSeqRef.current) setLoading(false);
+    const tryFetch = async (path: string) => {
+      const result = await provider.list(path);
+      if (seq !== listSeqRef.current) return; // the user went elsewhere meanwhile
+      setEntries(result.entries);
+      setLoadError("");
+      setViaShell(!!result.viaShell);
+      setCurrentPath(result.currentPath);
+      syncPathBox(result.currentPath);
+      setSelected(new Set());
+      setAnchor(null);
+      setCursor(null);
+      onPathChange?.(result.currentPath);
+      pushRecent(result.currentPath);
+    };
+    const lastOrHome = async () => {
+      if (initialPath) {
+        try { await tryFetch(initialPath); return; }
+        catch { /* fall through to home */ }
       }
-    })();
+      const home = await provider.homePath();
+      await tryFetch(home);
+    };
+    setLoading(true);
+    try {
+      if (!startPath) { await lastOrHome(); return; }
+      // The local pane goes to the Desktop by itself; `~` is the home folder.
+      const home = () => (provider.id === "local" ? invoke<string>("local_home_dir") : provider.homePath());
+      try { await tryFetch(await expandHome(startPath, home)); }
+      catch (err) {
+        await lastOrHome();
+        if (seq === listSeqRef.current) notify(t("The start folder {path} can't be opened: {error}", { path: startPath, error: String(err) }), "error", 8000);
+      }
+    } catch (err: any) {
+      if (seq !== listSeqRef.current) return;
+      setLoadError(String(err));
+      notify(t("Failed to load: {error}", { error: String(err) }), "error");
+    } finally {
+      if (seq === listSeqRef.current) setLoading(false);
+    }
+  };
+  useEffect(() => {
+    void load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [provider]);
+  // Without a connection there was nothing to list. Now there may be one.
+  useEffect(() => {
+    if (!disabled && loadError) void load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [disabled]);
+
+  // The folder shown, once more. Before the first one could be listed there is
+  // none: asked for by its empty path, it was the home folder every time.
+  const refresh = async () => {
+    if (loadError) await load();
+    else await fetch(currentPathRef.current);
+  };
 
   // `sendTo` goes through a ref that every render points at its own
   // upload/download, so the handle (made once) never runs a stale one;
-  // `goTo` the same for the listing.
+  // `goTo` and `refresh` the same for the listing.
   const sendToRef = useRef<(items: FileEntry[], dir: string) => Promise<void>>(async () => {});
   const fetchRef = useRef(fetch);
   fetchRef.current = fetch;
+  const refreshRef = useRef(refresh);
+  refreshRef.current = refresh;
   useImperativeHandle(ref, () => ({
-    refresh: async () => { await fetch(currentPathRef.current); },
+    refresh: () => refreshRef.current(),
     currentDir: () => currentPathRef.current,
     sendTo: (items, dir) => sendToRef.current(items, dir),
     goTo: (path) => fetchRef.current(path, undefined, undefined, true),
@@ -871,7 +1013,13 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
       probe === lookaheadParent  ? lookaheadEntries :
                                    [];
     const leafLower = split.leaf.toLowerCase();
-    return source.filter(e => e.name.toLowerCase().startsWith(leafLower));
+    const found: FileEntry[] = [];
+    for (const e of source) {
+      if (!e.name.toLowerCase().startsWith(leafLower)) continue;
+      found.push(e);
+      if (found.length === SUGGESTIONS_MAX) break;
+    }
+    return found;
   })();
 
   const pickSuggestion = (e: FileEntry) => {
@@ -911,6 +1059,9 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
       window.removeEventListener("mousedown", onWindowMouseDown);
     };
   }, [contextMenu]);
+
+  // Its row is gone once another folder shows.
+  useEffect(() => { setContextMenu(null); }, [currentPath]);
 
   const openMenu = (e: React.MouseEvent, entry: FileEntry) => {
     e.preventDefault();
@@ -987,9 +1138,9 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
   // Live-edit toast. `sftp_open_remote_file` downloads the file to a temp
   // dir, opens it in the system editor, and watches the file's mtime.
   // Every time the user saves, Rust pushes the change back to the server
-  // and emits `sftp-sync-status-{id}`. Surface the success path as a
-  // notify() so the user sees their save actually landed; errors get the
-  // full text from the backend.
+  // and emits `sftp-sync-status-{id}`, so the user sees their save actually
+  // landed. One that didn't is told by the app (DesktopApp, "live-edit-trouble"):
+  // this pane may be closed by then.
   useEffect(() => {
     if (!sessionId) return;
     // Unlistened through the promise: the panel can close before it settles.
@@ -997,11 +1148,7 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
       `sftp-sync-status-${sessionId}`,
       (event) => {
         const { status, message } = event.payload || ({} as any);
-        if (status === "success") {
-          notify(message || t("Changes uploaded"), "success");
-        } else if (status === "error") {
-          notify(message || t("Auto-sync failed"), "error");
-        }
+        if (status === "success") notify(message || t("Changes uploaded"), "success");
       },
     );
     return () => { sub.then((fn) => fn()); };
@@ -1095,7 +1242,7 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
       }
     }
     const mode = permissions !== undefined ? permissions & 0o7777 : 0o755;
-    setModal({ type: "properties", entry, v1: mode.toString(8).padStart(3, "0"), v2: uid?.toString(), orig: { mode, uid } });
+    setModal({ type: "properties", dir: currentPath, entry, v1: mode.toString(8).padStart(3, "0"), v2: uid?.toString(), orig: { mode, uid } });
   };
 
   // The dialog stays up until the server answers: a second Enter on a slow
@@ -1105,12 +1252,12 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
   const submitModal = async () => {
     if (!modal || submittingRef.current) return;
     submittingRef.current = true;
-    const { type, entry, v1, v2 } = modal;
+    const { type, dir, entry, v1, v2 } = modal;
     if (type === "archive") {
       // The dialog stays open when the name is refused; the job itself runs
       // on after it closes.
       try {
-        if (await startArchive(modal.items ?? [], v1 || "", (v2 || "zip") as ArchiveFormat)) setModal(null);
+        if (await startArchive(dir, modal.items ?? [], v1 || "", (v2 || "zip") as ArchiveFormat)) setModal(null);
       } finally {
         submittingRef.current = false;
       }
@@ -1147,7 +1294,7 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
         // v1 is the destination *directory*; each selected item keeps its
         // own name under it.
         const dest = typedFolder(v1);
-        const items = sortedEntries.filter(e => selected.has(e.path));
+        const items = modal.items ?? [];
         let count = 0;
         for (const it of items) {
           try {
@@ -1163,11 +1310,13 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
           notify(items.length === 1 ? t("Moved {name} → {dir}", { name: items[0].name, dir: dest }) : t("Moved {count} of {total} items → {dir}", { count, total: items.length, dir: dest }), "success");
         }
       } else if (type === "mkdir" && v1) {
-        const made = provider.joinPath(currentPath, v1);
+        const made = provider.joinPath(dir, v1);
         await provider.mkdir(made);
-        selectOnly(made);
-        setCursor(made);
-        revealRef.current = { path: made, block: "nearest" };
+        if (dir === currentPathRef.current) {
+          selectOnly(made);
+          setCursor(made);
+          revealRef.current = { path: made, block: "nearest" };
+        }
         notify(t("Created {name}", { name: v1 }), "success");
       } else if (type === "properties" && entry && v1 && provider.chmod) {
         const mode = parseInt(v1, 8);
@@ -1344,6 +1493,7 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
     } catch { /* storage unavailable: keep the default */ }
     setModal({
       type: "archive",
+      dir: currentPath,
       items,
       v1: suggestArchiveBase(items, dirName, entries.map((e) => e.name), foldCase),
       v2: format,
@@ -1352,7 +1502,7 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
 
   // False when the name is refused (the dialog stays open). True once the job
   // has started; it reports its own result.
-  const startArchive = async (items: FileEntry[], base: string, format: ArchiveFormat): Promise<boolean> => {
+  const startArchive = async (dir: string, items: FileEntry[], base: string, format: ArchiveFormat): Promise<boolean> => {
     const name = base.trim() ? archiveFileName(base, format) : "";
     if (!name || /[\\/\0]/.test(name)) {
       notify(t("Invalid archive name"), "error");
@@ -1362,7 +1512,8 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
       notify(t("{name} is one of the items being archived", { name }), "error");
       return false;
     }
-    const clash = entries.filter((e) => sameName(e.name, name));
+    // The listing tells while it is still that folder's; the backend does anyway.
+    const clash = dir === currentPath ? entries.filter((e) => sameName(e.name, name)) : [];
     // A folder is never replaced, so it isn't offered.
     if (clash.some((e) => e.isDir)) {
       notify(t("A folder named {name} is already here", { name }), "error");
@@ -1380,7 +1531,6 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
       overwrite = true;
     }
     try { localStorage.setItem(archiveFormatKey(provider.id), format); } catch { /* not remembered */ }
-    const dir = currentPath;
     const names = items.map((it) => it.name);
     const label = items.length === 1 ? items[0].name : tn(items.length, "{count} item", "{count} items");
     void runJob(t("Archiving {label} → {name}", { label, name }), async (nextId) => {
@@ -1876,7 +2026,7 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
         else goUp();
         break;
       case "Delete": removeItems(selectedEntries); break;
-      case "F2": if (current) setModal({ type: "rename", entry: current, v1: current.name }); break;
+      case "F2": if (current) setModal({ type: "rename", dir: currentPath, entry: current, v1: current.name }); break;
       case "Escape":
         if (selected.size === 0) return;
         clearSelection();
@@ -1963,115 +2113,44 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
 
   // The list's columns at this width (see columnsThatFit), shared by the
   // header and the rows; the ones that gave way show under each name.
-  const shownColumns = metaColumns.slice(0, columnsFit);
-  const movedColumns = metaColumns.slice(shownColumns.length);
+  const [shownColumns, movedColumns] = useMemo(
+    () => [metaColumns.slice(0, columnsFit), metaColumns.slice(columnsFit)],
+    [metaColumns, columnsFit],
+  );
   const gridTemplateColumns = [
     ...(inMode ? [`${CHECK_WIDTH}px`] : []),
     `minmax(0, ${nameWidth}px)`,
     ...shownColumns.map((c) => `${columnWidths[c]}px`),
     `${MENU_WIDTH}px`,
   ].join(" ");
-  const columnText = (column: MetaColumn, entry: FileEntry) =>
-    column === "size" ? (entry.isDir ? "" : formatSize(entry.size))
-    : column === "modified" ? formatTime(entry.modified)
-    : column === "owner" ? ownerName(entry)
-    : formatRights(entry.isDir, entry.permissions, entry.isSymlink);
 
-  // The rows, kept between renders with sortedEntries above: `columnsFit`
-  // stands for shownColumns and movedColumns, new arrays on each render. What a
-  // row does when used goes through rowActions, as it depends on far more than
-  // the row shows, and has to see the pane as it is by then.
-  const rowActions = useRef({ handleRowMouseDown, onRowAuxClick, openMenu, onRowClick, openEntry });
-  rowActions.current = { handleRowMouseDown, onRowAuxClick, openMenu, onRowClick, openEntry };
-  const rows = useMemo(() => sortedEntries.map((entry) => {
-    const isSel = selected.has(entry.path);
-    const isCursor = entry.path === cursor;
-    const moved = movedColumns.map((c) => columnText(c, entry)).filter(Boolean).join(" · ");
-    const mark = compareMarks?.get(entry.path);
-    return (
-    <div
+  // The rows, kept between renders with sortedEntries above; of the ones made
+  // again, FileRow draws only those that changed.
+  const rowActions = useRef<RowActions>(null!);
+  rowActions.current = {
+    mouseDown: handleRowMouseDown,
+    auxClick: onRowAuxClick,
+    click: (e, entry) => onRowClick(e, entry, sortedEntries),
+    open: openEntry,
+    menu: openMenu,
+  };
+  const rows = useMemo(() => sortedEntries.map((entry) => (
+    <FileRow
       key={entry.path}
-      onMouseDown={(e) => rowActions.current.handleRowMouseDown(e, entry)}
-      onAuxClick={(e) => rowActions.current.onRowAuxClick(e, entry)}
-      onContextMenu={(e) => rowActions.current.openMenu(e, entry)}
-      onClick={(e) => rowActions.current.onRowClick(e, entry, sortedEntries)}
-      onDoubleClick={() => rowActions.current.openEntry(entry)}
-      data-fs-row-path={entry.path}
-      data-fs-row-isdir={entry.isDir ? "1" : "0"}
-      data-fs-row-selected={isSel ? "1" : "0"}
-      style={ROW_STYLE}
-      className={`group grid gap-x-1.5 px-2.5 py-1 border-l-2 cursor-pointer transition-colors items-center scroll-mt-8 ${
-        barUp ? "scroll-mb-16" : ""
-      } ${
-        isSel
-          ? "bg-indigo-500/15 border-indigo-400 text-indigo-100"
-          : mark
-            ? `${COMPARE_ROW[mark]} text-zinc-200 hover:bg-white/5 hover:text-white`
-            : "border-transparent text-zinc-200 hover:bg-white/5 hover:text-white"
-      } ${keyNav && isCursor ? "ring-1 ring-inset ring-indigo-400/60" : ""}`}
-      title={mark ? t(COMPARE_LABEL[mark]) : undefined}
-      data-fs-compare={mark}
-    >
-      {/* Selection mode only. A click anywhere on the row does what
-          a click on its box would. */}
-      {inMode && (
-        <span className="flex items-center justify-center">
-          {isSel
-            ? <CheckSquare size={12} className="text-indigo-300" />
-            : <Square size={12} className="text-zinc-500 group-hover:text-zinc-300" />}
-        </span>
-      )}
-      <div className="flex items-center gap-2 min-w-0 pr-1">
-        <span
-          className="relative inline-flex shrink-0"
-          title={entry.isSymlink ? (entry.brokenLink ? t("Broken link: target is missing or not accessible") : t("Symbolic link")) : undefined}
-        >
-          {entry.isDir
-            ? <Folder size={12} className="text-indigo-300" />
-            : <File size={12} className={entry.brokenLink ? "text-rose-400/70" : "text-zinc-500"} />}
-          {entry.isSymlink && (
-            <Link2
-              size={8}
-              className={`absolute -bottom-1 -right-1.5 rounded-sm bg-zinc-950 ${entry.brokenLink ? "text-rose-400" : "text-sky-300"}`}
-            />
-          )}
-        </span>
-        <div title={entry.name} className={`min-w-0 flex-1 truncate text-[11px] ${entry.brokenLink ? "text-zinc-400 line-through decoration-rose-400/50" : "text-zinc-100"}`}>{entry.name}</div>
-        {mark && <span className="sr-only">{t(COMPARE_LABEL[mark])}</span>}
-      </div>
-      {shownColumns.map((c) => (
-        <div key={c} className={`truncate ${COLUMN_CELL[c]}`} title={c === "owner" ? columnText(c, entry) : undefined}>{columnText(c, entry)}</div>
-      ))}
-      {/* The row's menu, for a pointer without a right button. Shown
-          on hover, on the selected rows and on the keyboard's row
-          (always on Android, which has no hover). */}
-      <button
-        type="button"
-        tabIndex={-1}
-        onMouseDown={(e) => e.stopPropagation()}
-        onClick={(e) => rowActions.current.openMenu(e, entry)}
-        title={t("Options")}
-        aria-label={t("Options")}
-        className={`flex items-center justify-center rounded text-zinc-400 hover:text-white hover:bg-white/10 hover:!opacity-100 ${
-          IS_MOBILE || isSel || isCursor ? "opacity-60" : "opacity-0 group-hover:opacity-60"
-        }`}
-      >
-        <MoreVertical size={11} />
-      </button>
-      {/* What the columns that gave way show: a line of its own
-          under the name, as wide as the row. */}
-      {moved && (
-        <div
-          style={{ gridColumn: `${inMode ? 2 : 1} / -1` }}
-          className="row-start-2 pl-5 truncate text-[10px] text-zinc-500"
-        >
-          {moved}
-        </div>
-      )}
-    </div>
-    );
+      entry={entry}
+      isSel={selected.has(entry.path)}
+      isCursor={entry.path === cursor}
+      outlined={keyNav && entry.path === cursor}
+      inMode={inMode}
+      columns={shownColumns}
+      moved={movedColumns}
+      owner={ownerName(entry)}
+      mark={compareMarks?.get(entry.path)}
+      actions={rowActions}
+      language={language}
+    />
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }), [sortedEntries, selected, cursor, keyNav, inMode, barUp, columnsFit, compareMarks, owners, language]);
+  )), [sortedEntries, selected, cursor, keyNav, inMode, shownColumns, movedColumns, compareMarks, owners, language]);
 
   // The edge between a column's heading and the next one, to drag. Not on a
   // phone: too thin for a finger, and most columns give way there.
@@ -2206,12 +2285,12 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
             >
               <ChevronDown size={11} />
             </button>
-            <button onClick={() => fetch(currentPath)} title={t("Refresh")} aria-label={t("Refresh")}
+            <button onClick={() => void refresh()} title={t("Refresh")} aria-label={t("Refresh")}
               className={`${headerBtn} text-zinc-200`}>
               <RefreshCw size={11} className={loading ? "animate-spin" : ""} />
             </button>
           </div>
-          <button onClick={() => setModal({ type: "mkdir", v1: "" })} title={t("New folder")} aria-label={t("New folder")}
+          <button onClick={() => setModal({ type: "mkdir", dir: currentPath, v1: "" })} title={t("New folder")} aria-label={t("New folder")}
             className={`${headerBtn} text-indigo-300 ml-auto`}>
             <FolderPlus size={11} />
           </button>
@@ -2486,7 +2565,7 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
             </button>
           )}
           <button
-            onClick={() => setModal({ type: "move-bulk", v1: currentPath })}
+            onClick={() => setModal({ type: "move-bulk", dir: currentPath, items: selectedEntries, v1: currentPath })}
             className="px-2 py-0.5 rounded bg-white/5 text-zinc-200 hover:bg-white/10 flex items-center gap-1"
           >
             <Move size={10} /> {t("Move…")}
@@ -2566,16 +2645,18 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
             the end, so the last rows can scroll clear of it. */}
         <div
           ref={listRef}
-          className={`flex-1 p-1 font-mono text-[11px] ${selectedEntries.length > 0 ? "pb-16" : ""}`}
+          className={`flex-1 p-1 font-mono text-[11px] ${barUp ? "pb-16 [&>*]:scroll-mb-16" : ""}`}
           onClick={(e) => { if (e.target === e.currentTarget) clearSelection(); }}
         >
           {loading && sortedEntries.length === 0 ? (
             <div className="text-center py-14 text-zinc-400">{t("Loading…")}</div>
           ) : sortedEntries.length === 0 ? (
             <div className="text-center py-14 px-3 text-zinc-500 break-words">
-              {filteredOut && nameFilter.trim()
-                ? t("No names match “{filter}”", { filter: nameFilter.trim() })
-                : filteredOut ? t("Every file here looks the same on the other side") : t("Empty")}
+              {loadError
+                ? t("Failed to load: {error}", { error: loadError })
+                : filteredOut && nameFilter.trim()
+                  ? t("No names match “{filter}”", { filter: nameFilter.trim() })
+                  : filteredOut ? t("Every file here looks the same on the other side") : t("Empty")}
             </div>
           ) : (
             rows
@@ -2659,12 +2740,12 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
 
           <div className="h-px bg-white/5 my-1" />
 
-          <button onClick={() => { setContextMenu(null); setModal({ type: "mkdir", v1: "" }); }}
+          <button onClick={() => { setContextMenu(null); setModal({ type: "mkdir", dir: currentPath, v1: "" }); }}
             className="w-full flex items-center gap-2 p-1.5 rounded hover:bg-white/10 text-left hover:text-white">
             <Plus size={11} className="text-indigo-300" /><span>{t("New folder")}</span>
           </button>
           {!multi && (
-            <button onClick={() => { setContextMenu(null); setModal({ type: "rename", entry: contextMenu.entry, v1: contextMenu.entry.name }); }}
+            <button onClick={() => { setContextMenu(null); setModal({ type: "rename", dir: currentPath, entry: contextMenu.entry, v1: contextMenu.entry.name }); }}
               className="w-full flex items-center gap-2 p-1.5 rounded hover:bg-white/10 text-left hover:text-white">
               <Edit3 size={11} /><span>{t("Rename")}</span>
             </button>
@@ -2675,8 +2756,8 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
               // (we auto-append the original name). Defaulting v1 to the
               // current path means the user only edits the directory part —
               // no chance to fat-finger the filename and rename by accident.
-              if (multi) setModal({ type: "move-bulk", v1: currentPath });
-              else setModal({ type: "move", entry: contextMenu.entry, v1: currentPath });
+              if (multi) setModal({ type: "move-bulk", dir: currentPath, items: acting, v1: currentPath });
+              else setModal({ type: "move", dir: currentPath, entry: contextMenu.entry, v1: currentPath });
             }}
             className="w-full flex items-center gap-2 p-1.5 rounded hover:bg-white/10 text-left hover:text-white">
             <Move size={11} /><span>{multi ? t("Move ({count}) to…", { count: acting.length }) : t("Move to…")}</span>
@@ -2757,7 +2838,7 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
                  modal.type === "mkdir" ? t("New directory") :
                  modal.type === "move" ? t("Move to…") :
                  modal.type === "archive" ? ((modal.items?.length ?? 0) > 1 ? t("Archive {count} items", { count: modal.items!.length }) : t("Add to archive")) :
-                 modal.type === "move-bulk" ? t("Move {count} items to…", { count: selectedEntries.length }) : t("Properties")}
+                 modal.type === "move-bulk" ? t("Move {count} items to…", { count: modal.items?.length ?? 0 }) : t("Properties")}
               </span>
               <button aria-label={t("Close")} onClick={() => setModal(null)} className="text-zinc-500 hover:text-white"><X size={12} /></button>
             </div>
@@ -2879,7 +2960,7 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
                     </div>
                   </div>
                   <div className="text-[10px] text-zinc-500 truncate"
-                    title={provider.joinPath(currentPath, archiveFileName(modal.v1 || "", (modal.v2 || "zip") as ArchiveFormat))}>
+                    title={provider.joinPath(modal.dir, archiveFileName(modal.v1 || "", (modal.v2 || "zip") as ArchiveFormat))}>
                     {tx("Saved here as {name}", { name: <span className="text-zinc-300">{archiveFileName(modal.v1 || "", (modal.v2 || "zip") as ArchiveFormat)}</span> })}
                   </div>
                 </>

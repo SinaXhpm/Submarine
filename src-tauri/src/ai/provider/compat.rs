@@ -138,6 +138,9 @@ pub fn tools_for(tools: &Value) -> Value {
     )
 }
 
+/// The most tool calls one reply may hold. Models ask for a handful at once.
+const MAX_CALLS: usize = 1000;
+
 #[derive(Default)]
 struct Call {
     index: Option<u64>,
@@ -229,7 +232,7 @@ impl Parser {
                 }
                 "tool_calls" => {
                     for c in val.as_array().into_iter().flatten() {
-                        self.merge_call(c, out);
+                        self.merge_call(c, out)?;
                     }
                 }
                 _ => {
@@ -291,7 +294,7 @@ impl Parser {
     /// Fragments of a call are grouped by `index`. Gemini sends none, and older
     /// Ollama sent `index: 0` for every parallel call, so a new `id` on an index
     /// already in use starts a new call too.
-    fn merge_call(&mut self, c: &Value, out: &mut Vec<Ev>) {
+    fn merge_call(&mut self, c: &Value, out: &mut Vec<Ev>) -> Result<(), ProviderError> {
         let index = c.get("index").and_then(Value::as_u64);
         let id = c.get("id").and_then(Value::as_str).filter(|s| !s.is_empty());
         let pos = match (index, id) {
@@ -304,6 +307,10 @@ impl Parser {
         let pos = match pos {
             Some(p) => p,
             None => {
+                // Each piece is looked up among them all.
+                if self.calls.len() >= MAX_CALLS {
+                    return Err(ProviderError::bad_reply("the reply asks for too many tools at once"));
+                }
                 self.calls.push(Call { index, ..Default::default() });
                 self.calls.len() - 1
             }
@@ -331,6 +338,7 @@ impl Parser {
                 }
             }
         }
+        Ok(())
     }
 
     pub fn finish(mut self) -> Result<Reply, ProviderError> {
@@ -464,6 +472,20 @@ mod tests {
             p.feed(&sse::Event { event: None, data: c.to_string() }, &mut out).unwrap();
         }
         (out, p.finish().unwrap())
+    }
+
+    #[test]
+    fn a_reply_of_endless_calls_is_refused() {
+        let mut p = Parser::default();
+        let mut feed = |i: usize| {
+            let data = json!({"choices": [{"delta": {"tool_calls": [{"index": i, "id": format!("c{i}"), "function": {"name": "f", "arguments": "{}"}}]}}]}).to_string();
+            p.feed(&sse::Event { event: None, data }, &mut Vec::new())
+        };
+        for i in 0..MAX_CALLS {
+            assert!(feed(i).is_ok(), "{i}");
+        }
+        assert!(feed(0).is_ok(), "a piece of one that's there");
+        assert!(feed(MAX_CALLS).is_err());
     }
 
     #[test]

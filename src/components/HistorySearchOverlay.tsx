@@ -78,8 +78,13 @@ const HistorySearchOverlay = ({ isOpen, onClose, filterServerId, onInsert }: Pro
   // Query the backend whenever the search text or the "this server only"
   // toggle changes. We debounce with a tiny setTimeout so fast typing
   // doesn't fire an IPC round-trip per keystroke.
+  // Until its answer is here, what's listed is for the text before: Enter then
+  // would insert, or run, a command that doesn't match what was typed.
+  const listIsCurrentRef = useRef(false);
   useEffect(() => {
+    listIsCurrentRef.current = false;
     if (!isOpen) return;
+    let replaced = false;
     const handle = setTimeout(() => {
       // The backend picks the server before the 200-row limit, so its
       // commands show however many ran on other servers since.
@@ -88,22 +93,25 @@ const HistorySearchOverlay = ({ isOpen, onClose, filterServerId, onInsert }: Pro
         limit: 200,
         serverId: restrictToServer && filterServerId != null ? filterServerId : null,
       }).then((rows) => {
+        if (replaced) return;
+        listIsCurrentRef.current = true;
         setEntries(rows);
         setSelectedIdx(0);
         setError(null);
       }).catch((e) => {
+        if (replaced) return;
         setError(String(e));
         setEntries([]);
       });
     }, 60);
-    return () => clearTimeout(handle);
+    return () => { replaced = true; clearTimeout(handle); };
   }, [query, isOpen, restrictToServer, filterServerId]);
 
   const visibleEntries = entries;
 
   const commit = useCallback((execute: boolean) => {
     const row = visibleEntries[selectedIdx];
-    if (!row) return;
+    if (!row || !listIsCurrentRef.current) return;
     onInsert(row.command, execute);
     onClose();
   }, [visibleEntries, selectedIdx, onInsert, onClose]);

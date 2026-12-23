@@ -163,6 +163,29 @@ pub struct Hub {
     cards: StdMutex<HashMap<String, Card>>,
 }
 
+/// How long the activity log may be ahead of its file.
+const LOG_UNSAVED: Duration = Duration::from_secs(10);
+
+/// Writes the activity log to its file within `LOG_UNSAVED`: it was only
+/// written when the profile closed, so a crash or a kill took everything agents
+/// had done since. Not at each row: a save writes the whole store.
+fn save_soon(generation: u64) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    const NONE: u64 = u64::MAX;
+    /// The profile a save is waiting for: another one opened since needs its own.
+    static WAITING: AtomicU64 = AtomicU64::new(NONE);
+    if WAITING.swap(generation, Ordering::SeqCst) == generation {
+        return;
+    }
+    tokio::spawn(async move {
+        tokio::time::sleep(LOG_UNSAVED).await;
+        // Before the save: a row logged during it asks for the next one.
+        let _ = WAITING.compare_exchange(generation, NONE, Ordering::SeqCst, Ordering::SeqCst);
+        // A profile that closed meanwhile was saved as it did.
+        let _ = ai::with_store_at(generation, |s| s.save()).await;
+    });
+}
+
 pub fn hub() -> &'static Arc<Hub> {
     static HUB: OnceLock<Arc<Hub>> = OnceLock::new();
     HUB.get_or_init(|| {
@@ -634,6 +657,7 @@ impl Hub {
             return;
         }
         if let Some(keys) = self.keys(None) {
+            let generation = keys.generation;
             let _ = ai::with_store(keys, move |s| {
                 for e in &events {
                     s.log_agent_event(e)?;
@@ -641,6 +665,7 @@ impl Hub {
                 Ok(())
             })
             .await;
+            save_soon(generation);
         }
     }
 
@@ -649,7 +674,9 @@ impl Hub {
     fn spawn_event(&self, e: AgentEvent) {
         if let Some(keys) = self.keys(None) {
             tokio::spawn(async move {
+                let generation = keys.generation;
                 let _ = ai::with_store(keys, move |s| s.log_agent_event(&e)).await;
+                save_soon(generation);
             });
         }
     }
@@ -662,12 +689,12 @@ impl Hub {
         self.spawn_event(AgentEvent { kind: kind.into(), agent, connection, grant: grant.map(|g| g.id.clone()), server_uuid: grant.map(|g| g.server.clone()), detail });
     }
 
-    /// The activity log can be written for this grant's profile. Checked
-    /// before anything runs for an agent: what can't be written down
-    /// doesn't run.
+    /// The activity log can be written for this grant's profile, down to its
+    /// file. Checked before anything runs for an agent: what can't be written
+    /// down doesn't run.
     pub async fn log_ready(&self, grant: &Grant) -> Result<(), String> {
         let Some(keys) = self.keys(Some(grant.generation)) else { return Err(End::Locked.told().into()) };
-        ai::with_store(keys, |_| Ok(())).await.map_err(|e| format!("Submarine can't write its activity log, so nothing runs for agents. Tell the user: {e}"))
+        ai::with_store(keys, |s| s.can_save()).await.map_err(|e| format!("Submarine can't write its activity log, so nothing runs for agents. Tell the user: {e}"))
     }
 
     /// One call, in the activity log: what was asked, how it was let
@@ -696,7 +723,17 @@ impl Hub {
         };
         let id = grant.id.clone();
         if let Some(keys) = self.keys(Some(grant.generation)) {
-            let _ = ai::with_store(keys, move |s| s.log_agent_action(&entry, &agent, &id, undo.as_ref())).await;
+            let _ = ai::with_store(keys, move |s| {
+                s.log_agent_action(&entry, &agent, &id, undo.as_ref())?;
+                // As for the assistant's own (act::log_entry): what Undo needs
+                // reaches the file at once.
+                if undo.is_some() {
+                    let _ = s.save();
+                }
+                Ok(())
+            })
+            .await;
+            save_soon(grant.generation);
         }
     }
 

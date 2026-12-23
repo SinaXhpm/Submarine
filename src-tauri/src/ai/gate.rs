@@ -196,6 +196,23 @@ struct Word {
     glob: bool,
     /// An unquoted `{` or `}`.
     brace: bool,
+    /// The unquoted `[` still open in this word, if any.
+    open: Option<Bracket>,
+    /// The text with each bracket that held something quoted as `?`, when
+    /// there was one: a pattern's bracket stands for one character, and
+    /// `text` can't show which (`["!"w]` is `!` or `w`, not all but `w`).
+    one: Option<String>,
+}
+
+/// An unquoted `[` while the word is read, up to its `]`.
+#[derive(Debug, Clone)]
+struct Bracket {
+    /// How long `text` was before it.
+    at: usize,
+    /// It holds a quoted or escaped character.
+    quoted: bool,
+    /// Inside a class: the `:`, `=` or `.` after its own `[`.
+    class: Option<char>,
 }
 
 #[derive(Debug, Clone)]
@@ -223,6 +240,8 @@ struct Lexer {
     toks: Vec<Tok>,
     w: Word,
     in_word: bool,
+    /// How much of the word's `text` its `one` covers.
+    cut: usize,
     /// After `<<` (false) or `<<-` (true): the next word is a delimiter.
     want_delim: Option<bool>,
     /// Here-documents whose lines start after the next newline.
@@ -241,7 +260,7 @@ impl Lexer {
             close.push(next);
         }
         close.reverse();
-        Lexer { c, close, i: 0, toks: Vec::new(), w: Word::default(), in_word: false, want_delim: None, docs: Vec::new() }
+        Lexer { c, close, i: 0, toks: Vec::new(), w: Word::default(), in_word: false, cut: 0, want_delim: None, docs: Vec::new() }
     }
 
     fn peek(&self, k: usize) -> Option<char> {
@@ -254,11 +273,61 @@ impl Lexer {
         self.in_word = true;
     }
 
+    /// A quoted or escaped character.
+    fn push_quoted(&mut self, ch: char) {
+        if let Some(b) = &mut self.w.open {
+            b.quoted = true;
+        }
+        self.push(ch);
+    }
+
+    /// An unquoted `[` or `]`.
+    fn bracket(&mut self, ch: char) {
+        let next = self.peek(1);
+        let before = self.w.text.chars().next_back();
+        let at = self.w.text.len();
+        self.push(ch);
+        if ch == '[' {
+            match &mut self.w.open {
+                None => self.w.open = Some(Bracket { at, quoted: false, class: None }),
+                Some(b) if b.class.is_none() => b.class = next.filter(|c| ":=.".contains(*c)),
+                Some(_) => {}
+            }
+            return;
+        }
+        let Some(b) = &mut self.w.open else { return };
+        if b.class.is_some() {
+            if b.class == before {
+                b.class = None;
+            }
+            return;
+        }
+        // A `]` that comes first is one of the characters.
+        if !b.quoted && matches!(self.w.text.get(b.at..), Some("[]" | "[!]" | "[^]")) {
+            return;
+        }
+        if b.quoted {
+            // `one` is `text` up to here with the brackets before this one
+            // already replaced: what they took is `cut`.
+            let (start, end) = (b.at, self.w.text.len());
+            let mut one = self.w.one.take().unwrap_or_default();
+            one.push_str(self.w.text.get(self.cut..start).unwrap_or_default());
+            one.push('?');
+            self.cut = end;
+            self.w.one = Some(one);
+        }
+        self.w.open = None;
+    }
+
     fn flush(&mut self) {
         if !self.in_word {
             return;
         }
-        let w = std::mem::take(&mut self.w);
+        let mut w = std::mem::take(&mut self.w);
+        if let Some(one) = &mut w.one {
+            one.push_str(w.text.get(self.cut..).unwrap_or_default());
+        }
+        self.cut = 0;
         self.in_word = false;
         if let Some(strip) = self.want_delim.take() {
             self.docs.push((w.text.clone(), strip));
@@ -336,21 +405,21 @@ impl Lexer {
                             self.w.dollar = true;
                         }
                         if next != '\n' {
-                            self.push(next);
+                            self.push_quoted(next);
                         }
                     } else {
-                        self.push('\\');
+                        self.push_quoted('\\');
                         self.i += 1;
                     }
                 }
                 '$' => self.dollar(true)?,
                 '`' => {
                     self.w.dollar = true;
-                    self.push('`');
+                    self.push_quoted('`');
                     self.i += 1;
                 }
                 _ => {
-                    self.push(ch);
+                    self.push_quoted(ch);
                     self.i += 1;
                 }
             }
@@ -447,15 +516,15 @@ impl Lexer {
                             char::from_u32(u32::from(x) & 0x1f)
                         }
                         _ => {
-                            self.push('\\');
+                            self.push_quoted('\\');
                             Some(e)
                         }
                     };
                     if let Some(o) = out {
-                        self.push(o);
+                        self.push_quoted(o);
                     }
                 }
-                _ => self.push(ch),
+                _ => self.push_quoted(ch),
             }
         }
     }
@@ -494,7 +563,7 @@ fn parse(s: &str) -> Option<Vec<Tok>> {
                     if c == '\'' {
                         break;
                     }
-                    lx.push(c);
+                    lx.push_quoted(c);
                 }
             }
             '"' => {
@@ -509,7 +578,7 @@ fn parse(s: &str) -> Option<Vec<Tok>> {
                     if next == '$' || next == '`' {
                         lx.w.dollar = true;
                     }
-                    lx.push(next);
+                    lx.push_quoted(next);
                 }
             }
             '$' => lx.dollar(false)?,
@@ -532,9 +601,14 @@ fn parse(s: &str) -> Option<Vec<Tok>> {
                 let op = lx.op_at()?;
                 lx.op(op)?;
             }
-            '*' | '?' | '[' => {
+            '*' | '?' => {
                 lx.w.glob = true;
                 lx.push(ch);
+                lx.i += 1;
+            }
+            '[' | ']' => {
+                lx.w.glob |= ch == '[';
+                lx.bracket(ch);
                 lx.i += 1;
             }
             '{' | '}' => {
@@ -577,6 +651,8 @@ fn join_words(toks: &[Tok]) -> String {
 /// A simple command: its words and its redirections.
 #[derive(Default)]
 struct Simple<'a> {
+    /// The operator before it; empty for the first one.
+    after: &'static str,
     words: Vec<&'a Word>,
     /// The operator and its target, when one follows.
     redirs: Vec<(&'static str, Option<&'a Word>)>,
@@ -612,11 +688,11 @@ fn simples(toks: &[Tok]) -> Vec<Simple<'_>> {
                     cur.redirs.push((prev, None));
                 }
             }
-            Tok::Op(_) => {
+            Tok::Op(op) => {
                 if let Some(prev) = redir.take() {
                     cur.redirs.push((prev, None));
                 }
-                out.push(std::mem::take(&mut cur));
+                out.push(std::mem::replace(&mut cur, Simple { after: *op, ..Default::default() }));
             }
             Tok::Body(_) | Tok::Comment => {}
         }
@@ -629,13 +705,15 @@ fn simples(toks: &[Tok]) -> Vec<Simple<'_>> {
     out
 }
 
-/// A word's text, and its text without expansions when that differs.
+/// A word's text, its text without expansions when that differs, and with
+/// its odd brackets as `?` when it has any (`Word::one`).
 fn texts(w: &Word) -> Vec<&str> {
-    if w.bare == w.text {
-        vec![w.text.as_str()]
-    } else {
-        vec![w.text.as_str(), w.bare.as_str()]
+    let mut out = vec![w.text.as_str()];
+    if w.bare != w.text {
+        out.push(w.bare.as_str());
     }
+    out.extend(w.one.as_deref());
+    out
 }
 
 fn basename(s: &str) -> &str {
@@ -1215,6 +1293,9 @@ struct Home {
     cwd: String,
     /// That folder is inside a sensitive folder (`cd /etc/ssh`).
     sensitive: bool,
+    /// The `cd` climbed out of a system folder, so where it ended may be
+    /// another one than `cwd` (`leaves_system_folder`).
+    adrift: bool,
     /// Glob expansions left for this call, shared by its folders, so huge
     /// commands stay fast.
     budget: Rc<Cell<usize>>,
@@ -1224,13 +1305,13 @@ impl Home {
     fn new(home: &str) -> Home {
         let dir = home_dir(home);
         let sensitive = secret(&dir, false, &dir);
-        Home { cwd: dir.clone(), dir, sensitive, budget: Rc::new(Cell::new(4096)) }
+        Home { cwd: dir.clone(), dir, sensitive, adrift: false, budget: Rc::new(Cell::new(4096)) }
     }
 
     /// The same login, in the folder `cwd` (absolute and normalised).
     fn at(&self, cwd: &str) -> Home {
         let sensitive = secret(cwd, false, &self.dir);
-        Home { dir: self.dir.clone(), cwd: cwd.to_string(), sensitive, budget: Rc::clone(&self.budget) }
+        Home { dir: self.dir.clone(), cwd: cwd.to_string(), sensitive, adrift: false, budget: Rc::clone(&self.budget) }
     }
 
     /// `p` made absolute: `~` is the home folder, a relative path starts in
@@ -1238,6 +1319,207 @@ impl Home {
     fn resolve(&self, p: &str) -> String {
         resolve_at(p, &self.dir, &self.cwd)
     }
+
+    /// `p` may name a path `kind` accepts: read as written, as each path its
+    /// patterns stand for, and, after a climb (`after_climb`), from where else
+    /// that may end. A path with too many readings to try counts as one that
+    /// may.
+    fn may_be(&self, p: &str, kind: impl Fn(&str) -> bool) -> bool {
+        if p.len() > PATH_MAX {
+            return false;
+        }
+        let p = plain_brackets(p);
+        let one = |path: &str, counts: &dyn Fn(&str) -> bool| {
+            if has_glob(path) {
+                glob_instances(path, self).is_none_or(|v| v.iter().any(|x| counts(x)))
+            } else {
+                counts(path)
+            }
+        };
+        if one(&self.resolve(&p), &kind) {
+            return true;
+        }
+        let adrift = self.adrift && relative(&p);
+        let Some(tail) = after_climb(&p, self.cwd != self.dir).or_else(|| adrift.then(|| p.to_string())) else { return false };
+        // Some system folders are links to others, so a climb out of one may
+        // end in any folder the rules name something in.
+        if adrift || self.leaves_system_folder(&p) || tells(&tail) {
+            let Some(left) = self.budget.get().checked_sub(16) else { return true };
+            self.budget.set(left);
+            return rule_folders()
+                .iter()
+                .map(String::as_str)
+                .chain([self.dir.as_str()])
+                // Where every name counts, the tail says nothing.
+                .filter(|d| !kind(&join(d, "x")))
+                .any(|d| one(&join(d, &tail), &kind));
+        }
+        // Any other folder is most likely the one it says. Were it a link to
+        // one right below `/` or in the home folder, a path such as
+        // `../etc/crontab` or `../.bashrc` would give itself away. One that
+        // counts only for its first folder, where every name does
+        // (`../bin/x`), wouldn't, nor would a bare `*`: every project has such.
+        let tail: Vec<&str> = tail.split('/').map(|c| if c.chars().all(|c| c == '*' || c == '?') { "x" } else { c }).collect();
+        let tail = tail.join("/");
+        ["/", self.dir.as_str()].iter().any(|d| {
+            let counts = |x: &str| {
+                let first = x.strip_prefix(*d).unwrap_or(x).trim_start_matches('/').split('/').next().unwrap_or_default();
+                kind(x) && !kind(&join(&join(d, first), "x"))
+            };
+            one(&join(d, &tail), &counts)
+        })
+    }
+
+    /// `p` climbs out of a system folder (`LINKED`), or by a pattern that can
+    /// be `..`, which nobody writes to get anywhere else.
+    fn leaves_system_folder(&self, p: &str) -> bool {
+        let (rest, base) = match strip_home(p) {
+            Some(r) => (r, self.dir.as_str()),
+            None if p.starts_with(['/', '~']) => (p, "/"),
+            None => (p, self.cwd.as_str()),
+        };
+        let mut at: Vec<&str> = base.split('/').filter(|c| !c.is_empty()).collect();
+        for c in rest.split('/').filter(|c| !c.is_empty() && *c != ".") {
+            if climbing_pattern(c) {
+                return true;
+            }
+            if c != ".." {
+                at.push(c);
+                continue;
+            }
+            // No path in the list has more than two parts (`/private/var/run`
+            // is macOS's), and a pattern may stand for any of them.
+            let top: Vec<&str> = at.iter().take(3).copied().collect();
+            let dir = canon(&format!("/{}", top.join("/")).to_ascii_lowercase());
+            if LINKED.iter().any(|d| under(&dir, d)) || top.iter().take(2).any(|c| has_glob(c)) {
+                return true;
+            }
+            at.pop();
+        }
+        false
+    }
+}
+
+/// System folders that are links to others on many systems, or hold such
+/// links: `/bin` is `/usr/bin`, `/var/run` is `/run`, `/var/mail` is
+/// `/var/spool/mail`, `/usr/lib/ssl/certs` is `/etc/ssl/certs`,
+/// `/etc/httpd/run` is `/run/httpd`. Not `/etc` and `/usr` as a whole: people
+/// work in `/etc/nginx` and `/usr/share/nginx/html`. Lower case.
+const LINKED: [&str; 25] = [
+    "/bin", "/dev", "/lib", "/lib32", "/lib64", "/libx32", "/proc", "/run", "/sbin", "/sys", "/usr/bin", "/usr/lib",
+    "/usr/lib32", "/usr/lib64", "/usr/sbin", "/var/lock", "/var/mail", "/var/run", "/var/spool", "/etc/alternatives",
+    "/etc/httpd", "/etc/init.d", "/etc/pki", "/etc/ssl", "/etc/x11",
+];
+
+/// What follows a climb ends in a name that only a system file has (or its
+/// backup, `shadow-`), or passes through such a folder: wherever the climb
+/// ends, that is what it is after.
+fn tells(tail: &str) -> bool {
+    let is = |c: &str, name: &str| {
+        if has_glob(c) {
+            c.chars().any(|c| c != '*' && c != '?') && glob_match(c, name)
+        } else {
+            c.strip_suffix('-').unwrap_or(c) == name
+        }
+    };
+    let last = tail.rsplit('/').next().unwrap_or_default();
+    ["shadow", "gshadow", "sudoers", "ld.so.preload", "sysrq-trigger", "kcore"].iter().any(|n| is(last, n))
+        || tail.split('/').any(|c| ["crontabs", "sudoers.d"].iter().any(|n| is(c, n)))
+}
+
+/// A pattern that starts with a dot (`.?`) can be `..` too, which many shells
+/// expand it to.
+fn climbing_pattern(c: &str) -> bool {
+    c.starts_with('.') && has_glob(c) && glob_match(c, "..")
+}
+
+/// What follows the last `..` of a path that climbs out of a folder it (or,
+/// with `moved`, a `cd` before it) names. The system follows a link first
+/// and climbs from where it leads: with `/var/run` a link to `/run`,
+/// `/var/run/../etc/shadow` is `/etc/shadow`, not `/var/etc/shadow`. `None`:
+/// no climb, or nothing after it.
+fn after_climb(p: &str, moved: bool) -> Option<String> {
+    if !p.contains("..") && !(has_glob(p) && p.contains('.')) {
+        return None;
+    }
+    let (rest, from_cwd) = match strip_home(p) {
+        Some(r) => (r, false),
+        None => (p, !p.starts_with(['/', '~'])),
+    };
+    let parts: Vec<&str> = rest.split('/').filter(|c| !c.is_empty() && *c != ".").collect();
+    let last = parts.iter().rposition(|c| *c == ".." || climbing_pattern(c))?;
+    let climbs = (from_cwd && moved) || parts.iter().take(last + 1).any(|c| *c != "..");
+    let tail = parts.get(last + 1..).unwrap_or_default();
+    (climbs && !tail.is_empty()).then(|| tail.join("/"))
+}
+
+/// Every folder above a path the rules name, where a climb may end up.
+/// Not the ones the rules name whole (`/etc/ssh`): every path in those counts.
+fn rule_folders() -> &'static [String] {
+    static FOLDERS: LazyLock<Vec<String>> = LazyLock::new(|| {
+        let mut out = vec!["/".to_string()];
+        let rules = SECRET_PLACES.iter().chain(&SECRET_FILES).chain(&SYSTEM_FILES).chain(&SYSTEM_FOLDERS);
+        for p in rules.copied().chain(["/proc/self/x", "/dev/x", "/sys/x", "/var/backups/x"]) {
+            for (k, _) in p.match_indices('/').skip(1) {
+                if let Some(d) = p.get(..k).filter(|d| !out.iter().any(|o| o == d)) {
+                    out.push(d.to_string());
+                }
+            }
+        }
+        out
+    });
+    &FOLDERS
+}
+
+/// `p` with each bracket that holds a class (`[[:alpha:]]`, `[[=a=]]`,
+/// `[[.a.]]`) as `?`: it stands for one character, and which ones depends on
+/// the server's language.
+fn plain_brackets(p: &str) -> std::borrow::Cow<'_, str> {
+    if !["[:", "[=", "[."].iter().any(|c| p.contains(c)) {
+        return p.into();
+    }
+    let c: Vec<char> = p.chars().collect();
+    let mut out = String::with_capacity(p.len());
+    let mut i = 0;
+    while let Some(&ch) = c.get(i) {
+        match (ch == '[').then(|| class_bracket(&c, i)).flatten() {
+            Some(end) => {
+                out.push('?');
+                i = end;
+            }
+            None => {
+                out.push(ch);
+                i += 1;
+            }
+        }
+    }
+    out.into()
+}
+
+/// Where the bracket at `c[at]` ends, when it holds a class. `None` when it
+/// holds none, has a `/` in it (no bracket then), or isn't closed.
+fn class_bracket(c: &[char], at: usize) -> Option<usize> {
+    let mut k = at + 1;
+    if matches!(c.get(k), Some('!' | '^')) {
+        k += 1;
+    }
+    let first = k;
+    let mut class = false;
+    // No name is longer.
+    while k < at + 256 {
+        match *c.get(k)? {
+            '/' => return None,
+            ']' if k > first => return class.then_some(k + 1),
+            '[' if matches!(c.get(k + 1), Some(':' | '=' | '.')) => {
+                let mark = *c.get(k + 1)?;
+                let end = c.get(k + 2..)?.windows(2).take(64).position(|w| w == [mark, ']'])?;
+                class = true;
+                k += end + 4;
+            }
+            _ => k += 1,
+        }
+    }
+    None
 }
 
 fn has_glob(s: &str) -> bool {
@@ -1247,7 +1529,7 @@ fn has_glob(s: &str) -> bool {
 /// Names a glob is tried against: where a sensitive or persistence path can
 /// hide. `true` marks names that only a glob with some literal text counts for
 /// (a bare `*` isn't taken to aim at `id_rsa`).
-const SAMPLES: [(&str, bool); 99] = [
+const SAMPLES: [(&str, bool); 103] = [
     ("shadow", false),
     ("gshadow", false),
     ("sudoers", false),
@@ -1295,6 +1577,7 @@ const SAMPLES: [(&str, bool); 99] = [
     ("backups", false),
     ("dev", false),
     ("proc", false),
+    ("sys", false),
     ("task", false),
     ("cwd", false),
     ("fd", false),
@@ -1337,6 +1620,9 @@ const SAMPLES: [(&str, bool); 99] = [
     (".profile", false),
     (".zshrc", false),
     (".zprofile", false),
+    ("bin", true),
+    ("sbin", true),
+    ("local", true),
     ("id_rsa", true),
     ("id_dsa", true),
     ("id_ecdsa", true),
@@ -1482,21 +1768,26 @@ fn glob_match(pat: &str, name: &str) -> bool {
     p.get(pi..).unwrap_or_default().iter().all(|&c| c == '*')
 }
 
-/// A bracket expression at the start of `p`: whether it matches `c`, and its
-/// length. `None` when it isn't closed (then `[` is literal).
+/// A bracket expression at the start of `p`: whether it may match `c`, and
+/// its length. A character in it counts even where `!` or a range leaves it
+/// out: quotes are gone from `p`, and in `["!"w]` and `[w"-"a]` the `w` stands
+/// for itself. `None` when it isn't closed (then `[` is literal).
 fn class(p: &[char], c: char) -> Option<(bool, usize)> {
     let negate = matches!(p.get(1), Some('!') | Some('^'));
     let mut k = if negate { 2 } else { 1 };
     let mut hit = false;
+    let mut listed = false;
     let mut first = true;
     loop {
         let x = *p.get(k)?;
         if x == ']' && !first {
-            return Some((hit != negate, k + 1));
+            return Some((listed || hit != negate, k + 1));
         }
         first = false;
+        listed |= x == c;
         match (p.get(k + 1), p.get(k + 2)) {
             (Some('-'), Some(&y)) if y != ']' => {
+                listed |= y == c;
                 if x <= c && c <= y {
                     hit = true;
                 }
@@ -1596,46 +1887,25 @@ fn names_secret(cand: &str, home: &Home, write: bool) -> bool {
         if !has_glob(cand) {
             return secret_by_name(cand);
         }
+        let cand = &*plain_brackets(cand);
         let wild = cand.chars().all(|c| c == '*' || c == '?');
         let lower = cand.to_ascii_lowercase();
         return SAMPLES.iter().any(|&(n, literal)| !(literal && wild) && (glob_match(cand, n) || glob_match(&lower, n)) && secret_by_name(n))
             || (cand.len() <= 255 && SECRET_SHAPES.iter().any(|&(shape, _)| aims_at(&lower, shape)));
     }
-    let p = home.resolve(cand);
-    if has_glob(&p) {
-        glob_instances(&p, home).is_none_or(|v| v.iter().any(|x| secret(x, write, &home.dir)))
-    } else {
-        secret(&p, write, &home.dir)
-    }
+    home.may_be(cand, |p| secret(p, write, &home.dir))
 }
 
 /// A word that may be a path names a persistence path.
 fn names_persistence(cand: &str, home: &Home) -> bool {
-    if cand.len() > PATH_MAX {
-        return false;
-    }
-    let p = home.resolve(cand);
-    if has_glob(&p) {
-        glob_instances(&p, home).is_none_or(|v| v.iter().any(|x| persists(x, &home.dir)))
-    } else {
-        persists(&p, &home.dir)
-    }
+    home.may_be(cand, |p| persists(p, &home.dir))
 }
 
 /// A word that may be a path names a device: a path inside `/dev` other than
 /// `/dev/null`. Opening one can act on the hardware (opening `/dev/watchdog`
 /// arms it).
 fn names_device(cand: &str, home: &Home) -> bool {
-    if cand.len() > PATH_MAX {
-        return false;
-    }
-    let device = |x: &str| x != "/dev/null" && x.starts_with("/dev/");
-    let p = home.resolve(cand);
-    if has_glob(&p) {
-        glob_instances(&p, home).is_none_or(|v| v.iter().any(|x| device(x)))
-    } else {
-        device(&p)
-    }
+    home.may_be(cand, |p| p != "/dev/null" && p.starts_with("/dev/"))
 }
 
 /// At most this many parts of one word are checked as paths.
@@ -1647,12 +1917,19 @@ fn add(out: &mut Vec<String>, s: &str) {
     }
 }
 
+/// How many letters and digits follow the `-` of a single-dash word: the
+/// options that may come before a value joined to the last of them.
+fn option_letters(word: &str) -> usize {
+    short(word).map_or(0, |s| s.bytes().take_while(u8::is_ascii_alphanumeric).count())
+}
+
 /// The parts of a word that may be paths: the word, what follows a `=`, an
-/// option's text from its first `/` or `~` (`-f/etc/x`), the parts between
-/// `:`, and its brace expansions.
+/// option's text from its first `/` or `~` (`-f/etc/x`) and after each of its
+/// letters (`-uf.env`), the parts between `:`, and its brace expansions.
 fn candidates(word: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let forms = if word.contains('{') && word.len() <= 1024 { braces(word) } else { vec![word.to_string()] };
+    let mut joined = Vec::new();
+    let forms = if word.contains('{') && word.len() <= MAX_BRACES { braces(word) } else { vec![word.to_string()] };
     for w in &forms {
         let w = w.as_str();
         if w.starts_with('-') {
@@ -1661,6 +1938,13 @@ fn candidates(word: &str) -> Vec<String> {
             }
             if let Some(k) = w.find(['/', '~']) {
                 add(&mut out, w.get(k..).unwrap_or_default());
+            }
+            // Any letter may be the one that takes the value. In a long run,
+            // the first and the last ones (all are ASCII, so one byte each).
+            let n = option_letters(w);
+            let half = MAX_CANDIDATES / 2;
+            for k in (1..=n).filter(|k| *k <= half || *k + half > n) {
+                joined.extend(w.get(k + 1..).filter(|v| !v.is_empty()).map(String::from));
             }
         } else {
             add(&mut out, w);
@@ -1674,13 +1958,55 @@ fn candidates(word: &str) -> Vec<String> {
             }
         }
     }
+    out.append(&mut joined);
     out
+}
+
+/// `{a..z}` and `{1..9}` as the patterns they can't go beyond: one character,
+/// or a number.
+fn sequences(word: &str) -> std::borrow::Cow<'_, str> {
+    static SEQ: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\{(?:([A-Za-z])\.\.[A-Za-z]|[+-]?\d+\.\.[+-]?\d+)(?:\.\.[+-]?\d+)?\}").expect("the pattern is a constant"));
+    if !word.contains("..") {
+        return word.into();
+    }
+    SEQ.replace_all(word, |c: &regex::Captures| if c.get(1).is_some() { "?" } else { "[0-9]*" })
+}
+
+/// A word longer than this isn't spelled out (`braces`).
+const MAX_BRACES: usize = 1024;
+
+/// The word's unquoted braces make more words than `braces` spells out, so
+/// one of them may be any path.
+fn spells_out_too_much(w: &Word) -> bool {
+    if !w.brace {
+        return false;
+    }
+    // Too long to look into: a `{`, a `,` and a `}` in that order may be a
+    // list. One pass, as a word can be as long as the command.
+    if w.text.len() > MAX_BRACES {
+        let mut left = "{,}".chars().peekable();
+        for c in w.text.chars() {
+            if left.peek() == Some(&c) {
+                left.next();
+            }
+        }
+        return left.peek().is_none();
+    }
+    let mut words = 1usize;
+    let mut rest = w.text.as_str();
+    while let Some((_, alts, post)) = brace_split(rest) {
+        // Lists in a list count too: each comma makes one more word.
+        let commas = alts.iter().map(|a| 1 + a.matches(',').count()).sum::<usize>();
+        words = words.saturating_mul(commas);
+        rest = post;
+    }
+    words > 32
 }
 
 /// Brace expansion (`{a,b}`), at most 32 results.
 fn braces(word: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let mut todo = vec![word.to_string()];
+    let mut todo = vec![sequences(word).into_owned()];
     while let Some(w) = todo.pop() {
         if out.len() + todo.len() >= 32 {
             out.push(w);
@@ -1741,7 +2067,7 @@ fn brace_split(w: &str) -> Option<(&str, Vec<&str>, &str)> {
 
 /// The word names a sensitive path.
 fn word_secret(w: &Word, home: &Home, write: bool) -> bool {
-    texts(w).iter().any(|t| candidates(t).iter().any(|c| names_secret(c, home, write)))
+    spells_out_too_much(w) || texts(w).iter().any(|t| candidates(t).iter().any(|c| names_secret(c, home, write)))
 }
 
 /// The word names a device (`names_device`).
@@ -1887,6 +2213,11 @@ fn stage_read_only(words: &[&Word], home: &Home, linux: bool) -> bool {
     // A device among the arguments counts only for a program that opens it.
     let opens = !NAME_ONLY.contains(&prog.text.as_str());
     if args.iter().any(|w| word_secret(w, home, false) || (opens && word_device(w, home))) {
+        return false;
+    }
+    // Where a climb out of a folder leads isn't known, nor what a value so
+    // far behind its option letter is.
+    if args.iter().any(|w| after_climb(&w.text, false).is_some() || option_letters(&w.text) > MAX_CANDIDATES) {
         return false;
     }
     let args: Vec<&str> = args.iter().map(|w| w.text.as_str()).collect();
@@ -2036,10 +2367,13 @@ fn date_ok(args: &[&str]) -> bool {
     true
 }
 
-/// `tail` without following: no `-f`, `-F`, `--follow`, `-5f` or `+5f`.
+/// `tail` without following: no `-f`, `-F`, `--follow`, `-5f` or `+5f`. In
+/// the old form (`-5cf`, `-cf`) the `c` is a unit, not an option with a value.
 fn tail_ok(args: &[&str]) -> bool {
     args.iter().all(|a| match (long(a), short(a)) {
         (Some(l), _) => !abbrev(l, &["follow"]),
+        (_, Some("cf")) => false,
+        (_, Some(s)) if s.starts_with(|c: char| c.is_ascii_digit()) => !s.contains(['f', 'F']),
         (_, Some(s)) => !cluster_has(s, "fF", "ncs"),
         _ => !(a.starts_with('+') && a.contains(['f', 'F'])),
     })
@@ -2066,7 +2400,15 @@ const GREP_VALUED: [&str; 15] = [
 
 /// `grep`, but never a recursive one: it reads every file below its folders,
 /// and any project folder can hold `.env`, key or `.git/config` files.
+///
+/// A word that starts with `-` is read as an option even where it should be
+/// the value of the one before it: whether an option takes a value differs
+/// between greps (BSD's `--context` needs none), and a `-r` skipped as a value
+/// would go unseen. Only `--` is skipped there, so that what follows it is
+/// still read.
 fn grep_ok(args: &[&str]) -> bool {
+    // The word after an option that takes one; whether to step over it.
+    let value = |i: usize| args.get(i).map(|v| (*v, !v.starts_with('-') || *v == "-" || *v == "--"));
     let mut i = 0;
     while let Some(&a) = args.get(i) {
         i += 1;
@@ -2079,10 +2421,12 @@ fn grep_ok(args: &[&str]) -> bool {
             }
             let value = match a.split_once('=') {
                 Some((_, v)) => Some(v),
-                None if abbrev(l, &GREP_VALUED) => {
-                    i += 1;
-                    args.get(i - 1).copied()
-                }
+                // `--binary` is an option of its own, not short for
+                // `--binary-files`.
+                None if l != "binary" && abbrev(l, &GREP_VALUED) => value(i).map(|(v, step)| {
+                    i += usize::from(step);
+                    v
+                }),
                 None => None,
             };
             if abbrev(l, &["directories"]) && value.is_some_and(|v| v.starts_with("rec")) {
@@ -2097,8 +2441,10 @@ fn grep_ok(args: &[&str]) -> bool {
                     'e' | 'f' | 'm' | 'A' | 'B' | 'C' | 'd' | 'D' => {
                         let rest = s.get(k + 1..).unwrap_or_default();
                         let value = if rest.is_empty() {
-                            i += 1;
-                            args.get(i - 1).copied()
+                            value(i).map(|(v, step)| {
+                                i += usize::from(step);
+                                v
+                            })
                         } else {
                             Some(rest)
                         };
@@ -2360,16 +2706,19 @@ fn journalctl_ok(args: &[&str]) -> bool {
         let t = w.trim_start_matches(['+', '-']);
         !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit())
     };
+    // Every word, the ones skipped below as another option's value too.
+    // `--cursor` is an option of its own, not short for `--cursor-file`.
+    if args.iter().any(|a| long(a).is_some_and(|l| l != "cursor" && abbrev(l, &BAD))) {
+        return false;
+    }
     let mut i = 0;
     while let Some(&a) = args.get(i) {
         i += 1;
         if let Some(l) = long(a) {
-            // `--cursor` is an option of its own, not short for `--cursor-file`.
-            if l != "cursor" && abbrev(l, &BAD) {
-                return false;
-            }
             if !a.contains('=') {
-                if abbrev(l, &VALUED) {
+                // `--user` and `--verify` take no value, though `--user-unit`
+                // and `--verify-key` do.
+                if !matches!(l, "user" | "verify") && abbrev(l, &VALUED) {
                     i += 1;
                 } else if abbrev(l, &["lines", "boot"]) && args.get(i).is_some_and(|n| num(n)) {
                     i += 1;
@@ -2937,19 +3286,27 @@ const MAX_FOLDERS: usize = 8;
 struct Places {
     /// The home folder, then each folder a `cd` or `pushd` names, in order.
     dirs: Vec<Home>,
-    /// For each simple command: how many of `dirs` it may run in (the ones
-    /// named before it), and whether a `cd` before it went somewhere the
-    /// text doesn't say.
-    at: Vec<(usize, bool)>,
+    /// For each simple command, what is known of where it runs.
+    at: Vec<Where>,
+}
+
+struct Where {
+    /// How many of `dirs` it may run in: the ones named before it.
+    dirs: usize,
+    /// A `cd` before it went somewhere the text doesn't say.
+    lost: bool,
+    /// It runs in the last of them if at all: nothing came before it but the
+    /// `cd`s to there (`cd DIR && …`).
+    there: bool,
 }
 
 impl Places {
     /// The first hit of `f` on a simple command, tried in each folder it may
-    /// run in. `f` also gets the folder's number and whether it is lost.
-    fn find<'a, T>(&self, cmds: &[Simple<'a>], mut f: impl FnMut(&Simple<'a>, &Home, usize, bool) -> Option<T>) -> Option<T> {
-        for (s, &(n, lost)) in cmds.iter().zip(&self.at) {
-            for (k, h) in self.dirs.iter().take(n).enumerate() {
-                if let Some(hit) = f(s, h, k, lost) {
+    /// run in. `f` also gets the folder's number.
+    fn find<'a, T>(&self, cmds: &[Simple<'a>], mut f: impl FnMut(&Simple<'a>, &Home, usize, &Where) -> Option<T>) -> Option<T> {
+        for (s, at) in cmds.iter().zip(&self.at) {
+            for (k, h) in self.dirs.iter().take(at.dirs).enumerate() {
+                if let Some(hit) = f(s, h, k, at) {
                     return Some(hit);
                 }
             }
@@ -2966,9 +3323,12 @@ impl Places {
 fn places(cmds: &[Simple], home: &Home) -> Places {
     let mut dirs = vec![home.at(&home.dir)];
     let mut lost = false;
+    let mut only_moved = true;
     let mut at = Vec::with_capacity(cmds.len());
-    for s in cmds {
-        at.push((dirs.len(), lost));
+    for (n, s) in cmds.iter().enumerate() {
+        at.push(Where { dirs: dirs.len(), lost, there: n > 0 && only_moved && !lost && matches!(s.after, "&&" | "|") });
+        // (In a pipeline a `cd` moves only its own part.)
+        only_moved &= s.words.first().is_some_and(|w| w.text == "cd") && matches!(s.after, "" | "&&") && cmds.get(n + 1).is_none_or(|s| s.after == "&&");
         let Some(i) = find_program(s, &["cd", "pushd", "popd", "chdir"]) else { continue };
         if s.words.get(i).is_some_and(|w| basename(&w.text).eq_ignore_ascii_case("popd")) {
             lost = true;
@@ -2980,16 +3340,17 @@ fn places(cmds: &[Simple], home: &Home) -> Places {
             lost = true;
             continue;
         }
-        let new: Vec<String> = dirs.iter().map(|d| d.resolve(t)).collect();
-        for p in new {
-            if dirs.iter().any(|d| d.cwd == p) {
+        let new: Vec<(String, bool)> =
+            dirs.iter().map(|d| (d.resolve(t), d.leaves_system_folder(t) || (d.adrift && relative(t)))).collect();
+        for (p, adrift) in new {
+            if dirs.iter().any(|d| d.cwd == p && d.adrift == adrift) {
                 continue;
             }
             if dirs.len() > MAX_FOLDERS {
                 lost = true;
                 break;
             }
-            dirs.push(home.at(&p));
+            dirs.push(Home { adrift, ..home.at(&p) });
         }
     }
     Places { dirs, at }
@@ -3027,12 +3388,14 @@ fn structured(group: &str, cmd: &str, parsed: Option<(&[Simple], &Places)>, home
         (DISKS, None) => raw_writes_into(cmd, home, disk_device),
         (POWER, Some((c, p))) => p.find(c, |s, h, _, _| writes_into(s, h, kernel_path)),
         (POWER, None) => raw_writes_into(cmd, home, kernel_path),
-        (PERMISSIONS, Some((c, p))) => p.find(c, |s, h, _, _| home_mode(s, h)),
+        // From the home folder, `../x` is another user's. After a `cd` to
+        // somewhere else it isn't.
+        (PERMISSIONS, Some((c, p))) => p.find(c, |s, h, k, at| (k > 0 || !at.there).then(|| home_mode(s, h)).flatten()),
         (SCHEDULED, Some((c, _))) => c.iter().find_map(crontab),
         (SCHEDULED, None) => has_word(&cmd.to_ascii_lowercase(), "crontab").then(|| "crontab".to_string()),
         (OTHER_CODE, Some((c, _))) => c.iter().find_map(sed),
         (OTHER_CODE, None) => has_word(&cmd.to_ascii_lowercase(), "sed").then(|| "sed".to_string()),
-        (PERSISTENCE, Some((c, p))) => p.find(c, |s, h, _, lost| persistence_write(s, h, lost)),
+        (PERSISTENCE, Some((c, p))) => p.find(c, |s, h, _, at| persistence_write(s, h, at.lost)),
         (PERSISTENCE, None) => raw_persistence(cmd, home),
         (SENSITIVE, parsed) => {
             let mut seen = HashSet::new();
@@ -3078,7 +3441,7 @@ fn kernel_path(p: &str) -> bool {
 fn writes_into(s: &Simple, home: &Home, kind: fn(&str) -> bool) -> Option<String> {
     write_targets(s)
         .into_iter()
-        .find(|t| candidates(&t.path).iter().any(|c| c.len() <= PATH_MAX && kind(&home.resolve(c))))
+        .find(|t| candidates(&t.path).iter().any(|c| home.may_be(c, kind)))
         .map(|t| show(&format!("{} {}", t.how, t.path)))
 }
 
@@ -3088,7 +3451,7 @@ fn raw_writes_into(cmd: &str, home: &Home, kind: fn(&str) -> bool) -> Option<Str
     if !raw_writes(cmd) {
         return None;
     }
-    fragments(cmd).find(|f| candidates(f).iter().any(|c| c.len() <= PATH_MAX && kind(&home.resolve(c)))).map(|f| show(&f))
+    fragments(cmd).find(|f| candidates(f).iter().any(|c| home.may_be(c, kind))).map(|f| show(&f))
 }
 
 /// `chmod`, `chown`, `chgrp`, `setfacl` or `chattr` on a home folder or a
@@ -3100,7 +3463,7 @@ fn home_mode(s: &Simple, home: &Home) -> Option<String> {
         .get(i + 1..)?
         .iter()
         .filter(|w| !w.text.starts_with('-'))
-        .find(|w| texts(w).iter().any(|t| t.len() <= PATH_MAX && holds_home(&home.resolve(t), home)))
+        .find(|w| texts(w).iter().any(|t| home.may_be(t, |p| holds_home(p, home))))
         .map(|w| show(&format!("{prog} {}", w.text)))
 }
 
@@ -3379,6 +3742,8 @@ fn write_targets(s: &Simple) -> Vec<Target> {
         _ => copies(&prog, args),
     };
     out.extend(found.into_iter().map(|(path, file)| Target { how: prog.clone(), path, file }));
+    // A word with an odd bracket: whichever it is, it may be one of them.
+    out.extend(args.iter().filter_map(|w| w.one.clone()).map(|path| Target { how: prog.clone(), path, file: false }));
     out
 }
 
@@ -3611,6 +3976,9 @@ fn names_sensitive<'a>(s: &Simple<'a>, home: &Home, view: usize, seen: &mut Hash
         seen.insert((t, write, view)) && candidates(t).iter().any(|c| names_secret(c, home, write))
     };
     for w in &s.words {
+        if spells_out_too_much(w) {
+            return Some(show(&w.text));
+        }
         for t in texts(*w) {
             if check(t, target(t)) {
                 return Some(show(t));
@@ -3671,14 +4039,14 @@ fn canon(p: &str) -> String {
 
 /// A path names a file the assistant wrote (`written` holds `canon` paths):
 /// by its resolved path; a bare name by the file's name; and a relative path
-/// with a `/` (`./x`, `sub/x`) by its last parts, since the folder it starts
-/// in may not be the one the gate knows.
+/// with a `/` (`./x`, `sub/x`), or one that climbs out of a folder, by its last
+/// parts, since the folder those are in may not be the one the gate knows.
 fn is_written(t: &str, home: &Home, written: &[String]) -> bool {
     if t.is_empty() || t.len() > PATH_MAX {
         return false;
     }
     let p = canon(&home.resolve(t));
-    let tail = if t.contains('/') && relative(t) { path_tail(t) } else { None };
+    let tail = if t.contains('/') && (relative(t) || after_climb(t, false).is_some()) { path_tail(t) } else { None };
     written.iter().any(|x| *x == p || (!t.contains('/') && basename(x) == t) || tail.as_deref().is_some_and(|s| x.ends_with(s)))
 }
 
@@ -4478,6 +4846,226 @@ mod tests {
     fn read_only_negatives() {
         for c in NOT_READ_ONLY {
             assert!(!ro(c), "should not be read-only: {c:?}");
+        }
+    }
+
+    /// `--binary` and `--user` take no value, though each is the start of an
+    /// option that does: the word after them was skipped unread.
+    #[test]
+    fn a_flag_never_hides_the_word_after_it() {
+        for c in [
+            "grep --binary -r . /home/deploy",
+            "grep --binary -R . .",
+            "grep --binary --recursive . .",
+            "grep --context -r x .",
+            "grep -e -- -r x .",
+            "grep --regexp -- -r x .",
+            "journalctl --verify --vacuum-time=1s",
+            "journalctl --user --rotate",
+            "journalctl --user --rotate --user --vacuum-time=1s",
+            "journalctl --user --flush",
+            "journalctl --user --relinquish-var",
+            "journalctl --unit --rotate",
+            "tail -5cf /var/log/syslog",
+            "tail -cf /var/log/syslog",
+        ] {
+            assert!(!ro(c), "should not be read-only: {c:?}");
+        }
+        for c in [
+            "grep --binary x f",
+            "grep -e -foo f",
+            "grep --regexp x -c f",
+            "journalctl --user -u app -n 50",
+            "journalctl --since -1h",
+            "journalctl --user-unit app --since today",
+            "tail -5c /var/log/syslog",
+        ] {
+            assert!(ro(c), "should be read-only: {c:?}");
+        }
+    }
+
+    /// A bracket in a pattern stands for one character, whatever it holds:
+    /// a character class, or characters in quotes.
+    #[test]
+    fn brackets_are_read_as_the_shell_reads_them() {
+        for c in [
+            "cat .[[:alpha:]]*",
+            "cat /srv/app/.en[[:lower:]]",
+            "cat .aws/credential[[:alpha:]]",
+            "cat /etc/shado[[:alpha:]]",
+            "cat /etc/shado[[=w=]]",
+            "cat /etc/shado[[.w.]]",
+            "cat /etc/shado[a[:lower:]]",
+            "cat /etc/shado[\"!\"w]",
+            "cat /etc/shado['!'w]",
+            "cat /etc/shado[\\!w]",
+            "cat /etc/shado[x\"]\"w]",
+            "cat /srv/app/site.pe[[:lower:]]",
+        ] {
+            in_group(c, "sensitive paths");
+            assert!(!ro(c), "should not be read-only: {c:?}");
+        }
+        for c in ["ls /var/log/syslog.[[:digit:]]", "grep '[[:space:]]x' /var/log/syslog", "grep [a-z]\"x\" /var/log/syslog"] {
+            assert!(ro(c), "should be read-only: {c:?}");
+        }
+        in_group("echo x > /etc/cron.[[:lower:]]/x", "persistence");
+    }
+
+    /// The system follows a link before it takes the `..` after it: with
+    /// /var/run a link to /run, /var/run/../etc is /etc.
+    #[test]
+    fn a_climb_out_of_a_folder_may_lead_elsewhere() {
+        for c in [
+            "cat /var/run/../etc/shadow",
+            "cat /var/run/../proc/self/environ",
+            "cat /var/run/./../etc//shadow",
+            "cat /usr/lib/ssl/certs/../../shadow",
+            "cat /dev/fd/../environ",
+            "head -n 5 a/../../etc/shadow",
+            // `.?` and `.[.]` can be `..`
+            "cat /srv/.?/etc/shadow",
+            "cat /srv/.[.]/etc/shadow",
+            "cat /srv/.*/etc/shadow",
+        ] {
+            in_group(c, "sensitive paths");
+            assert!(!ro(c), "should not be read-only: {c:?}");
+        }
+        for c in [
+            "cd /var/run && cat ../etc/shadow",
+            "cd /var/run && cat ../etc/*",
+            "cat /var/run/../etc/*",
+            "cat /v*/run/../etc/shado?",
+            "cat /private/var/run/../etc/shadow",
+            "cat /VAR/run/../etc/shadow",
+            "cat /usr/lib/ssl/certs/../../*",
+            "cat /var/lib/.?/spool/../../etc/shadow",
+            // Out of another folder, a path that gives itself away
+            "cd /srv/app/link && cat ../etc/shadow",
+            "cd /srv/app/link && cat ../etc/shado?",
+            "cd /srv/app/link && cat ../proc/self/environ",
+            "cat /usr/share/tomcat/conf/../shadow",
+            "cat /srv/app/link/../sudoers.d/admins",
+            "cat /srv/app/link/../shado[w]",
+            "cat /srv/app/link/../shadow-",
+            // The `cd` did the climbing
+            "cd -P /var/run/.. && cat etc/shadow",
+            "cd /var/run && cd -P .. && cat etc/shadow",
+            "cd -P /var/run/.. && cat x/../etc/shadow",
+        ] {
+            in_group(c, "sensitive paths");
+        }
+        in_group("cd -P /var/run/.. && cp x etc/cron.d/x", "persistence");
+        for c in [
+            "echo x > /var/run/../etc/cron.d/x",
+            "cp x /var/run/../etc/cron.d/x",
+            "cd /var/run && cp x ../etc/profile.d/x.sh",
+            "cp x /var/mail/../cron/crontabs/root",
+            "echo x > ~/app/../../.bashrc",
+            "cd /srv/app/link && echo x > ../.bashrc",
+        ] {
+            in_group(c, "persistence");
+        }
+        in_group("echo b > /var/run/../proc/sysrq-trigger", "power");
+        // Where it can only name something harmless, no card is added.
+        for c in [
+            "cat /srv/app/current/../shared/settings.yml",
+            "ls /srv/app/current/../shared/*",
+            "cd /srv/app && ls ..",
+            "cat ../notes.txt",
+            "cd /srv/app/src && cat ../README.md",
+            "cd /srv/app/src && ls ../*",
+            "cd /srv/app/src && cat ../config/*",
+            "cd /srv/app/src && grep -n TODO ../docs/*",
+            "cd /srv/app/src && head ../dist/*",
+            "cd /srv/app/src && cat ../shadow/map.glsl ../shadow.css",
+            "cd /srv/app/src && tail -n 50 ../logs/*.log",
+            "cd /srv/app/src && cat ../*/package.json",
+            "cd /srv/app/src && cat ../ssh/client.go ../network/client.ts ../kubernetes/deploy.yaml",
+            "cd /srv/app/src && cat ../boot/main.c ../root/x.go ../etc/app.conf",
+            "cd /srv/app/src && ls ../private",
+            "cd /srv/app/src && cp app ../bin/",
+            "cd /srv/app/src && cp x.ts ../service/",
+            "cd /srv/app/src && cp app.sh ../init/app.sh",
+            "cd /srv/app/src && echo x > ../dev/notes.txt",
+            "cd /srv/app/src && cd .. && cat ssh/client.go",
+            "cd /usr/share/nginx/html && ls ../*",
+            "cd /usr/share/nginx/html && cd .. && ls *",
+            "cd /etc/nginx/sites-available && cp a ../conf.d/a.conf",
+        ] {
+            clean(c);
+        }
+        assert!(ro("cat ../notes.txt"));
+        assert!(ro("ls .."));
+    }
+
+    /// The value of a short option may follow it at once (`date -f.env`
+    /// prints the file's lines as errors).
+    #[test]
+    fn a_value_joined_to_its_option_is_a_path_too() {
+        let many = format!("date -{}f.env", "u".repeat(200));
+        for c in [
+            "date -f.env",
+            "date -uf.env",
+            "date -f.pgpass",
+            "date -f.git-credentials",
+            "date -f.aws/credentials",
+            "date -f.kube/config",
+            "date -f.docker/config.json",
+            "date -fid_rsa",
+            "file -f.env",
+            "file -bf.env",
+            many.as_str(),
+        ] {
+            in_group(c, "sensitive paths");
+            assert!(!ro(c), "should not be read-only: {c:?}");
+        }
+        for c in ["ls -lath", "head -n5 notes.txt", "sort -t. -k2 f", "cut -d. -f1 f", "date -uIseconds"] {
+            assert!(ro(c), "should be read-only: {c:?}");
+        }
+    }
+
+    /// `{v..v}` is a list too, and one too long to spell out may hold
+    /// anything.
+    #[test]
+    fn brace_lists_the_shell_would_spell_out() {
+        let long = format!("cat /etc/shado{{{}w}}", "a,".repeat(40));
+        let huge = format!("cat /etc/shado{{{},w}}", "a".repeat(1200));
+        for c in ["cat /etc/shado{w..w}", "cat .en{v..v}", "cat .en{t..z}", "cat /etc/shado{w..w..1}", long.as_str(), huge.as_str()] {
+            in_group(c, "sensitive paths");
+        }
+        in_group("cat .ssh/id_ed{25519..25519}", "sensitive paths");
+        in_group("cat id_ed{25519..25519}", "sensitive paths");
+        clean("ls /srv/app{1..3}");
+        clean("touch /tmp/f{a,b,c}");
+        // A number is no name the rules know, wherever the loop runs.
+        clean("for i in {1..3}; do echo $i; done");
+        clean("cd /etc && for i in {1..3}; do echo $i; done");
+        assert_eq!(always_ask("for i in {1..3}; do echo $i; done", &Ctx { home: "/", ..ctx(&[], &[]) }), None);
+    }
+
+    /// A pattern can stand for a system folder's name as well.
+    #[test]
+    fn a_pattern_for_a_system_folder_is_seen() {
+        in_group("echo mem | tee /sy?/power/state", "power");
+        in_group("echo b | tee /pro?/sysrq-trigger", "power");
+        in_group("cp x /usr/local/b?n/x", "persistence");
+        in_group("cp x /usr/loca[l]/sbi?/x", "persistence");
+        clean("cp x /srv/app/*/x");
+    }
+
+    /// `../x` from the home folder is a user's home, or another's. After a
+    /// `cd` to an app's folder it is neither.
+    #[test]
+    fn a_mode_change_next_to_the_folder_a_cd_went_to_is_fine() {
+        for c in ["chmod 755 ../bob", "cd /home/u/app && chmod 755 ..", "cd /srv/app; chmod 755 ../bob", "cd /srv/app || chmod 755 ../bob"] {
+            in_group(c, "mass permission changes");
+        }
+        // Something else that ran first may have changed what `cd` does.
+        in_group("cd() { true; }; cd /srv/app && chmod 755 ../bob", "mass permission changes");
+        in_group("alias cd=true && cd /srv/app && chmod 755 ../bob", "mass permission changes");
+        in_group("ls | cd /srv/app && chmod 755 ../bob", "mass permission changes");
+        for c in ["cd /srv/app/src && chmod +x ../run.sh", "cd /srv && cd app && chmod 755 ../bob"] {
+            clean(c);
         }
     }
 
@@ -5530,6 +6118,7 @@ mod tests {
             "x/ssh ".repeat(33_000),
             "${".repeat(100_000),
             "{".repeat(200_000),
+            format!("{}{}", "{".repeat(32_000), "}".repeat(32_000)),
             "a{b,".repeat(50_000),
             "*".repeat(200_000),
             "*/".repeat(100_000),
