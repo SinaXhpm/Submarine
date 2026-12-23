@@ -26,7 +26,9 @@ Its tests are left out.
    differences: the hash covers the certificate as it came over the wire (the PR hashes the parsed one written
    out again), and an RSASSA-PSS certificate gets a binding too, with SHA-256, which is what Windows takes
    whatever hash the certificate names (asked of Windows 11's own TLS for each kind of certificate).
-   The RPC over HTTP part (`src/rpch.rs`), which Submarine doesn't use, sends none.
+   The RPC over HTTP part (`src/rpch.rs`), which Submarine doesn't use, sends none. The login inside the
+   tunnel (`SSPI_NTLM`, `extended_auth_sspi_ntlm` in `src/lib.rs`) carries it as well, as FreeRDP's does: it is
+   the gateway that picks that one, so whoever answers for it could have done without the binding.
 6. `src/http_auth.rs`, `from_challenges`: NTLM's own scheme is taken when the gateway offers it, before
    Negotiate. The login is NTLM either way (change 2), and a gateway may offer both and read only NTLM's own
    messages (rdpgw does). Negotiate, where it's the only one, has NTLM alone in its package list: with
@@ -53,5 +55,16 @@ Its tests are left out.
     failed for no reason the user could see.
 14. `src/lib.rs`, `GwClient::close_code`: the code the gateway closed the channel with, so the app can say why a
     session ended. Upstream only logs it.
+15. `src/packet_io.rs`, `authenticated_rdg_request`: no login with HTTP Basic, which is the password itself.
+    Upstream sends it whenever the gateway, or whoever answers for it, offers nothing else, also in the middle of
+    an NTLM login. It is an error now (`ONLY_BASIC` in `src/lib.rs`). A proxy's own login (CONNECT) and the RPC
+    over HTTP part, neither of which Submarine uses, are as they were.
+16. `src/packet_io.rs`, `connect_tcp`: TCP keepalive, as the app's direct connections have it, for a line that
+    went silent.
+17. `dial_gateway` in `src/lib.rs`: the connection to the gateway by itself, for the app's look at the
+    certificate, which goes through `HTTPS_PROXY` as the real connection does. `Error` is public for it.
+18. `src/packet_io.rs`, the proxy of the environment: `HTTPS_PROXY` set to nothing names none, `proxy:3128` is an
+    HTTP proxy (both ended every connection), and an `https://` proxy needs a certificate this computer trusts,
+    since it gets the login in the URL.
 
 Changes 5 and 11 go away when the pinned commit has them.

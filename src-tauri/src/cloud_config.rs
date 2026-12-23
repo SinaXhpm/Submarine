@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use tauri::Manager as _;
 
 use crate::cloud::{self, CloudState, CLOUD_API_BASE, CLOUD_API_ROOT};
+use crate::http_proxy;
 use tokio_rustls::rustls;
 
 pub const CONFIG_FILENAME: &str = "cloud_config.json";
@@ -51,7 +52,8 @@ pub struct ProxyConfig {
     #[serde(default)]
     pub mode: ProxyMode,
     /// For `manual`: `http://`, `https://`, `socks5://` or `socks5h://`, with
-    /// `user:password@` in front of the host when the proxy wants one.
+    /// `user:password@` in front of the host when the proxy wants one. The two
+    /// SOCKS ones are the same: the proxy looks the name up (http_proxy.rs).
     #[serde(default)]
     pub url: String,
 }
@@ -339,9 +341,11 @@ fn client_with(base: &str, proxy: &ProxyConfig, timeout: Duration, tls: Option<r
     if base_is_loopback(base) || proxy.mode == ProxyMode::Direct {
         builder = builder.no_proxy();
     } else if proxy.mode == ProxyMode::Manual {
-        let manual = reqwest::Proxy::all(&proxy.url).map_err(|e| format!("[CLOUD] INVALID_PROXY: {}", e))?;
+        let manual = http_proxy::by_name(&proxy.url).map_err(|e| format!("[CLOUD] INVALID_PROXY: {}", e))?;
         // Setting a proxy turns the system one off.
         builder = builder.proxy(manual);
+    } else {
+        builder = http_proxy::system(builder, base);
     }
     if let Some(tls) = tls {
         builder = builder.use_preconfigured_tls(tls);

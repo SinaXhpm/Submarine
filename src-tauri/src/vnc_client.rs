@@ -6,7 +6,7 @@
 //! tab say so; through an SSH server it's private up to that server.
 //!
 //! The protocol is vnc-rs's (RFC 6143): Tight (without JPEG, which is only
-//! sent when asked for), ZRLE, TRLE, CopyRect and Raw; the desktop's size from
+//! sent when asked for), ZRLE, CopyRect and Raw; the desktop's size from
 //! the server and, where it takes one, from here (ExtendedDesktopSize). Its
 //! logins are none and the VNC password; a server that only offers others
 //! (RealVNC's own, macOS's) is told apart in the error. This side keeps the
@@ -290,7 +290,8 @@ impl Options {
 
     /// The encodings to offer, in the order of preference: servers use the first
     /// they have. What is chosen goes first; the rest follow as they always did.
-    /// Tight is left out below full colour, which vnc-rs can't read it in.
+    /// Tight is left out below full colour, which vnc-rs can't read it in, and
+    /// TRLE always: vnc-rs can't read it as servers send it.
     fn encodings(&self) -> Vec<VncEncoding> {
         let full = self.colors == 32;
         let first = match self.encoding {
@@ -300,7 +301,7 @@ impl Options {
             Encoding::Raw => Some(VncEncoding::Raw),
         };
         let mut out: Vec<VncEncoding> = first.into_iter().collect();
-        for e in [VncEncoding::Tight, VncEncoding::Zrle, VncEncoding::Trle, VncEncoding::CopyRect, VncEncoding::Raw] {
+        for e in [VncEncoding::Tight, VncEncoding::Zrle, VncEncoding::CopyRect, VncEncoding::Raw] {
             if (full || e != VncEncoding::Tight) && !out.contains(&e) {
                 out.push(e);
             }
@@ -1253,7 +1254,7 @@ mod tests {
     fn untouched_options_ask_what_the_client_always_asked() {
         let o = Options::default();
         use VncEncoding::*;
-        assert_eq!(o.encodings(), [Tight, Zrle, Trle, CopyRect, Raw, DesktopSizePseudo, ExtendedDesktopSizePseudo, LastRectPseudo]);
+        assert_eq!(o.encodings(), [Tight, Zrle, CopyRect, Raw, DesktopSizePseudo, ExtendedDesktopSizePseudo, LastRectPseudo]);
         assert_eq!(Vec::<u8>::from(o.pixel_format().unwrap()), Vec::<u8>::from(PixelFormat::rgba()));
         assert_eq!(o.gap(), Duration::ZERO, "no limit: asked as often as the tick comes");
         assert_eq!(o.describe(), None, "nothing to say about the standard ones");
@@ -1275,7 +1276,7 @@ mod tests {
             for colors in [32, 16, 8] {
                 let list = order(encoding, colors);
                 // Raw (which the protocol requires), CopyRect and the size messages are always there, each once.
-                for e in [Raw, CopyRect, DesktopSizePseudo, ExtendedDesktopSizePseudo, LastRectPseudo, Zrle, Trle] {
+                for e in [Raw, CopyRect, DesktopSizePseudo, ExtendedDesktopSizePseudo, LastRectPseudo, Zrle] {
                     assert_eq!(list.iter().filter(|x| **x == e).count(), 1, "{e:?} in {encoding:?} at {colors} bits");
                 }
                 assert_eq!(list.contains(&Tight), colors == 32, "{encoding:?} at {colors} bits");

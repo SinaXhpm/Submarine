@@ -425,7 +425,7 @@ where
 
     let screen_width = stream.read_u16().await?;
     let screen_height = stream.read_u16().await?;
-    crate::limits::dimensions(screen_width, screen_height)?;
+    crate::limits::screen(screen_width, screen_height)?;
     let mut send_our_pf = false;
 
     output_func(VncEvent::SetResolution(
@@ -580,7 +580,7 @@ where
                             updates.push(crate::DesktopUpdate::read(stream, rect.rect).await?)?;
                         }
                         VncEncoding::DesktopSizePseudo => {
-                            crate::limits::dimensions(rect.rect.width, rect.rect.height)?;
+                            crate::limits::screen(rect.rect.width, rect.rect.height)?;
                             if rect.rect.x != 0 || rect.rect.y != 0 {
                                 return Err(VncError::InvalidImageData);
                             }
@@ -617,8 +617,12 @@ where
     }
 }
 
+/// (Submarine) The two directions run at once. In one loop, as upstream has
+/// them, nothing was read while a message went out: a long paste to a server
+/// that reads nothing while it sends its picture (x11vnc) left each end
+/// waiting for the other, until the server gave up.
 async fn async_connection_process_loop<S>(
-    mut stream: S,
+    stream: S,
     mut input_ch: Receiver<ClientMsg>,
     conn_ch: Sender<std::io::Result<Vec<u8>>>,
     mut stop_ch: oneshot::Receiver<()>,
@@ -626,40 +630,34 @@ async fn async_connection_process_loop<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let mut buffer = [0; 65535];
-    let mut pending = 0;
-
-    loop {
-        tokio::select! {
-            _ = &mut stop_ch => break,
-            _ = conn_ch.closed() => break,
-            permit = conn_ch.reserve(), if pending > 0 => {
-                match permit {
-                    Ok(permit) => {
-                        permit.send(Ok(buffer[..pending].to_vec()));
-                        pending = 0;
+    let (mut from_server, mut to_server) = tokio::io::split(stream);
+    let receive = async {
+        let mut buffer = [0; 65535];
+        loop {
+            match from_server.read(&mut buffer).await {
+                Ok(0) | Err(_) => break,
+                Ok(length) => {
+                    if conn_ch.send(Ok(buffer[..length].to_vec())).await.is_err() {
+                        break;
                     }
-                    Err(_) => break,
-                }
-            }
-            result = stream.read(&mut buffer), if pending == 0 => {
-                match result {
-                    Ok(0) | Err(_) => break,
-                    Ok(length) => pending = length,
-                }
-            }
-            message = input_ch.recv() => {
-                let Some(message) = message else { break; };
-                tokio::select! {
-                    biased;
-                    _ = &mut stop_ch => break,
-                    result = message.write(&mut stream) => result?,
                 }
             }
         }
-    }
+    };
+    let send = async {
+        while let Some(message) = input_ch.recv().await {
+            message.write(&mut to_server).await?;
+        }
+        Ok(())
+    };
     // Dropping the bridge signals EOF without blocking shutdown on a full queue.
-    Ok(())
+    tokio::select! {
+        biased; // told to stop, it sends nothing more
+        _ = &mut stop_ch => Ok(()),
+        _ = conn_ch.closed() => Ok(()),
+        _ = receive => Ok(()),
+        sent = send => sent,
+    }
 }
 
 #[cfg(test)]

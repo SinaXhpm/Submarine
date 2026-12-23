@@ -251,6 +251,65 @@ async fn shutdown_interrupts_a_blocked_socket_write() {
     assert_eq!(server.read(&mut [0]).await.unwrap(), 0);
 }
 
+// (Submarine) x11vnc is one: it reads nothing until its picture is out.
+#[tokio::test]
+async fn a_long_paste_reaches_a_server_that_is_sending() {
+    let (client, mut server) = duplex(1024);
+    let (input, input_rx) = channel(INPUT_CHANNEL_SIZE);
+    let (bridge, mut packets) = channel(NETWORK_CHANNEL_SIZE);
+    let (_stop, stopped) = oneshot::channel();
+    let text = "x".repeat(300_000);
+    input
+        .send(ClientMsg::ClientCutText(text.clone()))
+        .await
+        .unwrap();
+    let task = tokio::spawn(async_connection_process_loop(
+        client, input_rx, bridge, stopped,
+    ));
+    let screen = tokio::spawn(async move {
+        let mut got = 0;
+        while got < 300_000 {
+            got += packets.recv().await.unwrap().unwrap().len();
+        }
+        packets
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        server.write_all(&vec![1; 300_000]).await.unwrap();
+        let mut paste = vec![0; 8 + text.len()];
+        server.read_exact(&mut paste).await.unwrap();
+        assert_eq!(paste[8..], *text.as_bytes());
+    })
+    .await
+    .expect("both get through");
+    screen.await.unwrap();
+    task.await.unwrap().unwrap();
+}
+
+// (Submarine) As upstream has it, one 4K screen was the most.
+#[tokio::test]
+async fn a_large_screen_is_shown_and_a_larger_one_says_why_not() {
+    for (width, height) in [(5120, 2880), (7680, 2160), (5120, 3200), (7680, 4320), (8193, 1)] {
+        let (mut client, mut server) = duplex(256);
+        server.write_u16(width).await.unwrap();
+        server.write_u16(height).await.unwrap();
+        server
+            .write_all(&Vec::<u8>::from(PixelFormat::rgba()))
+            .await
+            .unwrap();
+        server.write_u32(0).await.unwrap();
+        let read = read_server_init(&mut client, &mut Some(PixelFormat::rgba()), &|_| async {
+            Ok(())
+        })
+        .await;
+        if u32::from(width) * u32::from(height) <= 4096 * 4096 && width <= 8192 {
+            assert_eq!(read.unwrap().1, (width, height));
+        } else {
+            let said = read.unwrap_err().to_string();
+            assert!(said.contains(&format!("too large to show: {width}×{height}")), "{said}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn decoder_exit_releases_an_idle_socket() {
     let (client, mut server) = duplex(1);

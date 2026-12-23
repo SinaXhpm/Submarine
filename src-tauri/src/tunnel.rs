@@ -393,6 +393,19 @@ async fn bind_with_retry(addr: &str) -> std::io::Result<TcpListener> {
     Err(last.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::AddrInUse, "bind retries exhausted")))
 }
 
+/// Where the server is to listen for a remote forward: "addr:port", or a port
+/// alone for all its interfaces, subject to its `GatewayPorts` setting.
+fn parse_server_listen(typed: &str) -> Result<(String, u32), String> {
+    let (addr, port) = typed.trim().rsplit_once(':').unwrap_or(("0.0.0.0", typed.trim()));
+    let port = port.parse::<u16>().map_err(|e| format!("Invalid server port: {}", e))?;
+    // The server would pick a port of its own, which nothing here would
+    // know: its connections were turned away as unknown.
+    if port == 0 {
+        return Err("Give the port the server should listen on: 0 isn't one.".into());
+    }
+    Ok((addr.to_string(), u32::from(port)))
+}
+
 pub async fn start_tunnel(
     app: AppHandle,
     session_id: String,
@@ -404,19 +417,7 @@ pub async fn start_tunnel(
     let id = next_tunnel_id();
 
     // Pre-parse a server-side bind for R so we fail fast on bad input.
-    let r_bind: Option<(String, u32)> = if spec.kind == "R" {
-        let s = spec.local.trim();
-        let (addr, port) = if let Some((a, p)) = s.rsplit_once(':') {
-            (a.to_string(), p.parse::<u32>().map_err(|e| format!("Invalid server port: {}", e))?)
-        } else {
-            // Bare port on the server defaults to listening on all interfaces,
-            // subject to the server's `GatewayPorts` setting.
-            ("0.0.0.0".to_string(), s.parse::<u32>().map_err(|e| format!("Invalid server port: {}", e))?)
-        };
-        Some((addr, port))
-    } else {
-        None
-    };
+    let r_bind = if spec.kind == "R" { Some(parse_server_listen(&spec.local)?) } else { None };
 
     let (kind, listen_addr_str, target_str): (String, String, String) = match spec.kind.as_str() {
         "D" => {
@@ -486,6 +487,10 @@ pub async fn start_tunnel(
 
     let listener_for_task = local_listener;
     let _ = listen_for_task; // listener already bound; addr unused inside task
+    // Held until the tunnel is in the map: a forwarder that ends at once (the
+    // server refuses it) removes its entry then, and not before it is there,
+    // which left a dead tunnel in the list.
+    let mut tunnels = tunnels_map.lock().await;
     let join = tauri::async_runtime::spawn(async move {
         let result = match kind_for_task.as_str() {
             "dynamic" => {
@@ -516,7 +521,8 @@ pub async fn start_tunnel(
                 run_remote_forward(
                     app_for_task.clone(),
                     handle,
-                    addr,
+                    // A server takes an IPv6 address without its brackets.
+                    crate::dial::bare_host(&addr).to_string(),
                     port,
                     target_for_task.clone(),
                     Arc::clone(&status_for_task),
@@ -536,7 +542,7 @@ pub async fn start_tunnel(
         tunnels_map_for_task.lock().await.remove(&id_for_task);
     });
 
-    tunnels_map.lock().await.insert(
+    tunnels.insert(
         id.clone(),
         ActiveTunnel {
             status: Arc::clone(&status_arc),
@@ -545,6 +551,7 @@ pub async fn start_tunnel(
             spec,
         },
     );
+    drop(tunnels);
 
     Ok(id)
 }
@@ -870,6 +877,12 @@ impl Drop for DrainedChannelStream {
     }
 }
 
+/// What a connection carries at a time, each way. With tokio's own 8 KiB a
+/// transfer goes out in small SSH packets: 16 KiB moved a third more up and a
+/// fifth more down in a release build, and bigger ones no more than that. Every
+/// open connection holds two.
+const COPY_BUFFER: usize = 16 * 1024;
+
 /// Bidirectional copy that closes the connection after `IDLE_TIMEOUT` of no
 /// traffic in either direction, freeing its permit. Drop-in for the old bare
 /// `tokio::io::copy_bidirectional` at every bridge site — the only behavioural
@@ -894,7 +907,7 @@ where
     let last = Arc::new(AtomicU64::new(0));
     let mut ta = ActivityTracked { inner: a, last: Arc::clone(&last), base };
     let mut tb = ActivityTracked { inner: b, last: Arc::clone(&last), base };
-    let copy = tokio::io::copy_bidirectional(&mut ta, &mut tb);
+    let copy = tokio::io::copy_bidirectional_with_sizes(&mut ta, &mut tb, COPY_BUFFER, COPY_BUFFER);
     tokio::pin!(copy);
     // Poll the idle window at a quarter of its length so the reap lands within
     // ~idle of the last byte without spinning. Floor the tick so a tiny test
@@ -946,7 +959,7 @@ where
 {
     let overflow = Arc::clone(&channel.overflow);
     tokio::select! {
-        _ = tokio::io::copy_bidirectional(local, channel) => {}
+        _ = tokio::io::copy_bidirectional_with_sizes(local, channel, COPY_BUFFER, COPY_BUFFER) => {}
         _ = overflow.notified() => {}
     }
 }
@@ -1369,13 +1382,16 @@ pub(crate) const CHANNEL_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 /// caller noticeably longer. Falls back to the original error on the
 /// second failure. Every open is bounded by CHANNEL_OPEN_TIMEOUT — see there
 /// for why an unbounded open is the root of the silent-tunnel-death bug.
-async fn open_channel_with_retry(
-    handle: &RwLock<russh::client::Handle<ClientHandler>>,
+/// `target_host` may be an IPv6 address in brackets, as a target is typed and
+/// shown: the server gets it without them, or it would look up a name.
+async fn open_channel_with_retry<H: russh::client::Handler>(
+    handle: &RwLock<russh::client::Handle<H>>,
     target_host: &str,
     target_port: u32,
     peer_ip: &str,
     peer_port: u32,
 ) -> Result<russh::Channel<russh::client::Msg>, String> {
+    let target_host = crate::dial::bare_host(target_host);
     let first = {
         let h = handle.read().await;
         tokio::time::timeout(
@@ -2035,11 +2051,14 @@ async fn handle_socks5(
 #[cfg(test)]
 mod tunnel_tests {
     use super::{bind_with_retry, drained_stream, drained_stream_with_cap, pump_bidirectional_with_idle, pump_channel};
+    use super::{open_channel_with_retry, parse_server_listen, parse_target};
     use super::{clean_name, rule_removed, rule_renamed, rule_started, rule_stopped, TunnelSpec};
     use crate::ssh_test_server::{connect, TestServer};
     use std::sync::atomic::Ordering;
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::RwLock;
 
     fn spec(kind: &str, local: &str, remote: &str) -> TunnelSpec {
         serde_json::from_value(serde_json::json!({ "type": kind, "local": local, "remote": remote })).unwrap()
@@ -2133,6 +2152,36 @@ mod tunnel_tests {
         assert!(rule_removed(&mut rules, &spec("L", "8080", "db:5432")));
         assert_eq!(rules, vec![spec("D", "1080", "")]);
         assert!(!rule_removed(&mut rules, &spec("L", "8080", "db:5432")), "already gone");
+    }
+
+    #[test]
+    fn a_remote_forward_needs_a_port_the_server_can_listen_on() {
+        assert_eq!(parse_server_listen(" 8080 "), Ok(("0.0.0.0".into(), 8080)));
+        assert_eq!(parse_server_listen("127.0.0.1:65535"), Ok(("127.0.0.1".into(), 65535)));
+        assert_eq!(parse_server_listen("[::1]:8080"), Ok(("[::1]".into(), 8080)));
+        for bad in ["0", "127.0.0.1:0", "[::1]:0"] {
+            assert!(parse_server_listen(bad).unwrap_err().contains("0 isn't one"), "{bad}");
+        }
+        for bad in ["", "web", "127.0.0.1:", "127.0.0.1:65536", "-1"] {
+            assert!(parse_server_listen(bad).unwrap_err().starts_with("Invalid server port"), "{bad}");
+        }
+    }
+
+    // An IPv6 target is typed and shown in brackets. A server given them looks
+    // up a name, which there is none of.
+    #[tokio::test]
+    async fn the_server_is_asked_for_an_ipv6_target_without_its_brackets() {
+        let server = TestServer::default();
+        let asked_for = Arc::clone(&server.asked_for);
+        let session = connect(server, |_| {}, crate::build_ssh_client_config())
+            .await
+            .expect("in-process SSH connection");
+        let session = RwLock::new(session);
+        for target in ["[fd00::7]:443", "10.0.0.7:80", "db.internal:5432"] {
+            let (host, port) = parse_target(target).unwrap();
+            open_channel_with_retry(&session, &host, port.into(), "127.0.0.1", 0).await.unwrap();
+        }
+        assert_eq!(*asked_for.lock().unwrap(), ["fd00::7 443", "10.0.0.7 80", "db.internal 5432"]);
     }
 
     /// Round-trip a few bytes on a NEW channel of `session` — only possible

@@ -243,9 +243,17 @@ const ActCard = ({ call, live, canAlways, onDecide, onStop, onUndo, undone, serv
   const label = isCommand ? "Command" : LABELS[call.tool] ?? (isDelete ? "Delete file" : call.tool);
   const red = !!call.red && (waiting || mode === "again");
   const border = red ? "border-rose-500/50" : waiting ? "border-amber-500/40" : "border-white/10";
-  const output = stripAnsi(call.out + (call.err ? (call.out && !call.out.endsWith("\n") ? "\n" : "") + call.err : ""));
-  const lines = output.split("\n");
-  const shown = full ? output : lines.slice(0, 20).join("\n");
+  // Up to LIVE_CAP of text: worked out again only when it changed, not each
+  // time the card draws (twice a second while it runs).
+  const output = useMemo(
+    () => stripAnsi(call.out + (call.err ? (call.out && !call.out.endsWith("\n") ? "\n" : "") + call.err : "")),
+    [call.out, call.err],
+  );
+  const { outputLines, head } = useMemo(() => {
+    const lines = output.split("\n");
+    return { outputLines: lines.length, head: lines.slice(0, 20).join("\n") };
+  }, [output]);
+  const shown = full ? output : head;
   const state = r?.state;
   const stateText = !r ? null : state === "done" ? null : state === "denied" ? "denied" : state === "refused" ? "refused" : state === "skipped" ? "skipped" : state === "stopped" ? "stopped" : state === "interrupted" ? "interrupted" : "failed";
 
@@ -397,9 +405,9 @@ const ActCard = ({ call, live, canAlways, onDecide, onStop, onUndo, undone, serv
               <div className="relative">
                 <pre className="max-h-80 overflow-auto rounded-lg bg-black/30 border border-white/5 px-2 py-1.5 font-mono text-[11.5px] text-zinc-300 whitespace-pre-wrap break-all" dir="ltr">{shown}</pre>
                 <div className="flex items-center gap-2 mt-1">
-                  {lines.length > 20 && (
+                  {outputLines > 20 && (
                     <button type="button" onClick={() => setFull((f) => !f)} className="min-h-10 sm:min-h-0 text-[11px] text-zinc-500 hover:text-zinc-300">
-                      {full ? "Show less" : `Show all ${lines.length} lines`}
+                      {full ? "Show less" : `Show all ${outputLines} lines`}
                     </button>
                   )}
                   <button type="button" onClick={() => void copyText(output).catch(() => {})} className="ml-auto min-h-10 sm:min-h-0 text-[11px] text-zinc-500 hover:text-zinc-300 flex items-center gap-1">

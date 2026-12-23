@@ -202,6 +202,18 @@ impl Pool {
         }
     }
 
+    /// A connection was lost without a goodbye. What took it (another network,
+    /// say) has most likely taken the spare ones too, and each would be waited
+    /// for in turn: they go as well, so that the next one is new.
+    fn drop_spares(&self) {
+        let spare = std::mem::take(&mut *self.spare.lock().unwrap_or_else(|e| e.into_inner()));
+        let n = spare.len();
+        drop(spare);
+        if n > 0 {
+            self.count.down(n);
+        }
+    }
+
     /// A connection: a spare one (checked when it has sat a while), else a
     /// new one if the server allows another. `Ok(None)`: it doesn't.
     async fn take(self: &Arc<Self>) -> Result<Option<Pooled>, ftp::Error> {
@@ -209,10 +221,11 @@ impl Pool {
             let spare = self.spare.lock().unwrap_or_else(|e| e.into_inner()).pop();
             let Some((c, since)) = spare else { break };
             let mut p = Pooled { c: Some(c), pool: Arc::clone(self) };
-            if since.elapsed() > SPARE_FOR {
+            if since.elapsed() > SPARE_FOR || p.has_ended() {
                 continue;
             }
             if since.elapsed() > CHECK_AFTER && p.noop().await.is_err() {
+                self.drop_spares();
                 continue;
             }
             return Ok(Some(p));
@@ -276,8 +289,18 @@ fn to_status(e: &ftp::Error) -> StatusReply {
             };
             status(code, &format!("The FTP server said: {}", r.said()))
         }
-        ftp::Error::Broken(m) | ftp::Error::Local(m) => failure(m.clone()),
+        // No answer at all, which says nothing about what was asked.
+        ftp::Error::Broken(m) => status(StatusCode::ConnectionLost, m),
+        ftp::Error::Local(m) => failure(m.clone()),
     }
+}
+
+/// Whether a refused MLST means that nothing is at the path: in the usual words,
+/// or in those of ProFTPD ("'/x' cannot be listed") and of Pure-FTPd ("Can't
+/// check for file existence"), both of which say it for any file that is missing.
+fn nothing_there(e: &StatusReply) -> bool {
+    let said = e.error_message.as_deref().unwrap_or_default();
+    e.status_code == StatusCode::NoSuchFile || said.ends_with("' cannot be listed") || said.ends_with("Can't check for file existence")
 }
 
 fn status(code: StatusCode, msg: &str) -> StatusReply {
@@ -533,7 +556,7 @@ macro_rules! again_if_broken {
         };
         let r = match first {
             Err(e) if e.is_broken() => {
-                $s.main = None;
+                $s.lost_it();
                 let $c = $s.ctl().await?;
                 $e.await
             }
@@ -557,26 +580,36 @@ macro_rules! once {
 impl FtpSftp {
     /// The handler's connection, checked when it has been idle a while.
     async fn ctl(&mut self) -> Result<&mut Control, StatusReply> {
-        let fresh = match self.main.as_mut() {
-            Some(m) if m.idle_for() <= CHECK_AFTER => true,
-            Some(m) => m.noop().await.is_ok(),
-            None => false,
-        };
-        if !fresh {
+        // A server that was restarted closed them all, and whatever was asked
+        // next failed on each in turn. A mirror never sent that file.
+        if self.main.as_mut().is_some_and(|m| m.has_ended()) {
             self.main = None;
+        }
+        if let Some(m) = self.main.as_mut().filter(|m| m.idle_for() > CHECK_AFTER) {
+            if m.noop().await.is_err() {
+                self.lost_it();
+            }
+        }
+        if self.main.is_none() {
             match self.pool.take().await {
                 Ok(Some(c)) => self.main = Some(c),
-                Ok(None) => return Err(failure(BUSY)),
+                Ok(None) => return Err(status(StatusCode::NoConnection, BUSY)),
                 Err(e) => return Err(to_status(&e)),
             }
         }
         Ok(&mut **self.main.as_mut().expect("just set"))
     }
 
+    /// The handler's connection turned out to be gone.
+    fn lost_it(&mut self) {
+        self.main = None;
+        self.pool.drop_spares();
+    }
+
     fn settle<T>(&mut self, r: Result<T, ftp::Error>) -> Result<T, StatusReply> {
         r.map_err(|e| {
             if e.is_broken() {
-                self.main = None;
+                self.lost_it();
             }
             to_status(&e)
         })
@@ -589,7 +622,7 @@ impl FtpSftp {
     async fn transfer_conn(&mut self) -> Result<Pooled, StatusReply> {
         match self.pool.take().await {
             Ok(Some(c)) => Ok(c),
-            Ok(None) => self.main.take().ok_or_else(|| failure(BUSY)),
+            Ok(None) => self.main.take().ok_or_else(|| status(StatusCode::NoConnection, BUSY)),
             Err(e) => self.main.take().ok_or_else(|| to_status(&e)),
         }
     }
@@ -640,15 +673,41 @@ impl FtpSftp {
             return Ok(e);
         }
         if self.features.mlst {
-            if let Some(e) = again_if_broken!(self, c => c.mlst(path))? {
-                return Ok(e);
+            match again_if_broken!(self, c => c.mlst(path)) {
+                Ok(Some(e)) => return Ok(e),
+                Ok(None) => {}
+                Err(e) if nothing_there(&e) => return Err(status(StatusCode::NoSuchFile, "No such file")),
+                Err(e) if self.main.is_none() || e.status_code == StatusCode::PermissionDenied => return Err(e),
+                // A no in words unknown here (a server in another language):
+                // the folder's listing tells.
+                Err(_) => {}
             }
         }
         // From its folder's listing: what it gave, which a full cache doesn't
         // keep (the last of a name, as the cache would).
         let (dir, name) = split(path);
-        if let Ok(entries) = self.list(&dir).await {
-            return entries.into_iter().rfind(|e| e.name == name).ok_or_else(|| status(StatusCode::NoSuchFile, "No such file"));
+        let listed = self.list(&dir).await;
+        if let (Err(e), None) = (&listed, &self.main) {
+            // The connection is gone, and with it the way to find out.
+            return Err(e.clone());
+        }
+        if let Ok(entries) = listed {
+            if let Some(e) = entries.iter().rfind(|e| e.name == name) {
+                return Ok(e.clone());
+            }
+            // The same name but for upper and lower case: on a server whose disk
+            // ignores that (IIS) it is the same file, and an upload that took it
+            // for a new one wrote over it without asking, and a cancel then
+            // deleted it. Only the server knows.
+            let same = |e: &&Entry| e.name.to_lowercase() == name.to_lowercase();
+            if let Some(e) = entries.iter().rfind(same).cloned() {
+                let there = (e.kind != Kind::File && again_if_broken!(self, c => c.is_dir(path))?)
+                    || (e.kind != Kind::Dir && again_if_broken!(self, c => c.size(path))?.is_some());
+                if there {
+                    return Ok(Entry { name, ..e });
+                }
+            }
+            return Err(status(StatusCode::NoSuchFile, "No such file"));
         }
         // The folder can't be listed: ask about the path itself.
         if again_if_broken!(self, c => c.is_dir(path))? {
@@ -660,13 +719,38 @@ impl FtpSftp {
         }
     }
 
+    /// What is at `path`, None when nothing is. Not having found out (the
+    /// connection gone, all of them busy) is an error, not a None: a file taken
+    /// for missing would be written over.
+    async fn at(&mut self, path: &str) -> Result<Option<Entry>, StatusReply> {
+        match self.entry(path).await {
+            Ok(e) => Ok(Some(e)),
+            Err(e) if e.status_code == StatusCode::NoSuchFile => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether giving `from` the name `to` would replace something.
+    async fn taken(&mut self, from: &str, to: &str) -> Result<bool, StatusReply> {
+        if from.to_lowercase() == to.to_lowercase() {
+            // Only upper and lower case change. A disk that ignores those (IIS)
+            // answers for the new name with the file itself; the listing has
+            // the new name, just as it is written, only when another file has it.
+            let (dir, name) = split(to);
+            if let Ok(entries) = self.list(&dir).await {
+                return Ok(entries.iter().any(|e| e.name == name));
+            }
+        }
+        Ok(self.at(to).await?.is_some())
+    }
+
     async fn attrs(&mut self, path: &str, follow: bool) -> Result<FileAttributes, StatusReply> {
         let mut e = self.entry(path).await?;
         // A file asked about by itself: its exact time (MDTM, UTC) where the
         // listing's is to the minute and in the server's own time zone. A
         // folder listing doesn't ask (one command a file); the mirror does,
-        // per file it compares.
-        if !e.exact && e.kind == Kind::File && self.features.mdtm {
+        // per file it compares. Or a time where the listing has none.
+        if (!e.exact || e.mtime.is_none()) && e.kind == Kind::File && self.features.mdtm {
             if let Some(t) = again_if_broken!(self, c => c.mdtm(path))? {
                 e.mtime = Some(t);
                 e.exact = true;
@@ -684,10 +768,18 @@ impl FtpSftp {
         if again_if_broken!(self, c => c.is_dir(path))? {
             return Ok(dir_attrs());
         }
-        match again_if_broken!(self, c => c.size(path))? {
-            Some(size) => Ok(attrs_of(&Entry { size: Some(size), kind: Kind::File, ..e })),
-            None => Err(status(StatusCode::NoSuchFile, "The link leads nowhere")),
+        let Some(size) = again_if_broken!(self, c => c.size(path))? else {
+            return Err(status(StatusCode::NoSuchFile, "The link leads nowhere"));
+        };
+        // The listing told about the link: its permissions let everyone do
+        // everything, and its time is when it was made. Asked about the path,
+        // the server gives the file's time.
+        if self.features.mdtm {
+            if let Some(t) = again_if_broken!(self, c => c.mdtm(path))? {
+                e.mtime = Some(t);
+            }
         }
+        Ok(attrs_of(&Entry { size: Some(size), kind: Kind::File, mode: None, ..e }))
     }
 
     fn handle_path(&self, handle: &str) -> Result<String, StatusReply> {
@@ -754,7 +846,7 @@ impl russh_sftp::server::Handler for FtpSftp {
             // and a server answers for itself when the name is a folder's.
             // Asking was a listing per file in an upload of many.
             let plain = !append && pflags.contains(OpenFlags::TRUNCATE) && !pflags.contains(OpenFlags::EXCLUDE);
-            let existing = if plain { None } else { self.entry(&path).await.ok() };
+            let existing = if plain { None } else { self.at(&path).await? };
             if pflags.contains(OpenFlags::EXCLUDE) && existing.is_some() {
                 return Err(failure("A file with that name is already there"));
             }
@@ -977,7 +1069,7 @@ impl russh_sftp::server::Handler for FtpSftp {
         // As SFTP's rename: never over something that is there (most FTP
         // servers would replace it), asked of the server, not the cache.
         self.changed(&to);
-        if self.entry(&to).await.is_ok() {
+        if self.taken(&from, &to).await? {
             return Err(failure("A file with that name is already there"));
         }
         // That look listed the folder, which put the old name back in.
@@ -1009,6 +1101,8 @@ pub struct Live {
     /// Which connect made it (a newer one replaces it).
     pub generation: u64,
     pub sftp: Arc<SftpSession>,
+    /// As in `SshState::targets`.
+    pub target: String,
     pub info: Info,
     /// The pool's limit (see `Pool::limit`).
     pub limit: Arc<AtomicUsize>,
@@ -1081,8 +1175,209 @@ pub async fn start(link: Link, first: Control, lost: Box<dyn Fn(String) + Send +
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::ftp_test_server::{FtpServer, MISSING};
+    use russh_sftp::client::error::Error as SftpError;
+    use tokio::io::AsyncWriteExt as _;
+
+    async fn link_to(server: &Arc<FtpServer>) -> Link {
+        Link {
+            dial: ftp::dial_direct("127.0.0.1", None),
+            port: server.serve().await,
+            security: Security::Plain,
+            tls: None,
+            cert: None,
+            ca_valid: false,
+            user: "u".into(),
+            password: Zeroizing::new("p".into()),
+        }
+    }
+
+    /// The app's file access to `server`, over real connections.
+    pub(crate) async fn access(server: &Arc<FtpServer>) -> SftpSession {
+        let link = link_to(server).await;
+        let first = link.connect().await.expect("logs in");
+        start(link, first, Box::new(|_| {})).await.expect("starts").0
+    }
+
+    fn is_missing<T>(r: Result<T, SftpError>) -> bool {
+        matches!(r, Err(SftpError::Status(s)) if s.status_code == StatusCode::NoSuchFile)
+    }
+
+    /// As an upload that must not replace anything.
+    async fn write_new(sftp: &SftpSession, path: &str, text: &str) -> Result<(), SftpError> {
+        let mut f = sftp.open_with_flags(path, OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::EXCLUDE).await?;
+        f.write_all(text.as_bytes()).await?;
+        f.shutdown().await?;
+        Ok(())
+    }
+
+    /// IIS on Windows: "report.txt" is "Report.txt". Taken for a new file, an
+    /// upload replaced it without asking, and a cancel then deleted it.
+    #[tokio::test]
+    async fn a_name_in_other_letter_case_is_the_same_file_where_the_disk_says_so() {
+        for mlst in [None, MISSING] {
+            let server = FtpServer::new(true, mlst, &[("/Report.txt", "old"), ("/Photos/a.jpg", "a")]);
+            let sftp = access(&server).await;
+            assert_eq!(sftp.metadata("/report.txt").await.unwrap().size, Some(3));
+            assert!(sftp.metadata("/photos").await.unwrap().is_dir());
+            assert!(is_missing(sftp.metadata("/reports.txt").await));
+            assert!(write_new(&sftp, "/report.txt", "new").await.is_err());
+            assert_eq!(server.disk(), ["/Photos/a.jpg = a", "/Report.txt = old"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_name_in_other_letter_case_is_a_new_file_everywhere_else() {
+        for mlst in [None, MISSING] {
+            let server = FtpServer::new(false, mlst, &[("/Report.txt", "old")]);
+            let sftp = access(&server).await;
+            assert!(is_missing(sftp.metadata("/report.txt").await));
+            write_new(&sftp, "/report.txt", "new").await.unwrap();
+            assert_eq!(server.disk(), ["/Report.txt = old", "/report.txt = new"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_letter_case_of_a_name_can_be_changed() {
+        for ignores_case in [true, false] {
+            for mlst in [None, MISSING] {
+                let server = FtpServer::new(ignores_case, mlst, &[("/Report.txt", "x"), ("/Photos/a.jpg", "a")]);
+                let sftp = access(&server).await;
+                sftp.rename("/Report.txt", "/report.txt").await.unwrap();
+                sftp.rename("/Photos", "/PHOTOS").await.unwrap();
+                assert_eq!(server.disk(), ["/PHOTOS/a.jpg = a", "/report.txt = x"]);
+            }
+        }
+    }
+
+    /// RNTO replaces what has the name on most servers, so the adapter looks
+    /// first: also where the names differ only in letter case and the disk tells
+    /// them apart.
+    #[tokio::test]
+    async fn a_rename_never_replaces_a_file() {
+        for (ignores_case, there, to) in [(true, "/b.txt", "/B.TXT"), (false, "/b.txt", "/b.txt"), (false, "/A.txt", "/A.txt")] {
+            for mlst in [None, MISSING] {
+                let server = FtpServer::new(ignores_case, mlst, &[("/a.txt", "one"), (there, "two")]);
+                let sftp = access(&server).await;
+                assert!(sftp.rename("/a.txt", to).await.is_err(), "{to}");
+                let mut disk = [format!("{there} = two"), "/a.txt = one".to_string()];
+                disk.sort();
+                assert_eq!(server.disk(), disk);
+                assert_eq!(server.asked("RNTO"), 0);
+            }
+        }
+    }
+
+    /// Each server has its own words for a file that isn't there. The known ones
+    /// answer at once; the rest are settled by the folder's listing.
+    #[tokio::test]
+    async fn a_missing_file_is_known_as_one_whatever_the_server_calls_it() {
+        for (words, listings) in [
+            (MISSING, 0),
+            (Some("Can't check for file existence"), 0),
+            (Some("Could not list: file does not exist"), 0),
+            (Some("Datei nicht gefunden"), 1),
+        ] {
+            let server = FtpServer::new(false, words, &[("/a.txt", "one")]);
+            let sftp = access(&server).await;
+            assert!(is_missing(sftp.metadata("/permission/b.txt").await), "{words:?}");
+            assert!(is_missing(sftp.metadata("/b.txt").await), "{words:?}");
+            assert_eq!(server.asked("MLSD /") - server.asked("MLSD /permission"), listings, "{words:?}");
+            sftp.rename("/a.txt", "/b.txt").await.unwrap();
+            assert_eq!(server.disk(), ["/b.txt = one"]);
+        }
+    }
+
+    /// A listing tells about a link itself: that everyone may do everything with
+    /// it, and when it was made. A mirror compared the file behind it by that
+    /// time, and gave its permissions to what it uploaded.
+    #[tokio::test]
+    async fn a_file_behind_a_link_has_its_own_time_and_not_the_links_permissions() {
+        for mlst in [None, MISSING] {
+            let server = FtpServer::new(false, mlst, &[("/site/real.conf", "text")]);
+            server.link("/site/link.conf", "real.conf");
+            server.link("/site/lost.conf", "gone.conf");
+            server.link("/site/folder", "/site");
+            let sftp = access(&server).await;
+            assert!(sftp.symlink_metadata("/site/link.conf").await.unwrap().is_symlink());
+            assert_eq!(sftp.read_link("/site/link.conf").await.unwrap(), "real.conf");
+            let file = sftp.metadata("/site/link.conf").await.unwrap();
+            assert_eq!((file.size, file.permissions, file.mtime), (Some(4), Some(0o100000), Some(1_700_000_000)));
+            assert!(is_missing(sftp.metadata("/site/lost.conf").await));
+            assert!(sftp.metadata("/site/folder").await.unwrap().is_dir());
+        }
+    }
+
+    /// The connection goes during the look and the server takes no new one for a
+    /// moment: whether the name is free isn't known, and isn't taken for a yes.
+    #[tokio::test]
+    async fn a_name_that_could_not_be_checked_is_not_written_over() {
+        for (mlst, look) in [(None, "LIST"), (MISSING, "MLST")] {
+            let server = FtpServer::new(false, mlst, &[("/a.txt", "one"), ("/b.txt", "two")]);
+            let sftp = access(&server).await;
+            server.hang_up_at(look, 1);
+            assert!(sftp.rename("/a.txt", "/b.txt").await.is_err());
+            server.hang_up_at(look, 1);
+            assert!(write_new(&sftp, "/b.txt", "three").await.is_err());
+            assert_eq!(server.disk(), ["/a.txt = one", "/b.txt = two"]);
+            // The server is back, and so is the file access.
+            sftp.rename("/a.txt", "/c.txt").await.unwrap();
+            assert_eq!(server.disk(), ["/b.txt = two", "/c.txt = one"]);
+        }
+    }
+
+    /// Each connection it had closed failed what was asked next, the spare ones
+    /// after the handler's own.
+    #[tokio::test]
+    async fn what_is_asked_after_the_server_was_restarted_goes_over_a_new_connection() {
+        let server = FtpServer::new(false, MISSING, &[("/a.txt", "one"), ("/b.txt", "two")]);
+        let sftp = access(&server).await;
+        // Two uploads side by side leave two spare ones.
+        let restart = || async {
+            let anew = OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::TRUNCATE;
+            let mut files = [sftp.open_with_flags("/x", anew).await.unwrap(), sftp.open_with_flags("/y", anew).await.unwrap()];
+            for file in &mut files {
+                file.shutdown().await.unwrap();
+            }
+            let logins = server.asked("USER");
+            server.hang_up().await;
+            logins
+        };
+        let logins = restart().await;
+        assert_eq!(sftp.metadata("/a.txt").await.unwrap().size, Some(3));
+        assert_eq!(server.asked("USER"), logins + 1, "one new connection");
+        restart().await;
+        sftp.remove_file("/b.txt").await.unwrap();
+        restart().await;
+        write_new(&sftp, "/c.txt", "three").await.unwrap();
+        restart().await;
+        sftp.rename("/a.txt", "/d.txt").await.unwrap();
+        restart().await;
+        assert_eq!(sftp.read_dir("/").await.unwrap().count(), 4);
+        assert_eq!(server.disk(), ["/c.txt = three", "/d.txt = one", "/x = ", "/y = "]);
+    }
+
+    #[tokio::test]
+    async fn the_spare_connections_go_with_one_that_was_lost() {
+        let server = FtpServer::new(false, MISSING, &[]);
+        let link = Arc::new(link_to(&server).await);
+        let limit = Arc::new(AtomicUsize::new(3));
+        let pool = Arc::new(Pool { link, spare: Default::default(), count: Default::default(), limit, lost: Box::new(|_| {}) });
+        let mut three = Vec::new();
+        for _ in 0..3 {
+            three.push(pool.take().await.unwrap().unwrap());
+        }
+        assert!(pool.take().await.unwrap().is_none(), "no more than the server allows");
+        pool.put(three.pop().unwrap());
+        pool.put(three.pop().unwrap());
+        assert_eq!(pool.count.open(), 3);
+        pool.drop_spares();
+        assert_eq!(pool.count.open(), 1);
+        assert!(pool.take().await.unwrap().is_some());
+        assert_eq!((pool.count.open(), server.asked("USER")), (1, 4), "a new one, closed again by now");
+    }
 
     #[test]
     fn paths_are_made_absolute_and_plain() {

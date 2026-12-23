@@ -21,6 +21,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use futures::FutureExt;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_rustls::rustls;
 use zeroize::Zeroizing;
@@ -568,6 +569,13 @@ impl Control {
 
     pub fn idle_for(&self) -> Duration {
         self.last_used.elapsed()
+    }
+
+    /// Whether the server has closed this connection, as far as this device knows
+    /// by now: nothing is asked, so it takes no time. Between two commands the
+    /// server has nothing to say, and whatever came is its goodbye (421).
+    pub fn has_ended(&mut self) -> bool {
+        !self.buf.is_empty() || self.io.read_buf(&mut self.buf).now_or_never().is_some()
     }
 
     /// Reads one whole answer within `limit`.

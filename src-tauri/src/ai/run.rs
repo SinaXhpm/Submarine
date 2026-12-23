@@ -15,6 +15,7 @@ use super::{act, exec, prompt, route, shape, shared, sse, with_store_at, AiEvent
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::HashSet;
+use std::future::Future;
 use std::time::Duration;
 use tauri::Manager;
 
@@ -344,8 +345,9 @@ pub async fn test_provider(app: &tauri::AppHandle, db: &crate::DbState, row: Pro
     // The sender stays alive to the end: a dropped one reads as Stop.
     let (_keep, never) = tokio::sync::watch::channel(false);
     let mut quiet = |_: AiEvent| {};
-    let reply = stream(resp, ep.kind, never, &mut quiet).await.map_err(|f| match f {
+    let reply = stream(resp, ep.kind, never, std::pin::pin!(std::future::pending()), &mut quiet).await.map_err(|f| match f {
         Fail::Stopped(_) => "[AI] STOPPED".to_string(),
+        Fail::TakenBack(why, _) => why,
         Fail::Provider(e, _) => e.without_key(&http.headers).to_user(),
     })?;
     let model = reply.model.clone().unwrap_or(settings.model);
@@ -373,13 +375,22 @@ fn test_request(ep: &Endpoint, settings: &Settings, caps: Option<&ModelCaps>, mu
 enum Fail {
     /// The user stopped it; the text that had arrived.
     Stopped(String),
+    /// Its provider isn't the one it was asked of any more (`taken_back`):
+    /// why, and the text that had arrived.
+    TakenBack(String, String),
     /// The error, and the text that had arrived before it.
     Provider(ProviderError, String),
 }
 
-/// Reads a streamed reply to its end. `emit` gets the page's events, text and
-/// thinking batched every 40 ms.
-async fn stream(mut resp: reqwest::Response, kind: Kind, mut stop: tokio::sync::watch::Receiver<bool>, emit: &mut impl FnMut(AiEvent)) -> Result<Reply, Fail> {
+/// Reads a streamed reply to its end, or until `taken_back` says why not.
+/// `emit` gets the page's events, text and thinking batched every 40 ms.
+async fn stream(
+    mut resp: reqwest::Response,
+    kind: Kind,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+    mut taken_back: std::pin::Pin<&mut impl Future<Output = String>>,
+    emit: &mut impl FnMut(AiEvent),
+) -> Result<Reply, Fail> {
     let mut framer = sse::Framer::new();
     let mut parser = Parser::new(kind);
     let mut evs = Vec::new();
@@ -411,6 +422,10 @@ async fn stream(mut resp: reqwest::Response, kind: Kind, mut stop: tokio::sync::
                     flush(&mut text, &mut thinking, emit);
                     return Err(Fail::Stopped(partial));
                 }
+            }
+            why = &mut taken_back => {
+                flush(&mut text, &mut thinking, emit);
+                return Err(Fail::TakenBack(why, partial));
             }
             _ = tick.tick() => flush(&mut text, &mut thinking, emit),
             _ = &mut idle => return Err(Fail::Provider(ProviderError::ours("timeout", "the provider sent nothing for 2 minutes"), partial)),
@@ -572,6 +587,23 @@ async fn still_current(generation: u64, row: &ProviderRow) -> Result<(), String>
     }
 }
 
+/// Ends when `still_current` no longer holds, with why. It looks after each
+/// edit of a provider, so a reply under way doesn't go on over a route, a key
+/// or a consent the user took back.
+async fn taken_back(mut edits: tokio::sync::watch::Receiver<u64>, generation: u64, row: &ProviderRow) -> String {
+    loop {
+        if edits.changed().await.is_err() {
+            // The sender is there as long as the app.
+            std::future::pending::<()>().await;
+        }
+        match still_current(generation, row).await {
+            Err(why) if why.starts_with("[AI] PROVIDER_CHANGED") => return why,
+            // A profile that closed stops its runs itself.
+            _ => {}
+        }
+    }
+}
+
 /// One request and its streamed reply, with its retries: before the
 /// first byte only, a busy provider is asked again, and a 400 that names a
 /// field the request can do without is sent again without it.
@@ -582,6 +614,9 @@ async fn request(a: &Ask<'_>, history: &mut Vec<Value>, stripped: &mut bool, sto
         if *stop.borrow() {
             return Ok(Got::Stopped(String::new()));
         }
+        // Listening before looking: an edit in between is seen either way.
+        let taken_back = taken_back(shared().provider_edits(), a.generation, a.row);
+        tokio::pin!(taken_back);
         still_current(a.generation, a.row).await?;
         let dropped = shared().dropped_for(a.row.view.id);
         let req = Request { system: a.system, tools: a.tools, history: history.clone(), settings: a.settings, caps: a.caps, dropped: &dropped };
@@ -592,6 +627,7 @@ async fn request(a: &Ask<'_>, history: &mut Vec<Value>, stripped: &mut bool, sto
         let sent = tokio::select! {
             r = tokio::time::timeout(FIRST_ANSWER, send(a.client, reqwest::Method::POST, &http.url, &http.headers, Some(&http.body))) => r,
             _ = st.changed() => return Ok(Got::Stopped(String::new())),
+            why = &mut taken_back => return Err(why.into()),
         };
         let Ok(sent) = sent else {
             return Err(no_answer(FIRST_ANSWER).into());
@@ -604,9 +640,10 @@ async fn request(a: &Ask<'_>, history: &mut Vec<Value>, stripped: &mut bool, sto
                     send_ev(AiEvent::Limits { limits: l });
                 }
                 let mut emit = |e: AiEvent| send_ev(e);
-                return match stream(resp, a.ep.kind, stop.clone(), &mut emit).await {
+                return match stream(resp, a.ep.kind, stop.clone(), taken_back, &mut emit).await {
                     Ok(r) => Ok(Got::Reply(r)),
                     Err(Fail::Stopped(partial)) => Ok(Got::Stopped(partial)),
+                    Err(Fail::TakenBack(error, partial)) => Err(Failure { error, partial }),
                     // Part of the reply arrived: never retried.
                     Err(Fail::Provider(e, partial)) => Err(Failure { error: e.without_key(&http.headers).to_user(), partial }),
                 };
@@ -642,6 +679,19 @@ async fn request(a: &Ask<'_>, history: &mut Vec<Value>, stripped: &mut bool, sto
         }
         return Err(failure.to_user().into());
     }
+}
+
+/// One request to a provider as a run makes it, for the test of what ends one
+/// (mod.rs): how it failed, and the text that had arrived.
+#[cfg(test)]
+pub(super) async fn ask_once(generation: u64, row: &ProviderRow, send_ev: &(dyn Fn(AiEvent) + Send + Sync)) -> Option<(String, String)> {
+    let ep = endpoint(row);
+    let client = net::client(&ep.base, &Via::Direct).unwrap();
+    let settings = Settings { model: "m".into(), effort: None, max_tokens: None, show_reasoning: false, fallback: false };
+    let ask = Ask { client: &client, ep: &ep, row, system: "s", tools: None, settings: &settings, caps: None, chat_id: 1, generation };
+    let mut history = canon::render(&Turn::user_text("hi"), ep.target());
+    let (_keep, never) = tokio::sync::watch::channel(false);
+    request(&ask, &mut history, &mut false, &never, send_ev).await.err().map(|f| (f.error, f.partial))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1376,16 +1426,63 @@ mod tests {
         tokio::time::pause();
         let (_keep, never) = tokio::sync::watch::channel(false);
         let started = tokio::time::Instant::now();
-        let out = tokio::time::timeout(Duration::from_secs(600), stream(resp, Kind::Anthropic, never, &mut |_: AiEvent| {})).await;
+        let out = tokio::time::timeout(Duration::from_secs(600), stream(resp, Kind::Anthropic, never, std::pin::pin!(std::future::pending()), &mut |_: AiEvent| {})).await;
         match out {
             Ok(Err(Fail::Provider(e, _))) => assert!(e.to_user().contains("sent nothing for 2 minutes"), "{}", e.to_user()),
-            Ok(Err(Fail::Stopped(_))) => panic!("stopped"),
+            Ok(Err(Fail::Stopped(_) | Fail::TakenBack(..))) => panic!("stopped"),
             Ok(Ok(_)) => panic!("the reply ended"),
             Err(_) => panic!("still waiting after 10 minutes"),
         }
         assert!(started.elapsed() >= IDLE && started.elapsed() < IDLE + Duration::from_secs(1));
         let _ = done.send(());
         server.abort();
+    }
+
+    // What had arrived stays, and the connection over the old route closes.
+    #[tokio::test]
+    async fn a_reply_ends_when_its_provider_is_taken_back() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut got: Vec<u8> = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = conn.read(&mut buf).await.unwrap();
+                got.extend_from_slice(&buf[..n]);
+            }
+            let piece = concat!(
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"model\":\"claude\",\"content\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n",
+                "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"The disk\"}}\n\n",
+            );
+            let head = format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n{:x}\r\n{piece}\r\n", piece.len());
+            conn.write_all(head.as_bytes()).await.unwrap();
+            // The reply isn't over: only the other side can end this.
+            matches!(conn.read(&mut buf).await, Ok(0) | Err(_))
+        });
+        let client = net::client(&base, &Via::Direct).unwrap();
+        let resp = client.get(format!("{base}/messages")).send().await.unwrap();
+        let (_keep, never) = tokio::sync::watch::channel(false);
+        let (shown, read) = tokio::sync::oneshot::channel::<()>();
+        let mut shown = Some(shown);
+        // The provider is edited once the page has the text.
+        let edited = async {
+            let _ = read.await;
+            "[AI] PROVIDER_CHANGED: x".to_string()
+        };
+        let mut emit = |e: AiEvent| {
+            if let (AiEvent::TextDelta { .. }, Some(s)) = (e, shown.take()) {
+                let _ = s.send(());
+            }
+        };
+        let out = tokio::time::timeout(Duration::from_secs(10), stream(resp, Kind::Anthropic, never, std::pin::pin!(edited), &mut emit)).await.expect("the reply goes on");
+        match out {
+            Err(Fail::TakenBack(why, partial)) => assert_eq!((why.as_str(), partial.as_str()), ("[AI] PROVIDER_CHANGED: x", "The disk")),
+            _ => panic!("ended another way"),
+        }
+        assert!(tokio::time::timeout(Duration::from_secs(5), server).await.expect("the connection stayed open").unwrap());
     }
 
     #[tokio::test]

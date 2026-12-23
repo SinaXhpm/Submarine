@@ -32,6 +32,7 @@ mod detach;
 mod monitor;
 mod cloud;
 mod cloud_config;
+mod http_proxy;
 mod about;
 mod feedback;
 mod mirror;
@@ -64,6 +65,8 @@ mod rdp_gateway;
 mod term_filter;
 mod session_log;
 mod vault_backup;
+mod live_edit;
+mod file_watch;
 mod folder_copy;
 mod folder_access;
 mod ai;
@@ -71,6 +74,8 @@ mod gateway;
 mod termius;
 #[cfg(target_os = "android")]
 mod android_bridge;
+#[cfg(test)]
+mod ftp_test_server;
 #[cfg(test)]
 mod ssh_test_server;
 use ssh_manager::SshState;
@@ -468,14 +473,14 @@ pub(crate) fn vault_decompress(compressed: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 fn save_vault_internal(state: &DbState) -> Result<(), String> {
-    let conn_guard = state.conn.lock().map_err(|_| "[STATE] MUTEX_POISON_CONN")?;
+    let mut conn_guard = state.conn.lock().map_err(|_| "[STATE] MUTEX_POISON_CONN")?;
     {
         let key_guard = state.master_key.lock().map_err(|_| "[STATE] MUTEX_POISON_KEY")?;
         let salt_guard = state.salt.lock().map_err(|_| "[STATE] MUTEX_POISON_SALT")?;
         let path_guard = state.db_path.lock().map_err(|_| "[STATE] MUTEX_POISON_PATH")?;
 
         let (Some(conn), Some(key), Some(salt), Some(path)) =
-            (&*conn_guard, &*key_guard, &*salt_guard, &*path_guard)
+            (&mut *conn_guard, &*key_guard, &*salt_guard, &*path_guard)
         else {
             return Err("[STATE] MISSING_REQUIRED_RESOURCES_FOR_SAVE".into());
         };
@@ -507,7 +512,7 @@ fn save_unless_batched(state: &DbState, persist: Option<bool>) -> Result<(), Str
 /// zstd compression, AES-GCM encrypt, and fsync off the tokio worker
 /// pool during hot paths like the post-connect `persist_vault` call.
 fn save_vault_blocking(
-    conn: &Connection,
+    conn: &mut Connection,
     key: &Zeroizing<[u8; 32]>,
     salt: &[u8; SALT_LEN],
     path: &std::path::Path,
@@ -1191,6 +1196,90 @@ fn decrypt_entity(blob_hex: &str, key: &[u8; 32]) -> Result<Vec<u8>, String> {
     decrypt_with_key(&raw[NONCE_LEN..], &raw[..NONCE_LEN], key)
 }
 
+/// The key in a record's payload that says which record it is of.
+const SEALED_NAME: &str = "_record";
+
+/// A row's type, id and stamp, as its payload carries them under the seal.
+fn record_name(table: &str, uuid: &str, updated_at: &str) -> String {
+    format!("{table}/{uuid}/{updated_at}")
+}
+
+/// A record's payload with its own name in it (`SEALED_NAME`). A server sees
+/// the id and stamp next to a blob in the clear, and nothing tied them
+/// together: it could answer with one login's password under another's id, or
+/// with a server's old settings under a new stamp, and every device took it.
+fn name_payload(payload: &str, table: &str, uuid: &str, updated_at: &str) -> Result<String, String> {
+    let body = payload.strip_suffix('}').ok_or("[SYNC] PAYLOAD_NOT_OBJ")?;
+    let comma = if body.trim_end().ends_with('{') { "" } else { "," };
+    let name = serde_json::Value::from(record_name(table, uuid, updated_at));
+    Ok(format!("{body}{comma}\"{SEALED_NAME}\":{name}}}"))
+}
+
+/// What a stamp made with the profile's key ends in, where another ends in the
+/// id of the device that made it. Ids are hex, so of two stamps of the same
+/// moment the one with a proof is the later one.
+const VOUCHED_DELETION: char = 'z';
+/// The same for a row that goes up again only to get its name (`name_rows`).
+/// Who gave it that vouches for the name, not for what the row says.
+const VOUCHED_ROW: char = 'y';
+
+/// `stamp`, with the proof that a device with the profile's key gave it to this
+/// row (or to its deletion, by `kind`) instead of the device's id. The server
+/// keeps nothing of a deletion but its stamp, so the proof has to be in there:
+/// 100 bits of an HMAC, in the 26 letters and digits the id may take. It is the
+/// same on every device, and an app that doesn't know of it sees a stamp like
+/// any other. None for what isn't a stamp.
+///
+/// The proof of a name also holds for that device's stamp alone, as two can
+/// have edited a row at the same moment, and there is none for a stamp that has
+/// one already. A deletion's can't: whoever checks it has only the moment left
+/// to go by.
+fn vouched_stamp(key: &[u8; 32], kind: char, table: &str, uuid: &str, stamp: &str) -> Option<String> {
+    use hmac::{Hmac, KeyInit, Mac};
+    let at = stamp.get(..21).filter(|_| hlc::Hlc::valid_remote(stamp))?;
+    if kind == VOUCHED_ROW && named_later(stamp) {
+        return None;
+    }
+    let mut mac = <Hmac<sha2::Sha256> as KeyInit>::new_from_slice(key).ok()?;
+    mac.update(b"submarine-sync-stamp-v1\0");
+    let of = if kind == VOUCHED_ROW { stamp } else { at };
+    mac.update(format!("{kind}/{}", record_name(table, uuid, of)).as_bytes());
+    let proof = hex::encode(mac.finalize().into_bytes());
+    Some(format!("{at}:{kind}{}", &proof[..25]))
+}
+
+/// The record with this stamp was given its name after it was first sent.
+fn named_later(stamp: &str) -> bool {
+    stamp.get(22..).is_some_and(|by| by.starts_with(VOUCHED_ROW))
+}
+
+/// A device with the profile's key made this deletion, or took it over from
+/// one that did. Without the proof it is from an app before there was one, or
+/// from the server alone, which sees every row's id and could delete them all.
+fn deletion_is_vouched(key: &[u8; 32], rec: &SyncRecord) -> bool {
+    vouched_stamp(key, VOUCHED_DELETION, &rec.entity_type, &rec.uuid, &rec.updated_at).as_deref() == Some(rec.updated_at.as_str())
+}
+
+/// A record's payload, opened. One that names another record than the one it
+/// came as is refused. One without a name is from an app before there were
+/// names, and is taken, but not as another row than the one that is here
+/// (`replaces_a_row`), and the row goes up again with its name (`name_rows`).
+fn open_record(rec: &SyncRecord, key: &[u8; 32]) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    let blob = rec.blob.as_deref().ok_or("[SYNC] ENTITY_NO_BLOB")?;
+    if blob.len() > MAX_RECORD_BLOB_HEX {
+        return Err("[SYNC] RECORD_TOO_LARGE".into());
+    }
+    let plain = decrypt_entity(blob, key)?;
+    let payload: serde_json::Value = serde_json::from_slice(&plain).map_err(|e| format!("[SYNC] PAYLOAD_JSON: {e}"))?;
+    let serde_json::Value::Object(obj) = payload else { return Err("[SYNC] PAYLOAD_NOT_OBJ".into()) };
+    match obj.get(SEALED_NAME) {
+        Some(name) if name.as_str() != Some(&record_name(&rec.entity_type, &rec.uuid, &rec.updated_at)) => {
+            Err("[SYNC] RECORD_SWAPPED: the server sent this record under another one's id or date".into())
+        }
+        _ => Ok(obj),
+    }
+}
+
 fn json_to_sql(v: Option<&serde_json::Value>) -> Box<dyn rusqlite::types::ToSql> {
     use serde_json::Value;
     match v {
@@ -1209,33 +1298,84 @@ fn json_to_sql(v: Option<&serde_json::Value>) -> Box<dyn rusqlite::types::ToSql>
     }
 }
 
+/// The id, the stamp and the payload (without its name) of a table's rows, `t`:
+/// the caller says which. FK ints are translated to the referenced row's uuid
+/// via SQL subqueries so the payload is portable across devices.
+fn rows_as_records(spec: &EntitySpec) -> String {
+    let mut pairs: Vec<String> = spec.cols.iter().map(|c| format!("'{c}', t.{c}")).collect();
+    for fk in spec.fks {
+        // A link whose other end isn't here goes out as it came in
+        // (`LOST_LINKS`): an edit of the row's name says nothing about it.
+        pairs.push(format!(
+            "'{0}', COALESCE((SELECT uuid FROM {1} WHERE id = t.{2}), (SELECT l.ref_uuid FROM lost_links l WHERE l.tab = '{3}' AND l.uuid = t.uuid AND l.col = '{2}'))",
+            fk.key, fk.ref_table, fk.col, spec.table
+        ));
+    }
+    format!("SELECT t.uuid, t.updated_at, json_object({}) FROM {} t", pairs.join(", "), spec.table)
+}
+
+/// One row as its record's payload would carry it now.
+fn payload_here(conn: &Connection, spec: &EntitySpec, uuid: &str) -> Option<approvals::Payload> {
+    let row: String = conn.query_row(&format!("{} WHERE t.uuid=?1", rows_as_records(spec)), [uuid], |r| r.get(2)).ok()?;
+    serde_json::from_str(&row).ok()
+}
+
+/// The row `rec` is of, as it is now and as it was when a question about it
+/// came (`approvals::Question`), if `rec` settles that question and the row was
+/// edited here since. By what is in the row and not by its stamp alone, as one
+/// edit here can be older than `rec` and another newer.
+fn edited_since_asked(conn: &Connection, rec: &SyncRecord) -> Option<(approvals::Payload, approvals::Payload)> {
+    let spec = ENTITIES.iter().find(|s| s.table == rec.entity_type)?;
+    let open = approvals::question(conn, spec.table, &rec.uuid).filter(|open| rec.updated_at >= open.at)?;
+    let here = payload_here(conn, spec, &rec.uuid)?;
+    (here != open.was || local_wins(conn, spec.table, rec)).then_some((here, open.was))
+}
+
+/// Puts what was changed in a row, from `was` to `here`, into what a record
+/// says of it. Where the record changed the same, the record counts.
+fn keep_edits(said: &mut approvals::Payload, here: approvals::Payload, was: &approvals::Payload) {
+    for (what, here) in here {
+        let before = was.get(&what).unwrap_or(&serde_json::Value::Null);
+        if here != *before && said.get(&what).is_none_or(|there| there == before) {
+            said.insert(what, here);
+        }
+    }
+}
+
+/// `rec` with the edits made here in its row while a question about it was open
+/// (`edited_since_asked`): they haven't gone up, so whoever sent `rec` didn't
+/// see them. The stamp is a new one, past both. None when there were none.
+fn with_edits_here(conn: &Connection, key: &[u8; 32], hlc: &hlc::Hlc, rec: &SyncRecord) -> Result<Option<SyncRecord>, String> {
+    let Some((here, was)) = edited_since_asked(conn, rec) else { return Ok(None) };
+    let mut said = open_record(rec, key)?;
+    said.remove(SEALED_NAME);
+    keep_edits(&mut said, here, &was);
+    let row_at: Option<String> = conn
+        .query_row(&format!("SELECT updated_at FROM {} WHERE uuid=?1", rec.entity_type), [&rec.uuid], |r| r.get(0))
+        .map_err(|e| format!("[SYNC] EDITED_HERE: {e}"))?;
+    let updated_at = stamp_past(&stamp_past(&hlc.tick(), &rec.updated_at), row_at.as_deref().unwrap_or(""));
+    let blob = encrypt_entity(serde_json::Value::from(said).to_string().as_bytes(), key)?;
+    Ok(Some(SyncRecord { updated_at, blob: Some(blob), ..rec.clone() }))
+}
+
 /// Serialize every synced entity + tombstone changed since `since` (empty = all)
-/// into encrypted records, one per uuid. FK ints are translated to the
-/// referenced row's uuid via SQL subqueries so the payload is portable across
-/// devices.
+/// into encrypted records, one per uuid.
 fn collect_local_records(conn: &Connection, key: &[u8; 32], since: &str) -> Result<Vec<SyncRecord>, String> {
     let mut out = Vec::new();
+    // Not before the user has said what to do with the record there is for it.
+    let held_back = approvals::held_back(conn);
     for spec in ENTITIES {
-        let mut pairs: Vec<String> = spec.cols.iter().map(|c| format!("'{c}', t.{c}")).collect();
-        for fk in spec.fks {
-            // A link whose other end isn't here goes out as it came in
-            // (`LOST_LINKS`): an edit of the row's name says nothing about it.
-            pairs.push(format!(
-                "'{0}', COALESCE((SELECT uuid FROM {1} WHERE id = t.{2}), (SELECT l.ref_uuid FROM lost_links l WHERE l.tab = '{3}' AND l.uuid = t.uuid AND l.col = '{2}'))",
-                fk.key, fk.ref_table, fk.col, spec.table
-            ));
-        }
-        let sql = format!(
-            "SELECT t.uuid, t.updated_at, json_object({}) FROM {} t WHERE t.uuid IS NOT NULL AND t.updated_at > ?1",
-            pairs.join(", "),
-            spec.table
-        );
+        let sql = format!("{} WHERE t.uuid IS NOT NULL AND t.updated_at > ?1", rows_as_records(spec));
         let mut stmt = conn.prepare(&sql).map_err(|e| format!("[SYNC] SER_PREP {}: {e}", spec.table))?;
         let rows = stmt
             .query_map([since], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))
             .map_err(|e| format!("[SYNC] SER_QUERY {}: {e}", spec.table))?;
         for row in rows {
             let (uuid, updated_at, payload) = row.map_err(|e| format!("[SYNC] SER_ROW {}: {e}", spec.table))?;
+            if held_back.contains_key(&uuid) {
+                continue;
+            }
+            let payload = name_payload(&payload, spec.table, &uuid, &updated_at)?;
             out.push(SyncRecord {
                 uuid,
                 entity_type: spec.table.to_string(),
@@ -1261,6 +1401,7 @@ fn collect_local_records(conn: &Connection, key: &[u8; 32], since: &str) -> Resu
         if live.get(&uuid).is_some_and(|row_at| *row_at > updated_at) {
             continue;
         }
+        let updated_at = vouched_stamp(key, VOUCHED_DELETION, &entity_type, &uuid, &updated_at).unwrap_or(updated_at);
         out.push(SyncRecord { uuid, entity_type, updated_at, deleted: true, blob: None });
     }
     Ok(out)
@@ -1351,36 +1492,153 @@ fn emptied_cols(table: &str, here: &[Option<String>], obj: &serde_json::Map<Stri
 /// Would `rec`, if it lands, leave a row here without a secret it has now
 /// (`emptied_cols`)?
 fn empties_a_secret(conn: &Connection, key: &[u8; 32], rec: &SyncRecord) -> bool {
-    use serde_json::Value;
-    if secret_cols(&rec.entity_type).is_empty() || rec.deleted || local_wins(conn, &rec.entity_type, rec) {
+    if secret_cols(&rec.entity_type).is_empty() || rec.deleted || comes_too_late(conn, rec) || only_names(conn, key, rec) {
         return false;
     }
     let here = secrets_here(conn, &rec.entity_type, &rec.uuid);
     if !here.iter().flatten().any(|v| is_filled(v)) {
         return false;
     }
-    // What won't decrypt or parse isn't going to land: the merge deals with it.
-    let payload = rec
-        .blob
-        .as_deref()
-        .filter(|b| b.len() <= MAX_RECORD_BLOB_HEX)
-        .and_then(|b| decrypt_entity(b, key).ok())
-        .and_then(|plain| serde_json::from_slice::<Value>(&plain).ok());
-    payload.as_ref().and_then(Value::as_object).is_some_and(|obj| !emptied_cols(&rec.entity_type, &here, obj).is_empty())
+    // What won't open isn't going to land: the merge deals with it.
+    let Ok(mut said) = open_record(rec, key) else { return false };
+    if let Some((row, was)) = edited_since_asked(conn, rec) {
+        keep_edits(&mut said, row, &was);
+    }
+    !emptied_cols(&rec.entity_type, &here, &said).is_empty()
+}
+
+/// The row `rec` is of is here as it was before it got its name, so there is
+/// nothing new in `rec` but that (`name_rows`). Two devices can have the same
+/// row at the same stamp and still not the same in it: an app that skipped a
+/// version dropped what it didn't know, a viewer keeps a password of their own,
+/// two copies of one profile file went on apart before there was a sync.
+fn only_names(conn: &Connection, key: &[u8; 32], rec: &SyncRecord) -> bool {
+    !rec.deleted
+        && SYNCED_TABLES.contains(&rec.entity_type.as_str())
+        && conn
+            .query_row(&format!("SELECT updated_at FROM {} WHERE uuid=?1", rec.entity_type), [&rec.uuid], |r| r.get::<_, Option<String>>(0))
+            .ok()
+            .flatten()
+            .is_some_and(|here| {
+                here < rec.updated_at && vouched_stamp(key, VOUCHED_ROW, &rec.entity_type, &rec.uuid, &here).as_ref() == Some(&rec.updated_at)
+            })
+}
+
+/// Would `rec`, if it lands, make a row here into a different one? Asked only
+/// of a record that doesn't say which row it is of (`SEALED_NAME`), or got its
+/// name later: maybe from a device that was new, with nothing to compare it to
+/// (`VOUCHED_ROW`). An app from before there were names sends those, and so could
+/// a server that kept such a record: one login's under another's id, for that
+/// login's servers to get the first one's password. An edit rarely gives a row
+/// another name and another address or secret at once, and another row's record
+/// nearly always does. Logins often share a name ("root"), so there another
+/// user with another password will do. (A note's title and text are often
+/// changed together, so a note isn't asked about.)
+fn replaces_a_row(conn: &Connection, key: &[u8; 32], rec: &SyncRecord) -> bool {
+    let cols: &[&str] = match rec.entity_type.as_str() {
+        "ssh_keys" => &["name", "public_key", "private_key"],
+        "credentials" => &["name", "username", "password"],
+        "servers" => &["name", "host", "username", "password"],
+        "commands" => &["title", "content"],
+        "scripts" => &["title", "body"],
+        _ => return false,
+    };
+    if rec.deleted || comes_too_late(conn, rec) || only_names(conn, key, rec) {
+        return false;
+    }
+    let Ok(obj) = open_record(rec, key) else { return false };
+    if obj.contains_key(SEALED_NAME) && !named_later(&rec.updated_at) {
+        return false;
+    }
+    // Whatever lands now takes in what was edited here since the question
+    // (`with_edits_here`): an old record of the very row would get the password
+    // typed since, to go with the address from before. So it joins the question.
+    if edited_since_asked(conn, rec).is_some() {
+        return true;
+    }
+    // With a question about the row open already, it's still about the row as it
+    // was then, whatever was edited here since.
+    let here: Vec<Option<String>> = match approvals::question(conn, &rec.entity_type, &rec.uuid) {
+        Some(open) => cols.iter().map(|c| open.was.get(*c).and_then(serde_json::Value::as_str).map(str::to_string)).collect(),
+        None => {
+            let sql = format!("SELECT {} FROM {} WHERE uuid=?1", cols.join(","), rec.entity_type);
+            let row = conn.query_row(&sql, [&rec.uuid], |r| (0..cols.len()).map(|i| r.get(i)).collect());
+            let Ok(row) = row else { return false };
+            row
+        }
+    };
+    // Without a password the record says nothing about the one a viewer keeps
+    // for themselves (`apply_remote_inner`).
+    let viewer = approvals::is_viewer(conn);
+    let differs = |i: usize| {
+        let there = obj.get(cols[i]).and_then(serde_json::Value::as_str).unwrap_or("");
+        let theirs = viewer && !is_filled(there) && secret_cols(&rec.entity_type).contains(&cols[i]);
+        there != here[i].as_deref().unwrap_or("") && !theirs
+    };
+    let another_user = rec.entity_type == "credentials" && differs(1) && differs(2);
+    another_user || (differs(0) && (1..cols.len()).any(differs))
+}
+
+/// Rows the server holds as records without a name (`SEALED_NAME`) go up
+/// again with one: it keeps the copy it has unless a later one comes, so they
+/// get the smallest step up there is. An edit made since, anywhere, still
+/// wins, and every device takes the same step. Then the server has nothing left
+/// that could pass for another row's. Returns how many rows took it.
+///
+/// What goes up is this device's row, so only one that is the record's equal in
+/// everything. An older app leaves out the columns it doesn't know, and other
+/// devices may have something in them that this one never got: such a record
+/// gets its name with the row's next edit.
+fn name_rows(conn: &Connection, key: &[u8; 32], records: &[SyncRecord]) -> Result<usize, String> {
+    // Nothing a viewer has goes up.
+    if approvals::is_viewer(conn) {
+        return Ok(0);
+    }
+    let mut steps = Vec::new();
+    for rec in records.iter().filter(|r| !r.deleted && sane_record(r)) {
+        let Some(spec) = ENTITIES.iter().find(|s| s.table == rec.entity_type) else { continue };
+        let Some(next) = vouched_stamp(key, VOUCHED_ROW, &rec.entity_type, &rec.uuid, &rec.updated_at) else { continue };
+        let is_here = || {
+            conn.query_row(&format!("SELECT 1 FROM {} WHERE uuid=?1 AND updated_at=?2", rec.entity_type), [&rec.uuid, &rec.updated_at], |_| Ok(()))
+                .is_ok()
+        };
+        let as_here = |obj: serde_json::Map<String, serde_json::Value>| {
+            let Some(row) = payload_here(conn, spec, &rec.uuid) else { return false };
+            // (Who edited it last is no reason: an app from before that was kept left it out.)
+            let keys = spec.cols.iter().copied().filter(|c| *c != "edited_by").chain(spec.fks.iter().map(|fk| fk.key));
+            keys.into_iter().all(|k| obj.get(k).is_some_and(|there| row.get(k) == Some(there)))
+        };
+        if next > rec.updated_at && is_here() && open_record(rec, key).is_ok_and(|obj| !obj.contains_key(SEALED_NAME) && as_here(obj)) {
+            steps.push((rec, next));
+        }
+    }
+    if steps.is_empty() {
+        return Ok(0);
+    }
+    // As in a merge: no trigger takes it for an edit.
+    conn.execute("INSERT INTO sync_flags(key,val) VALUES('merge',1) ON CONFLICT(key) DO UPDATE SET val=1", [])
+        .map_err(|e| format!("[SYNC] MERGE_ON: {e}"))?;
+    let named = steps.iter().try_fold(0, |n, (rec, next)| {
+        conn.execute(&format!("UPDATE {} SET updated_at=?1 WHERE uuid=?2", rec.entity_type), [next, &rec.uuid])
+            .map(|done| n + done)
+            .map_err(|e| format!("[SYNC] NAME_ROW: {e}"))
+    });
+    let _ = conn.execute("UPDATE sync_flags SET val=0 WHERE key='merge'", []);
+    named
 }
 
 /// How many rows the records in `records` are about to leave without a secret
 /// (`empties_a_secret`): what the merge does, counted first, so a profile can
-/// be kept as it is before it does (vault_backup.rs). What is held already
-/// changes nothing here, however often it comes, and a viewer keeps theirs
-/// (`apply_remote_inner`).
+/// be kept as it is before it does (vault_backup.rs). What is held, now or
+/// already, changes nothing here, however often it comes, and a viewer keeps
+/// theirs (`apply_remote_inner`).
 fn rows_to_empty(conn: &Connection, key: &[u8; 32], records: &[SyncRecord]) -> usize {
     if approvals::is_viewer(conn) {
         return 0;
     }
     records
         .iter()
-        .filter(|r| sane_record(r) && !approvals::wipe_is_held(conn, r) && empties_a_secret(conn, key, r))
+        .filter(|r| sane_record(r) && !approvals::wipe_is_held(conn, r) && empties_a_secret(conn, key, r) && !replaces_a_row(conn, key, r))
         .count()
 }
 
@@ -1458,7 +1716,8 @@ fn apply_remote_inner(
     // until this device's user allows it — see approvals.rs. Holding is part
     // of the merge's transaction: if it can't be recorded, nothing lands. It's
     // done once the batch is in: a server's jump host lands in the repair pass.
-    let shared = approvals::ready(&tx) && approvals::profile_is_shared(&tx);
+    let can_hold = approvals::ready(&tx);
+    let shared = can_hold && approvals::profile_is_shared(&tx);
     let mut watched = Vec::new();
     // A viewer's rows go nowhere, so a password they saved here is theirs alone
     // (each person typing their own is a normal way to share a server list),
@@ -1469,15 +1728,28 @@ fn apply_remote_inner(
     for spec in ENTITIES {
         let watch = shared && approvals::watches(spec.table);
         for rec in records.iter().filter(|r| !r.deleted && r.entity_type == spec.table) {
+            // The row that is here, with a name now: only the stamp is new.
+            if only_names(&tx, key, rec) {
+                tx.execute(&format!("UPDATE {} SET updated_at=?1 WHERE uuid=?2", spec.table), [&rec.updated_at, &rec.uuid])
+                    .map_err(|e| format!("[SYNC] NAMED: {e}"))?;
+                continue;
+            }
             // In a shared profile, a record that empties a saved key or
             // password waits for this device's user, like an SSH key's
             // deletion (approvals::hold_wipe). A personal profile takes it.
-            if shared && !viewer && empties_a_secret(&tx, key, rec) {
-                approvals::hold_wipe(&tx, rec)?;
+            // One that would turn a row into another waits in either.
+            let another = can_hold && replaces_a_row(&tx, key, rec);
+            if another || (shared && !viewer && empties_a_secret(&tx, key, rec)) {
+                let was = if another { payload_here(&tx, spec, &rec.uuid) } else { None };
+                approvals::hold_wipe(&tx, rec, was.as_ref())?;
                 continue;
             }
             let before = if watch { approvals::snapshot(&tx, spec.table, &rec.uuid) } else { None };
-            if let Err(e) = apply_entity(&tx, key, spec, rec, viewer, &mut fk_fixups) {
+            // A question about the row was settled elsewhere, and the row was
+            // edited here meanwhile: neither is lost.
+            let landed = with_edits_here(&tx, key, hlc, rec)
+                .and_then(|both| apply_entity(&tx, key, spec, both.as_ref().unwrap_or(rec), viewer, &mut fk_fixups));
+            if let Err(e) = landed {
                 skipped += 1;
                 eprintln!("[SYNC] skipped record uuid={} type={}: {}", rec.uuid, rec.entity_type, e);
                 continue;
@@ -1485,16 +1757,18 @@ fn apply_remote_inner(
             if watch {
                 watched.push((spec.table, &rec.uuid, before));
             }
-            if shared {
+            if can_hold {
                 approvals::release_wipe(&tx, rec)?;
             }
         }
     }
-    // In a shared profile, a sync that would delete much of it at once, or an
-    // SSH key, waits for this device's user (approvals::hold_deletions).
+    // A deletion no device vouches for waits for this device's user, and in a
+    // shared profile so does a sync that would delete much of it at once, or
+    // an SSH key (approvals::hold_deletions). What isn't vouched for is never
+    // noted here either: this device would vouch for it from then on.
     let tombstones: Vec<&SyncRecord> = records.iter().filter(|r| r.deleted).copied().collect();
-    let held = if shared { approvals::hold_deletions(&tx, &tombstones)? } else { Default::default() };
-    for rec in tombstones.iter().filter(|r| !held.contains(&r.uuid)) {
+    let held = if can_hold { approvals::hold_deletions(&tx, key, &tombstones, shared)? } else { Default::default() };
+    for rec in tombstones.iter().filter(|r| !held.contains(&r.uuid) && deletion_is_vouched(key, r)) {
         if let Err(e) = in_savepoint(&tx, || apply_tombstone(&tx, rec))? {
             skipped += 1;
             eprintln!("[SYNC] skipped tombstone uuid={} type={}: {}", rec.uuid, rec.entity_type, e);
@@ -1663,17 +1937,19 @@ fn local_wins(conn: &Connection, table: &str, rec: &SyncRecord) -> bool {
     local_ua.iter().chain(&tomb_ua).any(|l| *l >= rec.updated_at)
 }
 
+/// `rec` is too old to say anything about the row it is of: that was edited or
+/// deleted since. An edit made while a question about the row was open
+/// (`approvals::Question`) is no reason, if `rec` is the one in question or newer.
+fn comes_too_late(conn: &Connection, rec: &SyncRecord) -> bool {
+    let settles = approvals::question(conn, &rec.entity_type, &rec.uuid).is_some_and(|open| rec.updated_at >= open.at);
+    !settles && local_wins(conn, &rec.entity_type, rec)
+}
+
 fn apply_entity(conn: &Connection, key: &[u8; 32], spec: &EntitySpec, rec: &SyncRecord, keep_own: bool, fk_fixups: &mut Vec<FkFixup>) -> Result<(), String> {
     if local_wins(conn, spec.table, rec) {
         return Ok(());
     }
-    let blob = rec.blob.as_deref().ok_or("[SYNC] ENTITY_NO_BLOB")?;
-    if blob.len() > MAX_RECORD_BLOB_HEX {
-        return Err("[SYNC] RECORD_TOO_LARGE".into());
-    }
-    let plain = decrypt_entity(blob, key)?;
-    let payload: serde_json::Value = serde_json::from_slice(&plain).map_err(|e| format!("[SYNC] PAYLOAD_JSON: {e}"))?;
-    let obj = payload.as_object().ok_or("[SYNC] PAYLOAD_NOT_OBJ")?;
+    let obj = &open_record(rec, key)?;
     if let Some(c) = spec.cols.iter().find(|c| !col_kind(spec.table, c).accepts(obj.get(**c))) {
         return Err(format!("[SYNC] BAD_VALUE {}.{c}", spec.table));
     }
@@ -1799,10 +2075,13 @@ fn apply_entity(conn: &Connection, key: &[u8; 32], spec: &EntitySpec, rec: &Sync
 
 /// The tombstones in `records` that are about to delete a live row: what
 /// `apply_tombstone` does, looked up first, so a profile can be kept as it is
-/// before the merge deletes from it (vault_backup.rs). One held already
-/// changes nothing here, however often it comes.
-fn rows_to_delete<'a>(conn: &Connection, records: &'a [SyncRecord]) -> Vec<&'a SyncRecord> {
-    records.iter().filter(|r| deletes_a_row(conn, r) && !approvals::deletion_is_held(conn, r)).collect()
+/// before the merge deletes from it (vault_backup.rs). One held already, or
+/// that nobody vouches for, changes nothing here, however often it comes.
+fn rows_to_delete<'a>(conn: &Connection, key: &[u8; 32], records: &'a [SyncRecord]) -> Vec<&'a SyncRecord> {
+    records
+        .iter()
+        .filter(|r| deletes_a_row(conn, r) && deletion_is_vouched(key, r) && !approvals::deletion_is_held(conn, key, r))
+        .collect()
 }
 
 fn deletes_a_row(conn: &Connection, r: &SyncRecord) -> bool {
@@ -1830,6 +2109,9 @@ fn keep_put_back_rows(conn: &Connection, key: &[u8; 32], hlc: &hlc::Hlc, records
         // (A viewer's merge keeps their secrets anyway, and lands the rest.)
         let viewer = approvals::is_viewer(conn);
         for rec in records.iter().filter(|r| sane_record(r) && (deletes_a_row(conn, r) || (!viewer && empties_a_secret(conn, key, r)))) {
+            if approvals::ready(conn) {
+                approvals::drop_question(conn, &rec.uuid)?;
+            }
             n += conn
                 .execute(
                     &format!("UPDATE {} SET updated_at=?1 WHERE uuid=?2", rec.entity_type),
@@ -1919,6 +2201,35 @@ struct SyncReport {
     /// file name (vault_backup.rs). None when nothing was deleted or no copy
     /// could be made.
     backup: Option<String>,
+    /// Why its second round (`Again`) failed. All of the above is what the first
+    /// one did, which stands.
+    trouble: Option<String>,
+}
+
+impl SyncReport {
+    /// This round and the one right after it.
+    fn and(self, second: Result<SyncReport, String>) -> SyncReport {
+        match second {
+            Ok(second) => SyncReport {
+                pushed: self.pushed + second.pushed,
+                pulled: self.pulled + second.pulled,
+                key_change: second.key_change,
+                removed: self.removed + second.removed,
+                emptied: self.emptied + second.emptied,
+                backup: second.backup.or(self.backup),
+                trouble: None,
+            },
+            Err(e) => SyncReport { trouble: Some(e), ..self },
+        }
+    }
+
+    /// For what can't go on after half a sync.
+    fn whole(self) -> Result<SyncReport, String> {
+        match self.trouble {
+            Some(e) => Err(e),
+            None => Ok(self),
+        }
+    }
 }
 
 // A personal profile's DEK, sealed under the profile's OWN password, rides the
@@ -2185,6 +2496,13 @@ fn pushed_through_after(previous: &str, sent: &[SyncRecord], pushed: bool, clock
     latest.min(clock).to_string()
 }
 
+/// This device's clock at a collection made now, for `pushed_through_after`:
+/// whatever is edited later is stamped above it. It stops short of a row that
+/// is held back, which has to go up once that is over.
+fn end_of_collection(conn: &Connection, hlc: &hlc::Hlc) -> String {
+    approvals::held_back(conn).into_values().fold(hlc.tick(), |clock, asked_at| clock.min(asked_at))
+}
+
 fn key_tag(key: &[u8; 32]) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
@@ -2271,38 +2589,50 @@ async fn sync_with(
         }
     }
 
-    let (report, reset) = sync_round(app, db_state, cloud, session, &profile, unlinked, generation, true).await?;
-    if !reset {
-        return Ok(report);
+    let (report, again) = sync_round(app, db_state, cloud, session, &profile, unlinked, generation, true).await?;
+    let use_cursor = match again {
+        None => return Ok(report),
+        Some(Again::InFull) => false,
+        Some(Again::Changes) => true,
+    };
+    let second = sync_round(app, db_state, cloud, session, &profile, unlinked, generation, use_cursor).await.map(|(second, _)| second);
+    // Locked meanwhile: what the first round did isn't on screen any more.
+    if second.is_err() {
+        db_state.still_open(generation)?;
     }
-    // The server answered a delta request in full: the partition was deleted
-    // and made again (or restored), so it may lack what earlier rounds pushed
-    // as changes only. Push and pull everything now.
-    let (again, _) = sync_round(app, db_state, cloud, session, &profile, unlinked, generation, false).await?;
-    Ok(SyncReport {
-        pushed: report.pushed + again.pushed,
-        pulled: report.pulled + again.pulled,
-        key_change: again.key_change,
-        removed: report.removed + again.removed,
-        emptied: report.emptied + again.emptied,
-        backup: again.backup.or(report.backup),
-    })
+    Ok(report.and(second))
+}
+
+/// Why one round of a sync is followed by another at once.
+enum Again {
+    /// The server answered a delta request in full: the partition was deleted
+    /// and made again (or restored), so it may lack what earlier rounds pushed
+    /// as changes only. Everything goes up and comes down now.
+    InFull,
+    /// Edits made here went into what the round brought (`with_edits_here`),
+    /// and only now have a stamp to go up with. Until they have, the next edit
+    /// of the row on another device takes them away.
+    Changes,
 }
 
 /// What a merge did to the open profile.
 struct Merged {
     /// Records it couldn't apply (see `apply_remote_records`).
     skipped: usize,
+    /// Rows that go up again to get their name (`name_rows`).
+    named: usize,
+    /// Rows that go up again with edits made here in them (`with_edits_here`).
+    with_edits: usize,
     removed: usize,
     emptied: usize,
     backup: Option<String>,
 }
 
-/// Merges a sync's answer into the open vault. A record proves nothing about
-/// who sent it, so before one deletes a row or empties a saved key or password
-/// the profile is kept as it stands (vault_backup.rs); the file on disk is
-/// still the state from before this merge. `vault` is that file, and
-/// `put_back` that a kept copy has just been made the profile again.
+/// Merges a sync's answer into the open vault. A record says that a device with
+/// the key made it, not whose or why, so before one deletes a row or empties a
+/// saved key or password the profile is kept as it stands (vault_backup.rs); the
+/// file on disk is still the state from before this merge. `vault` is that file,
+/// and `put_back` that a kept copy has just been made the profile again.
 fn merge_answer(
     conn: &Connection,
     key: &[u8; 32],
@@ -2314,7 +2644,7 @@ fn merge_answer(
     if put_back {
         keep_put_back_rows(conn, key, hlc, records)?;
     }
-    let to_delete = rows_to_delete(conn, records);
+    let to_delete = rows_to_delete(conn, key, records);
     let to_empty = rows_to_empty(conn, key, records);
     let mut backup = None;
     if to_delete.len() + to_empty > 0 {
@@ -2324,16 +2654,21 @@ fn merge_answer(
             Err(e) => eprintln!("[SYNC] no copy of the profile before a merge that deletes: {e}"),
         }
     }
+    let edited: Vec<&SyncRecord> =
+        records.iter().filter(|r| !r.deleted && sane_record(r) && edited_since_asked(conn, r).is_some()).collect();
     let skipped = apply_remote_records(conn, key, records, hlc)?;
+    let named = name_rows(conn, key, records)?;
+    // (Not one that joined the question instead of settling it.)
+    let with_edits = edited.iter().filter(|r| approvals::question(conn, &r.entity_type, &r.uuid).is_none()).count();
     let emptied = if approvals::profile_is_shared(conn) { 0 } else { to_empty };
     // What is really gone: a shared profile holds some deletions for the user.
     let removed = to_delete.iter().filter(|r| !deletes_a_row(conn, r)).count();
-    Ok(Merged { skipped, removed, emptied, backup })
+    Ok(Merged { skipped, named, with_edits, removed, emptied, backup })
 }
 
 /// One exchange of `sync_with`: from the open profile's `SyncCursor` when
-/// `use_cursor` and there is one, in full otherwise. Also says whether the
-/// server had to answer a delta request in full (its partition was reset).
+/// `use_cursor` and there is one, in full otherwise. Also says whether another
+/// one should follow.
 #[allow(clippy::too_many_arguments)]
 async fn sync_round(
     app: &tauri::AppHandle,
@@ -2344,7 +2679,7 @@ async fn sync_round(
     unlinked: bool,
     generation: u64,
     use_cursor: bool,
-) -> Result<(SyncReport, bool), String> {
+) -> Result<(SyncReport, Option<Again>), String> {
     // Snapshot the profile DEK + clock and serialise local records, then DROP
     // all locks before the network round-trip (never hold a std Mutex across
     // .await). Per-entity blobs are encrypted with the DEK — NOT the vault
@@ -2422,9 +2757,8 @@ async fn sync_round(
         // without a cursor.
         let since = cursor.as_ref().map(|c| c.pushed_through.as_str()).unwrap_or("");
         let records = collect_local_records(conn, &dek, since)?;
-        // Under the same lock: whatever is edited after the collection is
-        // stamped above this (`pushed_through_after`).
-        let clock = hlc.tick();
+        // Under the same lock.
+        let clock = end_of_collection(conn, &hlc);
         let escrow_at = escrow_stamp(conn);
         (records, dek, hlc, share, cloud_profile, master_key, salt, key_change, partition, cursor, clock, escrow_at)
     };
@@ -2485,6 +2819,7 @@ async fn sync_round(
     let pulled = exchange.records.len();
     // The server couldn't answer from the cursor: start over (`sync_with`).
     let reset = exchange.full && pull_from.is_some();
+    let in_full = exchange.full || pull_from.is_none();
     let server_has = exchange.records.iter().map(|r| (r.uuid.clone(), r.updated_at.clone())).collect();
 
     // On the blocking pool, as a save is: a large answer holds the vault's lock
@@ -2505,6 +2840,9 @@ async fn sync_round(
             still_at(&current, generation)?;
             let before = saved_rules(conn);
             let merged = merge_answer(conn, &dek, &records, &hlc, vault.as_deref().map_err(String::as_str), put_back)?;
+            if in_full {
+                approvals::drop_questions_but(conn, &records)?;
+            }
             if unlinked {
                 link_profile_server(conn, &base)?;
             }
@@ -2531,11 +2869,13 @@ async fn sync_round(
     //
     // Only with a server that keeps cursors: one that doesn't (an older
     // or a self-hosted server) can't say when it lost what it was sent,
-    // so every round with it stays a full one, both ways, as before.
+    // so every round with it stays a full one, both ways, as before. The next
+    // one is that too when rows wait to go up with their name (`name_rows`):
+    // their stamps are older than what this cursor would start from.
     let previous = cursor.as_ref().map(|c| c.pushed_through.as_str()).unwrap_or("");
     let pushed_through = pushed_through_after(previous, &records, pushes, &clock);
     *db_state.sync_cursor.lock().map_err(|_| "[STATE] LOCK_SYNC_CURSOR")? = match exchange.cursor {
-        Some(server_cursor) if !reset => Some(SyncCursor {
+        Some(server_cursor) if !reset && merged.named == 0 => Some(SyncCursor {
             generation,
             server: session.base().to_string(),
             account: session.account_tag(),
@@ -2560,8 +2900,13 @@ async fn sync_round(
             vault_backup::clear_put_back(path);
         }
     }
+    let again = if reset {
+        Some(Again::InFull)
+    } else {
+        (pushes && merged.with_edits > 0).then_some(Again::Changes)
+    };
     let Merged { removed, emptied, backup, .. } = merged;
-    Ok((SyncReport { pushed, pulled, key_change, removed, emptied, backup }, reset))
+    Ok((SyncReport { pushed, pulled, key_change, removed, emptied, backup, trouble: None }, again))
 }
 
 #[derive(serde::Serialize)]
@@ -2634,6 +2979,12 @@ fn sync_diff(
             }
             diff.needs_push += 1;
         } else {
+            // Gone here and there. The two deletions can have two stamps for
+            // good: one that nobody vouches for isn't noted here.
+            if here.is_some_and(|r| r.deleted) && there.is_some_and(|r| r.deleted) {
+                diff.in_sync += 1;
+                continue;
+            }
             // Deleted before this device had it: there is nothing to delete
             // here, and the merge doesn't note it (`apply_tombstone`).
             let never_here = here.is_none() && there.is_some_and(|r| r.deleted);
@@ -3050,11 +3401,7 @@ fn take_pending_key(conn: &Connection, fingerprint: &str) -> Result<(), String> 
         .query_row("SELECT value FROM sync_meta WHERE key='share_role'", [], |r| r.get(0))
         .unwrap_or_else(|_| "user".to_string());
     let tx = conn.unchecked_transaction().map_err(|e| format!("[SHARE] TX: {e}"))?;
-    tx.execute(
-        "INSERT INTO sync_meta(key,value) VALUES('dek',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-        [&pending],
-    )
-    .map_err(|e| format!("[SHARE] SET_DEK: {e}"))?;
+    replace_dek(&tx, &pending)?;
     tx.execute("DELETE FROM sync_meta WHERE key='pending_dek'", [])
         .map_err(|e| format!("[SHARE] CLEAR_PENDING: {e}"))?;
     if role != "user" {
@@ -3936,11 +4283,7 @@ async fn rotate_share_dek(
         // The new key, the members' first-seen keys and every row marked to go
         // out again under it, together or not at all.
         let tx = conn.unchecked_transaction().map_err(|e| format!("[SHARE] TX: {e}"))?;
-        tx.execute(
-            "INSERT INTO sync_meta(key,value) VALUES('dek',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            [&hex::encode(fresh)],
-        )
-        .map_err(|e| format!("[SHARE] SET_DEK: {e}"))?;
+        replace_dek(&tx, &hex::encode(fresh))?;
         tx.execute("DELETE FROM sync_meta WHERE key='key_replace_due'", [])
             .map_err(|e| format!("[SHARE] KEY_DUE: {e}"))?;
         for (email, key) in &first_seen {
@@ -3953,19 +4296,35 @@ async fn rotate_share_dek(
     Ok(RevokeResult { left_out, first_seen: first_seen.into_iter().map(|(email, _)| email).collect() })
 }
 
+/// Puts a new key in the place of the open profile's, and what is held under
+/// the new one too.
+fn replace_dek(conn: &Connection, new: &str) -> Result<(), String> {
+    let old: Option<String> = conn.query_row("SELECT value FROM sync_meta WHERE key='dek'", [], |r| r.get(0)).ok();
+    if let Some(old) = old.filter(|_| approvals::ready(conn)) {
+        approvals::reseal_held(conn, &hex_to_32(&old)?, &hex_to_32(new)?)?;
+    }
+    conn.execute(
+        "INSERT INTO sync_meta(key,value) VALUES('dek',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        [new],
+    )
+    .map(|_| ())
+    .map_err(|e| format!("[SHARE] SET_DEK: {e}"))
+}
+
 /// Marks every synced row to go out again after its share's key is replaced.
 /// The server keeps the copy it has unless a push carries a newer stamp, so
 /// otherwise everything nobody edited since would stay sealed with the old
 /// key, which no one invited later can open. The newer stamp is the smallest
 /// step up (the same moment and device, the counter one higher), so a real
 /// edit made since, anywhere, still wins. Runs with the merge flag on, so no
-/// trigger takes it for an edit.
+/// trigger takes it for an edit. Deletions go too: the new key vouches for them
+/// from now on (`vouched_stamp`).
 fn bump_for_new_key(conn: &Connection) -> Result<usize, String> {
     conn.execute("INSERT INTO sync_flags(key,val) VALUES('merge',1) ON CONFLICT(key) DO UPDATE SET val=1", [])
         .map_err(|e| format!("[SHARE] BUMP_FLAG: {e}"))?;
     let bumped = (|| {
         let mut n = 0;
-        for t in SYNCED_TABLES {
+        for t in SYNCED_TABLES.iter().chain(&["sync_tombstones"]) {
             n += conn
                 .execute(
                     &format!(
@@ -4073,7 +4432,7 @@ async fn replace_share_key(
     share_id: &str,
     generation: u64,
 ) -> Result<RevokeResult, String> {
-    sync_with(app, db_state, cloud, session, Some(generation)).await?;
+    sync_with(app, db_state, cloud, session, Some(generation)).await?.whole()?;
     let name = {
         let conn_g = db_state.conn.lock().map_err(|_| "[STATE] LOCK_CONN")?;
         let conn = conn_g.as_ref().ok_or("[STATE] DB_NOT_OPEN")?;
@@ -4095,7 +4454,7 @@ async fn replace_share_key(
     };
     let result = rotate_share_dek(app, db_state, cloud, session, share_id, &name, generation).await?;
     // The rows are marked by now, so if this upload fails, the next sync does it.
-    if let Err(e) = sync_with(app, db_state, cloud, session, Some(generation)).await {
+    if let Err(e) = sync_with(app, db_state, cloud, session, Some(generation)).await.and_then(SyncReport::whole) {
         eprintln!("[SHARE] uploading under the new key failed, the next sync tries again: {e}");
     }
     Ok(result)
@@ -4326,35 +4685,56 @@ fn leave_share_locally(conn: &Connection, share_id: &str, role: &str, hlc: &hlc:
     Ok(())
 }
 
-/// What is held in the open shared profile: deletions
-/// (approvals::hold_deletions) and records that would empty a secret
+/// What is held in the open profile: deletions (approvals::hold_deletions) and
+/// records that would empty a secret or make one row into another
 /// (approvals::hold_wipe).
 #[tauri::command]
 async fn held_deletions_list(db_state: tauri::State<'_, DbState>) -> Result<Vec<approvals::HeldDeletion>, String> {
     let conn_g = db_state.conn.lock().map_err(|_| "[STATE] LOCK_CONN")?;
     let conn = conn_g.as_ref().ok_or("[STATE] DB_NOT_OPEN")?;
-    Ok(approvals::held_deletions(conn))
+    let (dek, _) = get_or_create_dek(conn)?;
+    Ok(approvals::held_deletions(conn, &dek))
 }
 
-/// The user's call on what is held in a shared profile: `delete_them` deletes
-/// those rows here too, and empties what was emptied. Otherwise they stay as
-/// they are, with a stamp newer than the deletion's or the record's, so the
-/// next sync brings them back for everyone.
+/// The user's call on what is held, for the items they were shown (`items`,
+/// see `still_as_shown`): more can have come since. `delete_them` deletes those
+/// rows here too, and applies the records. Otherwise they stay as they are, with
+/// a stamp newer than the deletion's or the record's, so the next sync brings
+/// them back for everyone.
 #[tauri::command]
-async fn resolve_held_deletions(db_state: tauri::State<'_, DbState>, delete_them: bool) -> Result<usize, String> {
-    let done = {
+async fn resolve_held_deletions(db_state: tauri::State<'_, DbState>, items: Vec<(String, String)>, delete_them: bool) -> Result<usize, String> {
+    let (done, failed) = {
         let conn_g = db_state.conn.lock().map_err(|_| "[STATE] LOCK_CONN")?;
         let conn = conn_g.as_ref().ok_or("[STATE] DB_NOT_OPEN")?;
         let hlc = db_state.hlc.lock().map_err(|_| "[STATE] LOCK_HLC")?.as_ref().ok_or("[SYNC] NO_HLC")?.clone();
         let (dek, _) = get_or_create_dek(conn)?;
-        resolve_held(conn, &dek, &hlc, delete_them)?
+        resolve_held(conn, &dek, &hlc, &still_as_shown(conn, items), delete_them)?
     };
     save_vault_async(&db_state).await?;
-    Ok(done)
+    match failed {
+        Some(e) => Err(format!("not all of it could be done here, and what couldn't is still held: {e}")),
+        None => Ok(done),
+    }
 }
 
-fn resolve_held(conn: &Connection, key: &[u8; 32], hlc: &hlc::Hlc, delete_them: bool) -> Result<usize, String> {
-    let held: Vec<(String, String, String)> = {
+/// Of the items the user was shown, each a row and the stamp of what is held for
+/// it, the rows that still have that one. Where something newer took its place
+/// since, the answer isn't about that, and it is asked again.
+fn still_as_shown(conn: &Connection, items: Vec<(String, String)>) -> Vec<String> {
+    let held = approvals::held_stamps(conn);
+    items.into_iter().filter(|(uuid, at)| held.get(uuid) == Some(at)).map(|(uuid, _)| uuid).collect()
+}
+
+/// How many of `uuids` are settled now, and the first error if some couldn't be:
+/// those are still held.
+fn resolve_held(
+    conn: &Connection,
+    key: &[u8; 32],
+    hlc: &hlc::Hlc,
+    uuids: &[String],
+    delete_them: bool,
+) -> Result<(usize, Option<String>), String> {
+    let mut held: Vec<(String, String, String)> = {
         let mut stmt = conn
             .prepare("SELECT uuid, entity_type, updated_at FROM held_deletions")
             .map_err(|e| format!("[SYNC] HELD: {e}"))?;
@@ -4363,13 +4743,16 @@ fn resolve_held(conn: &Connection, key: &[u8; 32], hlc: &hlc::Hlc, delete_them: 
             .map_err(|e| format!("[SYNC] HELD: {e}"))?;
         rows.filter_map(Result::ok).collect()
     };
-    let wipes = approvals::held_wipes(conn);
+    held.retain(|(uuid, ..)| uuids.contains(uuid));
+    let mut wipes = approvals::held_wipes(conn);
+    wipes.retain(|rec| uuids.contains(&rec.uuid));
     // Like a merge: the triggers stay out of it (no tombstone of our own for a
     // deletion, no stamp for a kept row but the one set here).
     conn.execute("INSERT INTO sync_flags(key,val) VALUES('merge',1) ON CONFLICT(key) DO UPDATE SET val=1", [])
         .map_err(|e| format!("[SYNC] MERGE_ON: {e}"))?;
-    let done = (|| -> Result<usize, String> {
+    let done = (|| -> Result<(usize, Option<String>), String> {
         let tx = conn.unchecked_transaction().map_err(|e| format!("[SYNC] TX_BEGIN: {e}"))?;
+        let mut failed: Vec<(&String, String)> = Vec::new();
         for (uuid, entity_type, stamp) in &held {
             if !SYNCED_TABLES.contains(&entity_type.as_str()) {
                 continue;
@@ -4382,8 +4765,14 @@ fn resolve_held(conn: &Connection, key: &[u8; 32], hlc: &hlc::Hlc, delete_them: 
                     deleted: true,
                     blob: None,
                 };
+                // Nobody vouched for it but the user, just now: it is this
+                // device's own deletion, and goes up as one. Not of a row
+                // that was edited since.
+                let now = stamp_past(&hlc.tick(), stamp);
+                let own = (!deletion_is_vouched(key, &rec) && deletes_a_row(&tx, &rec)).then(|| SyncRecord { updated_at: now, ..rec.clone() });
+                let rec = own.unwrap_or(rec);
                 if let Err(e) = in_savepoint(&tx, || apply_tombstone(&tx, &rec))? {
-                    eprintln!("[SYNC] held deletion not applied uuid={uuid}: {e}");
+                    failed.push((uuid, e));
                 }
             } else {
                 tx.execute(
@@ -4394,17 +4783,39 @@ fn resolve_held(conn: &Connection, key: &[u8; 32], hlc: &hlc::Hlc, delete_them: 
             }
         }
         let mut fixups = Vec::new();
+        let mut watched = Vec::new();
+        let shared = approvals::profile_is_shared(&tx);
+        let viewer = approvals::is_viewer(&tx);
         for rec in &wipes {
             let Some(spec) = ENTITIES.iter().find(|s| s.table == rec.entity_type) else { continue };
             if delete_them {
                 // As the merge would have: whatever else the record changes
-                // that runs by itself is still held.
-                let watch = approvals::watches(spec.table);
+                // that runs by itself is still held in a shared profile, and a
+                // viewer keeps theirs.
+                let watch = shared && approvals::watches(spec.table);
                 let before = if watch { approvals::snapshot(&tx, spec.table, &rec.uuid) } else { None };
-                match apply_entity(&tx, key, spec, rec, false, &mut fixups) {
-                    Ok(()) if watch => approvals::hold_changes(&tx, spec.table, &rec.uuid, before.as_ref())?,
-                    Ok(()) => {}
-                    Err(e) => eprintln!("[SYNC] held record not applied uuid={}: {e}", rec.uuid),
+                let replaced = replaces_a_row(&tx, key, rec);
+                // What was edited here while the question was open stays, and
+                // comes with a new stamp.
+                let both = with_edits_here(&tx, key, hlc, rec);
+                let stamped = matches!(both, Ok(Some(_)));
+                let landed = both.and_then(|both| apply_entity(&tx, key, spec, both.as_ref().unwrap_or(rec), viewer, &mut fixups));
+                match landed {
+                    Ok(()) => {
+                        if watch {
+                            watched.push((spec.table, &rec.uuid, before));
+                        }
+                        // As with a deletion: the user's word is what this is
+                        // now, and the other devices needn't ask again.
+                        if replaced && !viewer && !stamped {
+                            tx.execute(
+                                &format!("UPDATE {} SET updated_at=?1 WHERE uuid=?2", spec.table),
+                                rusqlite::params![stamp_past(&hlc.tick(), &rec.updated_at), rec.uuid],
+                            )
+                            .map_err(|e| format!("[SYNC] TAKEN: {e}"))?;
+                        }
+                    }
+                    Err(e) => failed.push((&rec.uuid, e)),
                 }
             } else {
                 tx.execute(
@@ -4416,10 +4827,26 @@ fn resolve_held(conn: &Connection, key: &[u8; 32], hlc: &hlc::Hlc, delete_them: 
         }
         repair_links(&tx, fixups);
         restore_links(&tx)?;
-        tx.execute("DELETE FROM held_deletions", []).map_err(|e| format!("[SYNC] HELD_CLEAR: {e}"))?;
-        tx.execute("DELETE FROM held_wipes", []).map_err(|e| format!("[SYNC] HELD_CLEAR: {e}"))?;
+        // Not before its links are back: a server whose jump host isn't would
+        // look moved.
+        for (table, uuid, before) in &watched {
+            approvals::hold_changes(&tx, table, uuid, before.as_ref())?;
+        }
+        // These are settled, and so is what isn't asked about any more: its row
+        // is gone, or was edited since.
+        let asked: std::collections::HashSet<String> = approvals::held_deletions(&tx, key).into_iter().map(|h| h.uuid).collect();
+        for table in ["held_deletions", "held_wipes"] {
+            let rows: Vec<String> = tx
+                .prepare(&format!("SELECT uuid FROM {table}"))
+                .and_then(|mut stmt| stmt.query_map([], |r| r.get(0))?.collect())
+                .map_err(|e| format!("[SYNC] HELD_CLEAR: {e}"))?;
+            let answered = |uuid: &String| uuids.contains(uuid) && !failed.iter().any(|(not, _)| *not == uuid);
+            for uuid in rows.iter().filter(|uuid| answered(uuid) || !asked.contains(*uuid)) {
+                tx.execute(&format!("DELETE FROM {table} WHERE uuid=?1"), [uuid]).map_err(|e| format!("[SYNC] HELD_CLEAR: {e}"))?;
+            }
+        }
         tx.commit().map_err(|e| format!("[SYNC] TX_COMMIT: {e}"))?;
-        Ok(held.len() + wipes.len())
+        Ok((held.len() + wipes.len() - failed.len(), failed.into_iter().next().map(|(_, e)| e)))
     })();
     let _ = conn.execute("UPDATE sync_flags SET val=0 WHERE key='merge'", []);
     done
@@ -4608,7 +5035,7 @@ mod sync_engine_tests {
         apply_remote_records(&b, &KEY, &recs, &hb).unwrap();
         let held: Vec<String> = approvals::held_for(&b, &uuid).into_iter().collect();
         assert_eq!(held, vec!["moved:old.example:22", "run_on_connect"]);
-        assert_eq!(approvals::target_words(&b, &uuid).as_deref(), Some("old.example:22 through hop"));
+        assert_eq!(approvals::target_words(&b, &uuid).as_deref(), Some("old.example:22 through hop (j.example:22)"));
 
         // A record that doesn't touch the address holds nothing new.
         approvals::allow(&b, &uuid, &[]).unwrap();
@@ -4678,6 +5105,32 @@ mod sync_engine_tests {
         a.execute("UPDATE servers SET jump_host_id=9999 WHERE name='web'", []).unwrap();
         let err = resolve_node_auth_for_monitor(&a, id("web")).err().unwrap();
         assert!(err.contains("isn't there any more"), "{err}");
+    }
+
+    // What was opened from a server goes back only to that one. Behind a jump host
+    // whose entry got another address, the same address is another machine.
+    #[test]
+    fn the_way_to_a_server_is_another_once_its_jump_host_has_moved() {
+        let (a, _h) = device("A");
+        a.execute("INSERT INTO servers(name,host,port) VALUES('hop','j.example',22)", []).unwrap();
+        let id: i32 = a.query_row("SELECT id FROM servers", [], |r| r.get(0)).unwrap();
+        let db = StdMutex::new(Some(a));
+        let way = |change: &str| {
+            db.lock().unwrap().as_ref().unwrap().execute(&format!("UPDATE servers SET {change}"), []).unwrap();
+            way_there(&db, Some(id), None)
+        };
+        let mut last = way("name='hop'");
+        // A new name, and what the server form saves for "no proxy".
+        for same in ["name='bastion'", "proxy_type='none', proxy_host='', proxy_port=1080"] {
+            assert_eq!(way(same), last, "{same}");
+        }
+        for other in ["host='k.example'", "port=2222", "proxy_type='socks5', proxy_host='p.example'", "proxy_host='q.example'"] {
+            let now = way(other);
+            assert_ne!(now, last, "{other}");
+            last = now;
+        }
+        let proxy = dial::Proxy::of_row(Some("http"), Some("p.example"), None).unwrap();
+        assert_ne!(way_there(&db, None, proxy.as_ref()), way_there(&db, None, None));
     }
 
     fn device(node: &str) -> (Connection, std::sync::Arc<hlc::Hlc>) {
@@ -5007,7 +5460,7 @@ mod sync_engine_tests {
         let (p, _hp) = device("P");
         p.execute("INSERT INTO servers(name,host,port) VALUES('s','h',22)", []).unwrap();
         let mut from_peer = collect_local_records(&p, &KEY, "").unwrap();
-        from_peer[0].updated_at = ahead(60 * 60 * 1000);
+        restamp(&mut from_peer[0], ahead(60 * 60 * 1000));
         assert_eq!(apply_remote_records(&a, &KEY, &from_peer, &ha).unwrap(), 0);
 
         let collected = collect_local_records(&a, &KEY, "").unwrap();
@@ -5156,7 +5609,7 @@ mod sync_engine_tests {
                 let mut obj: serde_json::Value = serde_json::from_slice(&plain).unwrap();
                 obj.as_object_mut().unwrap().remove("position");
                 r.blob = Some(encrypt_entity(&serde_json::to_vec(&obj).unwrap(), &KEY).unwrap());
-                r.updated_at = format!("{ahead:015}:00000:zzz");
+                restamp(r, format!("{ahead:015}:00000:zzz"));
             }
         }
         apply_remote_records(&b, &KEY, &recs, &hb).unwrap();
@@ -5188,7 +5641,7 @@ mod sync_engine_tests {
             let mut obj: serde_json::Value = serde_json::from_slice(&decrypt_entity(r.blob.as_deref().unwrap(), &KEY).unwrap()).unwrap();
             assert!(obj.as_object_mut().unwrap().remove("protocol").is_some(), "a current peer always sends the key");
             r.blob = Some(encrypt_entity(&serde_json::to_vec(&obj).unwrap(), &KEY).unwrap());
-            r.updated_at = format!("{ahead:015}:00000:zzz");
+            restamp(r, format!("{ahead:015}:00000:zzz"));
         }
         apply_remote_records(&b, &KEY, &recs, &hb).unwrap();
         let host: String = b.query_row("SELECT host FROM servers WHERE name='win'", [], |r| r.get(0)).unwrap();
@@ -5200,7 +5653,7 @@ mod sync_engine_tests {
         let later = ahead + 60_000;
         let mut recs = collect_local_records(&a, &KEY, "").unwrap();
         for r in recs.iter_mut().filter(|r| r.entity_type == "servers") {
-            r.updated_at = format!("{later:015}:00000:zzz");
+            restamp(r, format!("{later:015}:00000:zzz"));
         }
         apply_remote_records(&b, &KEY, &recs, &hb).unwrap();
         assert_eq!(proto(&b), None, "NULL from a current peer makes it SSH again");
@@ -5225,7 +5678,7 @@ mod sync_engine_tests {
             let mut obj: serde_json::Value = serde_json::from_slice(&decrypt_entity(r.blob.as_deref().unwrap(), &KEY).unwrap()).unwrap();
             assert!(obj.as_object_mut().unwrap().remove("scope").is_some(), "a current peer always sends the key");
             r.blob = Some(encrypt_entity(&serde_json::to_vec(&obj).unwrap(), &KEY).unwrap());
-            r.updated_at = format!("{ahead:015}:00000:zzz");
+            restamp(r, format!("{ahead:015}:00000:zzz"));
         }
         apply_remote_records(&b, &KEY, &recs, &hb).unwrap();
         let content: String = b.query_row("SELECT content FROM commands WHERE title='restart'", [], |r| r.get(0)).unwrap();
@@ -5237,7 +5690,7 @@ mod sync_engine_tests {
         let later = ahead + 60_000;
         let mut recs = collect_local_records(&a, &KEY, "").unwrap();
         for r in recs.iter_mut().filter(|r| r.entity_type == "commands") {
-            r.updated_at = format!("{later:015}:00000:zzz");
+            restamp(r, format!("{later:015}:00000:zzz"));
         }
         apply_remote_records(&b, &KEY, &recs, &hb).unwrap();
         assert_eq!(got(&b), None, "NULL from a current peer is all servers again");
@@ -5281,7 +5734,7 @@ mod sync_engine_tests {
             let mut obj: serde_json::Value = serde_json::from_slice(&decrypt_entity(r.blob.as_deref().unwrap(), &KEY).unwrap()).unwrap();
             assert!(obj.as_object_mut().unwrap().remove("run_on_connect_every").is_some(), "a current peer always sends the key");
             r.blob = Some(encrypt_entity(&serde_json::to_vec(&obj).unwrap(), &KEY).unwrap());
-            r.updated_at = format!("{ahead:015}:00000:zzz");
+            restamp(r, format!("{ahead:015}:00000:zzz"));
         }
         apply_remote_records(&b, &KEY, &recs, &hb).unwrap();
         let host: String = b.query_row("SELECT host FROM servers WHERE name='web'", [], |r| r.get(0)).unwrap();
@@ -5293,7 +5746,7 @@ mod sync_engine_tests {
         let later = ahead + 60_000;
         let mut recs = collect_local_records(&a, &KEY, "").unwrap();
         for r in recs.iter_mut().filter(|r| r.entity_type == "servers") {
-            r.updated_at = format!("{later:015}:00000:zzz");
+            restamp(r, format!("{later:015}:00000:zzz"));
         }
         apply_remote_records(&b, &KEY, &recs, &hb).unwrap();
         assert_eq!(got(&b), Some(0), "off from a current peer is off");
@@ -5333,7 +5786,7 @@ mod sync_engine_tests {
             let mut obj: serde_json::Value = serde_json::from_slice(&decrypt_entity(r.blob.as_deref().unwrap(), &KEY).unwrap()).unwrap();
             assert!(obj.as_object_mut().unwrap().remove("auto_open").is_some(), "a current peer always sends the key");
             r.blob = Some(encrypt_entity(&serde_json::to_vec(&obj).unwrap(), &KEY).unwrap());
-            r.updated_at = format!("{ahead:015}:00000:zzz");
+            restamp(r, format!("{ahead:015}:00000:zzz"));
         }
         apply_remote_records(&b, &KEY, &recs, &hb).unwrap();
         let host: String = b.query_row("SELECT host FROM servers WHERE name='web'", [], |r| r.get(0)).unwrap();
@@ -5345,7 +5798,7 @@ mod sync_engine_tests {
         let later = ahead + 60_000;
         let mut recs = collect_local_records(&a, &KEY, "").unwrap();
         for r in recs.iter_mut().filter(|r| r.entity_type == "servers") {
-            r.updated_at = format!("{later:015}:00000:zzz");
+            restamp(r, format!("{later:015}:00000:zzz"));
         }
         apply_remote_records(&b, &KEY, &recs, &hb).unwrap();
         assert_eq!(got(&b, "web"), Some(0), "off from a current peer is off");
@@ -5369,7 +5822,7 @@ mod sync_engine_tests {
             let mut obj: serde_json::Value = serde_json::from_slice(&decrypt_entity(r.blob.as_deref().unwrap(), &KEY).unwrap()).unwrap();
             obj.as_object_mut().unwrap().insert("auto_open".into(), json!("yes"));
             r.blob = Some(encrypt_entity(&serde_json::to_vec(&obj).unwrap(), &KEY).unwrap());
-            r.updated_at = format!("{later2:015}:00000:zzz");
+            restamp(r, format!("{later2:015}:00000:zzz"));
         }
         let _ = apply_remote_records(&b, &KEY, &recs, &hb);
         assert_eq!(got(&b, "web"), Some(0), "the bad record didn't land");
@@ -5389,7 +5842,7 @@ mod sync_engine_tests {
         let edited = |rec: &SyncRecord, stamp: u64, edit: &dyn Fn(&mut serde_json::Map<String, serde_json::Value>)| {
             let mut obj: serde_json::Value = serde_json::from_slice(&decrypt_entity(rec.blob.as_deref().unwrap(), &KEY).unwrap()).unwrap();
             edit(obj.as_object_mut().unwrap());
-            SyncRecord { updated_at: ahead(stamp), blob: Some(encrypt_entity(&serde_json::to_vec(&obj).unwrap(), &KEY).unwrap()), ..rec.clone() }
+            resealed(SyncRecord { updated_at: ahead(stamp), blob: Some(encrypt_entity(&serde_json::to_vec(&obj).unwrap(), &KEY).unwrap()), ..rec.clone() })
         };
         let recs = collect_local_records(&a, &KEY, "").unwrap();
         let older = edited(live(&recs, "servers"), 60_000, &|o| {
@@ -5426,7 +5879,7 @@ mod sync_engine_tests {
         let edited = |rec: &SyncRecord, stamp: u64, edit: &dyn Fn(&mut serde_json::Map<String, serde_json::Value>)| {
             let mut obj: serde_json::Value = serde_json::from_slice(&decrypt_entity(rec.blob.as_deref().unwrap(), &KEY).unwrap()).unwrap();
             edit(obj.as_object_mut().unwrap());
-            SyncRecord { updated_at: ahead(stamp), blob: Some(encrypt_entity(&serde_json::to_vec(&obj).unwrap(), &KEY).unwrap()), ..rec.clone() }
+            resealed(SyncRecord { updated_at: ahead(stamp), blob: Some(encrypt_entity(&serde_json::to_vec(&obj).unwrap(), &KEY).unwrap()), ..rec.clone() })
         };
         let recs = collect_local_records(&a, &KEY, "").unwrap();
         let older = edited(live(&recs, "servers"), 60_000, &|o| {
@@ -5477,7 +5930,7 @@ mod sync_engine_tests {
             let mut obj: serde_json::Value = serde_json::from_slice(&decrypt_entity(r.blob.as_deref().unwrap(), &KEY).unwrap()).unwrap();
             assert!(obj.as_object_mut().unwrap().remove("serial").is_some(), "a current peer always sends the key");
             r.blob = Some(encrypt_entity(&serde_json::to_vec(&obj).unwrap(), &KEY).unwrap());
-            r.updated_at = format!("{ahead:015}:00000:zzz");
+            restamp(r, format!("{ahead:015}:00000:zzz"));
         }
         apply_remote_records(&b, &KEY, &recs, &hb).unwrap();
         let host: String = b.query_row("SELECT host FROM servers WHERE name='console'", [], |r| r.get(0)).unwrap();
@@ -5489,7 +5942,7 @@ mod sync_engine_tests {
         let later = ahead + 60_000;
         let mut recs = collect_local_records(&a, &KEY, "").unwrap();
         for r in recs.iter_mut().filter(|r| r.entity_type == "servers") {
-            r.updated_at = format!("{later:015}:00000:zzz");
+            restamp(r, format!("{later:015}:00000:zzz"));
         }
         apply_remote_records(&b, &KEY, &recs, &hb).unwrap();
         assert_eq!(got(&b), None, "defaults from a current peer are defaults");
@@ -5522,7 +5975,7 @@ mod sync_engine_tests {
             assert!(o.remove("is_secret").is_some(), "a current peer always sends the key");
             assert!(o.remove("tags").is_some(), "a current peer always sends the key");
             r.blob = Some(encrypt_entity(&serde_json::to_vec(&obj).unwrap(), &KEY).unwrap());
-            r.updated_at = format!("{ahead:015}:00000:zzz");
+            restamp(r, format!("{ahead:015}:00000:zzz"));
         }
         apply_remote_records(&b, &KEY, &recs, &hb).unwrap();
         let title: String = b.query_row("SELECT title FROM commands WHERE content='kubectl rollout restart deploy/api'", [], |r| r.get(0)).unwrap();
@@ -5534,7 +5987,7 @@ mod sync_engine_tests {
         let later = ahead + 60_000;
         let mut recs = collect_local_records(&a, &KEY, "").unwrap();
         for r in recs.iter_mut().filter(|r| r.entity_type == "commands") {
-            r.updated_at = format!("{later:015}:00000:zzz");
+            restamp(r, format!("{later:015}:00000:zzz"));
         }
         apply_remote_records(&b, &KEY, &recs, &hb).unwrap();
         assert_eq!(got(&b), (Some(0), None), "clearing from a current peer clears them");
@@ -5729,7 +6182,7 @@ mod sync_engine_tests {
         a.execute("DELETE FROM servers WHERE name >= 's03'", []).unwrap();
         let batch = collect_local_records(&a, &KEY, "").unwrap();
         apply_remote_records(&b, &KEY, &batch, &hb).unwrap();
-        assert_eq!((count(&b, "servers"), approvals::held_deletions(&b).len()), (15, 12));
+        assert_eq!((count(&b, "servers"), approvals::held_deletions(&b, &KEY).len()), (15, 12));
         (a, ha, b, hb, batch)
     }
 
@@ -5812,13 +6265,13 @@ mod sync_engine_tests {
                 let before = row(col);
                 let mut older = full.clone();
                 older.as_object_mut().unwrap().remove(key).unwrap_or_else(|| panic!("{}.{key} isn't sent", spec.table));
-                let rec = SyncRecord {
+                let rec = resealed(SyncRecord {
                     uuid: rec.uuid.clone(),
                     entity_type: rec.entity_type.clone(),
                     updated_at: ahead(1_000 * (n as u64 + 1)),
                     deleted: false,
                     blob: Some(encrypt_entity(older.to_string().as_bytes(), &KEY).unwrap()),
-                };
+                });
                 assert_eq!(apply_remote_records(&b, &KEY, std::slice::from_ref(&rec), &hb).unwrap(), 0);
                 assert_eq!(row("updated_at").as_deref(), Some(rec.updated_at.as_str()), "{}.{key}: the record landed", spec.table);
                 assert_eq!(row(col), before, "{}.{col} was lost", spec.table);
@@ -5905,7 +6358,7 @@ mod sync_engine_tests {
             assert_eq!(count(&b, table), 0);
             assert_ne!(links(&b), whole, "{table}: gone, and so is the link");
             // A third device, with it all along, edited it after the deletion.
-            let rec = SyncRecord { updated_at: ahead(60_000 + u64::from(table == "credentials")), ..rec };
+            let rec = resealed(SyncRecord { updated_at: ahead(60_000 + u64::from(table == "credentials")), ..rec });
             for (c, h) in [(&a, &ha), (&b, &hb)] {
                 assert_eq!(apply_remote_records(c, &KEY, std::slice::from_ref(&rec), h).unwrap(), 0);
                 assert_eq!(links(c), whole, "{table}");
@@ -5931,7 +6384,7 @@ mod sync_engine_tests {
         apply_remote_records(&b, &KEY, &collect_local_records(&a, &KEY, "").unwrap(), &hb).unwrap();
         let (mut a2, mut b2) = (links(&a), links(&b));
         assert_eq!((a2.remove(0).1, b2.remove(0).1), (None, None), "no login while it's gone");
-        let back = SyncRecord { updated_at: ahead(60_000), ..login };
+        let back = resealed(SyncRecord { updated_at: ahead(60_000), ..login });
         for (c, h) in [(&a, &ha), (&b, &hb)] {
             apply_remote_records(c, &KEY, std::slice::from_ref(&back), h).unwrap();
             assert_eq!(links(c), whole);
@@ -5943,7 +6396,7 @@ mod sync_engine_tests {
         apply_remote_records(&b, &KEY, &gone, &hb).unwrap();
         b.execute("UPDATE servers SET auth_type='custom_pass', password='own', credential_id=NULL WHERE name='hop'", []).unwrap();
         apply_remote_records(&a, &KEY, &collect_local_records(&b, &KEY, "").unwrap(), &ha).unwrap();
-        let back = SyncRecord { updated_at: ahead(120_000), ..back };
+        let back = resealed(SyncRecord { updated_at: ahead(120_000), ..back });
         for (c, h) in [(&a, &ha), (&b, &hb)] {
             apply_remote_records(c, &KEY, std::slice::from_ref(&back), h).unwrap();
             assert_eq!((count(c, "credentials"), count(c, "lost_links")), (1, 0));
@@ -5971,6 +6424,55 @@ mod sync_engine_tests {
         assert!(check_way_to(&b, id(&b, "web")).is_ok());
     }
 
+    // A co-member deleted a server's jump host and emptied its password, and the
+    // user agrees. The server goes nowhere else by that: the look at what the
+    // answer changed came before the link to the jump host was noted again, and
+    // called it moved.
+    #[test]
+    fn a_password_emptied_by_an_answer_doesnt_move_its_server() {
+        let (a, _ha, _b, _hb) = linked_devices();
+        let (b, hb) = member("B", "editor");
+        let sync = |b: &Connection| apply_remote_records(b, &KEY, &collect_local_records(&a, &KEY, "").unwrap(), &hb).unwrap();
+        let web = || b.query_row("SELECT id, COALESCE(password, '') FROM servers WHERE name='web'", [], |r| Ok((r.get::<_, i32>(0)?, r.get::<_, String>(1)?))).unwrap();
+        for jump_host in ["here", "deleted"] {
+            a.execute("UPDATE servers SET password='pw' WHERE name='web'", []).unwrap();
+            if jump_host == "deleted" {
+                a.execute("DELETE FROM servers WHERE name='hop'", []).unwrap();
+            }
+            sync(&b);
+            a.execute("UPDATE servers SET password=NULL WHERE name='web'", []).unwrap();
+            sync(&b);
+            assert_eq!((web().1.as_str(), count(&b, "held_wipes")), ("pw", 1), "{jump_host}");
+            assert_eq!(resolve_all(&b, &hb, true), Ok(1));
+            assert_eq!((web().1.as_str(), count(&b, "held_wipes")), ("", 0), "{jump_host}");
+            let held = approvals::held_for(&b, &uuid_of(&b, "servers", "web"));
+            assert!(held.is_empty(), "{jump_host}: {held:?}");
+            let way = check_way_to(&b, web().0);
+            assert!(if jump_host == "here" { way.is_ok() } else { way.as_ref().is_err_and(|e| e.contains("was deleted")) }, "{way:?}");
+        }
+    }
+
+    // The network goes between the two rounds of a sync. What the first one
+    // brought is in the profile, but the page, given an error, showed neither
+    // that nor where the profile's copy from before a deletion is.
+    #[test]
+    fn a_failing_second_round_doesnt_hide_what_the_first_one_did() {
+        let round = |n: usize, backup: Option<&str>| SyncReport {
+            pushed: n,
+            pulled: 10 * n,
+            key_change: n == 2,
+            removed: n,
+            emptied: 0,
+            backup: backup.map(str::to_string),
+            trouble: None,
+        };
+        let both = round(1, Some("first")).and(Ok(round(2, None))).whole().ok().unwrap();
+        assert_eq!((both.pushed, both.pulled, both.removed, both.key_change, both.backup.as_deref()), (3, 30, 3, true, Some("first")));
+        let first = round(1, Some("first")).and(Err("offline".into()));
+        assert_eq!((first.pulled, first.removed, first.backup.as_deref(), first.trouble.as_deref()), (10, 1, Some("first"), Some("offline")));
+        assert_eq!(first.whole().err().as_deref(), Some("offline"));
+    }
+
     // A jump host deleted and put back with another address is a move too: the
     // servers behind it go through it again, but not before the user's OK.
     // Put back as it was, it's used again without a word.
@@ -5991,7 +6493,7 @@ mod sync_engine_tests {
             let why = check_way_to(&b, web(&b)).unwrap_err();
             assert!(why.contains("was deleted"), "{why}");
             let mut back = with_field(&hop, "host", serde_json::json!(host));
-            back.updated_at = ahead(60_000);
+            restamp(&mut back, ahead(60_000));
             apply_remote_records(&b, &KEY, std::slice::from_ref(&back), &hb).unwrap();
             assert_eq!(links(&b)[1].3.as_deref(), Some("hop"), "{host}");
             let way = check_way_to(&b, web(&b));
@@ -6169,7 +6671,7 @@ mod sync_engine_tests {
     // In a shared profile, a sync that would delete much of it at once (more
     // than 10 rows and more than a quarter of it), or any SSH key, waits for
     // this device's user; a smaller one goes through, and a personal profile
-    // never holds anything.
+    // holds none that a device vouches for.
     #[test]
     fn a_shared_profiles_mass_deletion_waits() {
         let (a, _ha) = device("A");
@@ -6191,16 +6693,16 @@ mod sync_engine_tests {
         let batch = collect_local_records(&a, &KEY, "").unwrap();
         apply_remote_records(&b, &KEY, &batch, &hb).unwrap();
         assert_eq!(count(&b, "servers"), 16, "twelve at once wait");
-        assert_eq!(approvals::held_deletions(&b).len(), 12);
+        assert_eq!(approvals::held_deletions(&b, &KEY).len(), 12);
         apply_remote_records(&b, &KEY, &batch, &hb).unwrap();
-        assert_eq!((count(&b, "servers"), approvals::held_deletions(&b).len()), (16, 12), "the next sync changes nothing");
+        assert_eq!((count(&b, "servers"), approvals::held_deletions(&b, &KEY).len()), (16, 12), "the next sync changes nothing");
         apply_remote_records(&p, &KEY, &batch, &hp).unwrap();
         assert_eq!(count(&p, "servers"), 4, "a personal profile takes them all");
 
         a.execute("DELETE FROM ssh_keys", []).unwrap();
         apply_remote_records(&b, &KEY, &collect_local_records(&a, &KEY, "").unwrap(), &hb).unwrap();
         assert_eq!(count(&b, "ssh_keys"), 1, "an SSH key waits");
-        assert!(approvals::held_deletions(&b).iter().any(|d| d.entity_type == "ssh_keys" && d.name == "k"));
+        assert!(approvals::held_deletions(&b, &KEY).iter().any(|d| d.entity_type == "ssh_keys" && d.name == "k"));
     }
 
     // Before a merge deletes anything, the profile is kept as it stands
@@ -6215,15 +6717,15 @@ mod sync_engine_tests {
         let seed = collect_local_records(&a, &KEY, "").unwrap();
         let (p, hp) = device("P");
         apply_remote_records(&p, &KEY, &seed, &hp).unwrap();
-        assert_eq!(rows_to_delete(&p, &seed).len(), 0, "a batch of rows to add or update deletes nothing");
+        assert_eq!(rows_to_delete(&p, &KEY, &seed).len(), 0, "a batch of rows to add or update deletes nothing");
 
         a.execute("DELETE FROM servers WHERE name < 's4'", []).unwrap();
         a.execute("DELETE FROM ssh_keys", []).unwrap();
         let batch = collect_local_records(&a, &KEY, "").unwrap();
-        assert_eq!(rows_to_delete(&p, &batch).len(), 5, "four servers and the key");
+        assert_eq!(rows_to_delete(&p, &KEY, &batch).len(), 5, "four servers and the key");
         apply_remote_records(&p, &KEY, &batch, &hp).unwrap();
         assert_eq!((count(&p, "servers"), count(&p, "ssh_keys")), (2, 0));
-        assert_eq!(rows_to_delete(&p, &batch).len(), 0, "once they are gone there is nothing left to delete");
+        assert_eq!(rows_to_delete(&p, &KEY, &batch).len(), 0, "once they are gone there is nothing left to delete");
     }
 
     // The user's call: delete them here too, or keep them. Kept rows get
@@ -6232,18 +6734,18 @@ mod sync_engine_tests {
     #[test]
     fn held_deletions_are_deleted_or_kept_by_the_user() {
         let (_a, _ha, b, hb, _batch) = mass_deleted();
-        assert_eq!(resolve_held(&b, &KEY, &hb, true).unwrap(), 12);
+        assert_eq!(resolve_all(&b, &hb, true).unwrap(), 12);
         assert_eq!((count(&b, "servers"), count(&b, "sync_tombstones")), (3, 12));
-        assert!(approvals::held_deletions(&b).is_empty());
+        assert!(approvals::held_deletions(&b, &KEY).is_empty());
 
         let (a, ha, b, hb, batch) = mass_deleted();
-        assert_eq!(resolve_held(&b, &KEY, &hb, false).unwrap(), 12);
+        assert_eq!(resolve_all(&b, &hb, false).unwrap(), 12);
         assert_eq!(count(&b, "servers"), 15);
-        assert!(approvals::held_deletions(&b).is_empty());
+        assert!(approvals::held_deletions(&b, &KEY).is_empty());
         apply_remote_records(&a, &KEY, &collect_local_records(&b, &KEY, "").unwrap(), &ha).unwrap();
         assert_eq!(count(&a, "servers"), 15, "kept rows come back where they were deleted");
         apply_remote_records(&b, &KEY, &batch, &hb).unwrap();
-        assert_eq!((count(&b, "servers"), approvals::held_deletions(&b).len()), (15, 0), "the old deletions don't take them");
+        assert_eq!((count(&b, "servers"), approvals::held_deletions(&b, &KEY).len()), (15, 0), "the old deletions don't take them");
     }
 
     #[test]
@@ -6445,6 +6947,1001 @@ mod sync_engine_tests {
         assert_eq!(meta(&v, "dek"), Some(hex::encode([2u8; 32])));
     }
 
+    // The server sees each record's id and stamp in the clear. It can't read or
+    // write a payload, but it could answer with one under another's id, or with
+    // an old one under a new stamp: the hop's password sent to the web server,
+    // or a login's password from before it was changed.
+    #[test]
+    fn a_payload_under_another_rows_id_or_date_is_refused() {
+        let (a, _ha) = device("A");
+        a.execute("INSERT INTO servers(name,host,port,password) VALUES('web','w',22,'web-pw')", []).unwrap();
+        a.execute("INSERT INTO servers(name,host,port,password) VALUES('hop','h',22,'hop-pw')", []).unwrap();
+        let recs = collect_local_records(&a, &KEY, "").unwrap();
+        let (b, hb) = device("B");
+        assert_eq!(apply_remote_records(&b, &KEY, &recs, &hb).unwrap(), 0);
+        let rows = |c: &Connection| -> Vec<(String, String, String)> {
+            let mut q = c.prepare("SELECT name, host, password FROM servers ORDER BY name").unwrap();
+            let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+            rows.map(Result::unwrap).collect()
+        };
+        let before = rows(&b);
+        assert_eq!(before.len(), 2);
+
+        // One row's payload under the other's id, and the other way round.
+        let servers: Vec<&SyncRecord> = recs.iter().filter(|r| r.entity_type == "servers").collect();
+        let swapped: Vec<SyncRecord> = [(0, 1), (1, 0)]
+            .iter()
+            .map(|&(i, j): &(usize, usize)| SyncRecord { blob: servers[j].blob.clone(), updated_at: ahead(60_000), ..servers[i].clone() })
+            .collect();
+        assert!(open_record(&swapped[0], &KEY).unwrap_err().contains("RECORD_SWAPPED"));
+        assert_eq!(apply_remote_records(&b, &KEY, &swapped, &hb).unwrap(), 2);
+        assert_eq!(rows(&b), before);
+
+        // The password was changed since; the old record comes back as the newest.
+        b.execute("UPDATE servers SET password='changed' WHERE name='web'", []).unwrap();
+        let now = rows(&b);
+        let replayed: Vec<SyncRecord> = servers.iter().map(|r| SyncRecord { updated_at: ahead(120_000), ..(*r).clone() }).collect();
+        assert_eq!(apply_remote_records(&b, &KEY, &replayed, &hb).unwrap(), 2);
+        assert_eq!(rows(&b), now);
+
+        // The same id, as a row of another kind.
+        let other_kind = SyncRecord { entity_type: "notes".into(), updated_at: servers[0].updated_at.clone(), ..servers[0].clone() };
+        assert!(open_record(&other_kind, &KEY).is_err());
+
+        // A device that has the key still says what it likes.
+        let edit = with_field(servers[0], "host", serde_json::json!("moved"));
+        assert_eq!(apply_remote_records(&b, &KEY, &[edit], &hb).unwrap(), 0);
+        assert!(rows(&b).iter().any(|r| r.1 == "moved"));
+    }
+
+    // Apps before the name was there send payloads without it, and are still
+    // synced with. A row they sent goes out named from here once it's edited.
+    #[test]
+    fn a_record_from_an_app_that_sends_no_name_is_taken() {
+        let (a, _ha) = device("A");
+        a.execute("INSERT INTO servers(name,host,port) VALUES('web','w',22)", []).unwrap();
+        let recs: Vec<SyncRecord> = collect_local_records(&a, &KEY, "").unwrap().iter().map(unnamed).collect();
+        let (b, hb) = device("B");
+        assert_eq!(apply_remote_records(&b, &KEY, &recs, &hb).unwrap(), 0);
+        let host: String = b.query_row("SELECT host FROM servers", [], |r| r.get(0)).unwrap();
+        assert_eq!(host, "w");
+        for r in collect_local_records(&b, &KEY, "").unwrap().iter().filter(|r| r.entity_type == "servers") {
+            assert!(open_record(r, &KEY).unwrap().contains_key(SEALED_NAME));
+        }
+    }
+
+    /// `rec` as an app from before records had a name sends it.
+    fn unnamed(rec: &SyncRecord) -> SyncRecord {
+        let mut obj = open_record(rec, &KEY).unwrap();
+        assert!(obj.remove(SEALED_NAME).is_some());
+        SyncRecord { blob: Some(encrypt_entity(&serde_json::to_vec(&obj).unwrap(), &KEY).unwrap()), ..rec.clone() }
+    }
+
+    /// A row's deletion as a device with the key sends it.
+    fn deletion(table: &str, uuid: &str, at: &str) -> SyncRecord {
+        let updated_at = vouched_stamp(&KEY, VOUCHED_DELETION, table, uuid, at).unwrap();
+        SyncRecord { updated_at, ..bare_deletion(table, uuid, at) }
+    }
+
+    /// The same from an app before deletions had a proof, or from the server.
+    fn bare_deletion(table: &str, uuid: &str, at: &str) -> SyncRecord {
+        SyncRecord { uuid: uuid.into(), entity_type: table.into(), updated_at: at.into(), deleted: true, blob: None }
+    }
+
+    /// A device with a profile of its own, as the app opens it.
+    fn own_device(node: &str) -> (Connection, std::sync::Arc<hlc::Hlc>) {
+        let (c, h) = device(node);
+        approvals::create_schema(&c).unwrap();
+        (c, h)
+    }
+
+    fn uuid_of(c: &Connection, table: &str, name: &str) -> String {
+        c.query_row(&format!("SELECT uuid FROM {table} WHERE name=?1"), [name], |r| r.get(0)).unwrap()
+    }
+
+    /// The user's answer to all that is held.
+    fn resolve_all(c: &Connection, h: &hlc::Hlc, delete_them: bool) -> Result<usize, String> {
+        let shown = approvals::held_deletions(c, &KEY).into_iter().map(|held| (held.uuid, held.at)).collect();
+        let (done, failed) = resolve_held(c, &KEY, h, &still_as_shown(c, shown), delete_them)?;
+        failed.map_or(Ok(done), Err)
+    }
+
+    /// A sync, in full, as the app does it: up, down, and what that gave a name.
+    fn sync_and_name(c: &Connection, h: &hlc::Hlc, cloud: &mut std::collections::HashMap<String, SyncRecord>) -> usize {
+        if !approvals::is_viewer(c) {
+            server_takes(cloud, collect_local_records(c, &KEY, "").unwrap());
+        }
+        let answer: Vec<SyncRecord> = cloud.values().cloned().collect();
+        merge_answer(c, &KEY, &answer, h, Err("no file"), false).unwrap().named
+    }
+
+    fn text(c: &Connection, sql: &str) -> Option<String> {
+        c.query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    // The server keeps nothing of a deletion but its id and stamp, so the stamp
+    // says that a device with the key made it: the same moment, then a proof
+    // where the device's id was. Every device makes the same one.
+    #[test]
+    fn a_deletions_stamp_proves_a_device_made_it() {
+        let (a, ha) = device("a1b2c3d4e5f60718");
+        a.execute("INSERT INTO servers(name,host,port) VALUES('s','h',22)", []).unwrap();
+        let seed = collect_local_records(&a, &KEY, "").unwrap();
+        let uuid = uuid_of(&a, "servers", "s");
+        let (b, hb) = device("ffffffffffffffff");
+        apply_remote_records(&b, &KEY, &seed, &hb).unwrap();
+        a.execute("DELETE FROM servers", []).unwrap();
+        let noted: String = a.query_row("SELECT updated_at FROM sync_tombstones", [], |r| r.get(0)).unwrap();
+
+        let sent = collect_local_records(&a, &KEY, "").unwrap();
+        let del = &sent[0];
+        assert_eq!((sent.len(), del.deleted, &del.updated_at[..21]), (1, true, &noted[..21]), "the moment it was made");
+        assert!(deletion_is_vouched(&KEY, del));
+        assert!(hlc::Hlc::valid_remote(&del.updated_at), "a stamp any app and the server takes: {}", del.updated_at);
+        assert!(*del.updated_at > *noted && *del.updated_at > *format!("{}:ffffffffffffffff", &noted[..21]), "it replaces one without");
+        assert!(*del.updated_at < *ha.tick(), "and not a later edit");
+
+        // It's for this row, this moment, this key and a deletion, and nothing else.
+        let but = |f: &dyn Fn(&mut SyncRecord)| {
+            let mut r = del.clone();
+            f(&mut r);
+            deletion_is_vouched(&KEY, &r)
+        };
+        assert!(!but(&|r| r.uuid = "00ab".into()));
+        assert!(!but(&|r| r.entity_type = "notes".into()));
+        assert!(!but(&|r| r.updated_at = format!("{}{}", &ahead(0)[..21], &r.updated_at[21..])));
+        assert!(!but(&|r| r.updated_at = noted.clone()));
+        assert!(!but(&|r| r.updated_at = vouched_stamp(&KEY, VOUCHED_ROW, "servers", &uuid, &noted).unwrap()));
+        assert!(!deletion_is_vouched(&[8u8; 32], del));
+        assert_eq!(vouched_stamp(&KEY, VOUCHED_DELETION, "servers", &uuid, "~"), None);
+
+        // Taken over, it goes out as it came.
+        apply_remote_records(&b, &KEY, &sent, &hb).unwrap();
+        assert_eq!(count(&b, "servers"), 0);
+        assert_eq!(collect_local_records(&b, &KEY, "").unwrap()[0].updated_at, del.updated_at);
+    }
+
+    // The server sees every row's id, so it can say that all of them were
+    // deleted. In anyone's profile that waits for the user now, and what they
+    // keep comes back everywhere.
+    #[test]
+    fn a_deletion_nobody_vouches_for_waits_for_the_user() {
+        let (p, hp) = own_device("P");
+        let mut cloud = std::collections::HashMap::new();
+        for name in ["s1", "s2", "s3"] {
+            p.execute("INSERT INTO servers(name,host,port) VALUES(?1,'h',22)", [name]).unwrap();
+        }
+        sync_fully(&p, &hp, &mut cloud);
+        let forged: Vec<SyncRecord> = ["s1", "s2", "s3"]
+            .iter()
+            .map(|n| bare_deletion("servers", &uuid_of(&p, "servers", n), &ahead(1_000)))
+            .collect();
+        server_takes(&mut cloud, forged.clone());
+
+        let dir = std::env::temp_dir().join(format!("submarine-unvouched-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vault = dir.join("p.submarine");
+        std::fs::write(&vault, b"the profile").unwrap();
+        for _ in 0..2 {
+            let m = merge_answer(&p, &KEY, &forged, &hp, Ok(&vault), false).unwrap();
+            assert_eq!((m.removed, m.skipped, m.backup), (0, 0, None), "nothing goes, so nothing is kept");
+            let held = approvals::held_deletions(&p, &KEY);
+            assert_eq!((count(&p, "servers"), held.len()), (3, 3));
+            assert!(held.iter().all(|h| h.unconfirmed && !h.emptied && !h.replaced));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(left_to_sync(&p, &cloud), (0, 0), "nothing to receive: it's here, waiting");
+
+        // One was edited here since, which wins over the deletion: not asked about.
+        p.execute("UPDATE servers SET updated_at=?1 WHERE name='s3'", [ahead(2_000)]).unwrap();
+        assert_eq!(approvals::held_deletions(&p, &KEY).len(), 2);
+
+        resolve_all(&p, &hp, false).unwrap();
+        assert!(approvals::held_deletions(&p, &KEY).is_empty());
+        sync_fully(&p, &hp, &mut cloud);
+        assert_eq!((count(&p, "servers"), cloud.values().filter(|r| r.deleted).count()), (3, 0));
+        apply_remote_records(&p, &KEY, &forged, &hp).unwrap();
+        assert_eq!((count(&p, "servers"), approvals::held_deletions(&p, &KEY).len()), (3, 0), "the same ones don't come again");
+    }
+
+    // An app from before the proof deletes something. The user says yes on one
+    // device, which vouches for it from then on: the others don't ask.
+    #[test]
+    fn an_older_apps_deletion_is_asked_about_once() {
+        let (p, hp) = own_device("P");
+        let (q, hq) = own_device("Q");
+        let mut cloud = std::collections::HashMap::new();
+        p.execute("INSERT INTO servers(name,host,port) VALUES('gone','h',22),('edited','h',22)", []).unwrap();
+        sync_fully(&p, &hp, &mut cloud);
+        sync_fully(&q, &hq, &mut cloud);
+        a_moment_later();
+        let old_app = hlc::Hlc::new("a1b2c3d4e5f60718".into(), 0);
+        for name in ["gone", "edited"] {
+            server_takes(&mut cloud, vec![bare_deletion("servers", &uuid_of(&p, "servers", name), &old_app.tick())]);
+        }
+        sync_fully(&p, &hp, &mut cloud);
+        sync_fully(&q, &hq, &mut cloud);
+        assert_eq!((approvals::held_deletions(&p, &KEY).len(), approvals::held_deletions(&q, &KEY).len()), (2, 2));
+
+        // Edited on P while it waits: the yes is not for that one.
+        a_moment_later();
+        p.execute("UPDATE servers SET host='h2' WHERE name='edited'", []).unwrap();
+        resolve_all(&p, &hp, true).unwrap();
+        assert_eq!((count(&p, "servers"), approvals::held_deletions(&p, &KEY).len()), (1, 0));
+        sync_fully(&p, &hp, &mut cloud);
+
+        let answer: Vec<SyncRecord> = cloud.values().cloned().collect();
+        let m = merge_answer(&q, &KEY, &answer, &hq, Err("no file"), false).unwrap();
+        assert_eq!((m.removed, count(&q, "servers"), approvals::held_deletions(&q, &KEY).len()), (1, 1, 0));
+        assert_eq!(q.query_row("SELECT host FROM servers", [], |r| r.get::<_, String>(0)).unwrap(), "h2");
+        assert_eq!((left_to_sync(&p, &cloud), left_to_sync(&q, &cloud)), ((0, 0), (0, 0)));
+    }
+
+    // In a shared profile too, few or many; and one that waits for being one
+    // of many isn't let go by the server sending it without its proof first.
+    #[test]
+    fn a_shared_profile_asks_about_unvouched_deletions_too() {
+        let (a, _ha, b, hb, batch) = mass_deleted();
+        assert!(approvals::held_deletions(&b, &KEY).iter().all(|h| !h.unconfirmed), "a co-member did it");
+        let kept = uuid_of(&a, "servers", "s00");
+        apply_remote_records(&b, &KEY, &[bare_deletion("servers", &kept, &ahead(1_000))], &hb).unwrap();
+        assert_eq!((count(&b, "servers"), approvals::held_deletions(&b, &KEY).len()), (15, 13));
+
+        let bare: Vec<SyncRecord> =
+            batch.iter().filter(|r| r.deleted).map(|r| bare_deletion("servers", &r.uuid, &ahead(2_000))).collect();
+        apply_remote_records(&b, &KEY, &bare, &hb).unwrap();
+        for one in batch.iter().filter(|r| r.deleted) {
+            apply_remote_records(&b, &KEY, std::slice::from_ref(one), &hb).unwrap();
+        }
+        let held = approvals::held_deletions(&b, &KEY);
+        assert_eq!((count(&b, "servers"), held.len(), held.iter().filter(|h| h.unconfirmed).count()), (15, 13, 1));
+    }
+
+    // A new key vouches for the old deletions as well: a member who wasn't
+    // there for them takes them without being asked.
+    #[test]
+    fn a_new_key_vouches_for_old_deletions() {
+        let new_key = [2u8; 32];
+        let (o, _ho) = member("O", "owner");
+        o.execute("INSERT INTO servers(name,host,port) VALUES('x','h',22)", []).unwrap();
+        let (m, hm) = member("M", "editor");
+        let mut server = std::collections::HashMap::new();
+        server_takes(&mut server, collect_local_records(&o, &KEY, "").unwrap());
+        apply_remote_records(&m, &KEY, &server.values().cloned().collect::<Vec<_>>(), &hm).unwrap();
+        o.execute("DELETE FROM servers", []).unwrap();
+        server_takes(&mut server, collect_local_records(&o, &KEY, "").unwrap());
+
+        bump_for_new_key(&o).unwrap();
+        server_takes(&mut server, collect_local_records(&o, &new_key, "").unwrap());
+        let there: Vec<SyncRecord> = server.values().cloned().collect();
+        assert!(deletion_is_vouched(&new_key, &there[0]), "the server took it");
+        apply_remote_records(&m, &new_key, &there, &hm).unwrap();
+        assert_eq!((count(&m, "servers"), approvals::held_deletions(&m, &new_key).len()), (0, 0));
+    }
+
+    // What the server holds from before records had a name goes up again with
+    // one, so nothing is left there that would pass for another row's. The
+    // stamp moves by the smallest step, the same on every device, and once.
+    #[test]
+    fn rows_the_server_holds_without_a_name_get_one() {
+        let (a, ha) = own_device("A");
+        let (b, hb) = own_device("B");
+        let (v, hv) = member("V", "user");
+        a.execute("INSERT INTO servers(name,host,port) VALUES('web','w',22),('hop','h',22)", []).unwrap();
+        a.execute("INSERT INTO notes(title,body) VALUES('n','b')", []).unwrap();
+        let mut cloud = std::collections::HashMap::new();
+        server_takes(&mut cloud, collect_local_records(&a, &KEY, "").unwrap().iter().map(unnamed).collect());
+        let named = |cloud: &std::collections::HashMap<String, SyncRecord>| {
+            cloud.values().filter(|r| open_record(r, &KEY).unwrap().contains_key(SEALED_NAME)).count()
+        };
+        let answer = |cloud: &std::collections::HashMap<String, SyncRecord>| cloud.values().cloned().collect::<Vec<_>>();
+
+        // A pushes the same stamps, which the server passes by, and hears so.
+        server_takes(&mut cloud, collect_local_records(&a, &KEY, "").unwrap());
+        assert_eq!(named(&cloud), 0);
+        let by: Option<String> = a.query_row("SELECT edited_by FROM notes", [], |r| r.get(0)).unwrap();
+        assert_eq!(merge_answer(&a, &KEY, &answer(&cloud), &ha, Err("no file"), false).unwrap().named, 3);
+        assert_eq!(merge_answer(&b, &KEY, &answer(&cloud), &hb, Err("no file"), false).unwrap().named, 3, "new here, the same");
+        assert_eq!(merge_answer(&v, &KEY, &answer(&cloud), &hv, Err("no file"), false).unwrap().named, 0, "a viewer's go nowhere");
+        assert_eq!(a.query_row("SELECT edited_by FROM notes", [], |r| r.get::<_, Option<String>>(0)).unwrap(), by, "not an edit");
+
+        server_takes(&mut cloud, collect_local_records(&a, &KEY, "").unwrap());
+        assert_eq!(named(&cloud), 3);
+        assert_eq!((left_to_sync(&a, &cloud), left_to_sync(&b, &cloud)), ((0, 0), (0, 0)), "both took the same step");
+        assert_eq!(merge_answer(&a, &KEY, &answer(&cloud), &ha, Err("no file"), false).unwrap().named, 0);
+        // Not even for a server that goes on answering without.
+        let bare: Vec<SyncRecord> = cloud.values().map(unnamed).collect();
+        assert_eq!(merge_answer(&a, &KEY, &bare, &ha, Err("no file"), false).unwrap().named, 0);
+
+        // An edit made elsewhere before that step came, by an app that knows
+        // nothing of it, is the later one.
+        let hop = cloud[&uuid_of(&a, "servers", "hop")].clone();
+        let at = &hop.updated_at;
+        let next = format!("{}{:05}:0", &at[..16], at[16..21].parse::<u32>().unwrap() + 1);
+        server_takes(&mut cloud, vec![unnamed(&resealed(SyncRecord { updated_at: next, ..with_field(&hop, "host", "h2".into()) }))]);
+        sync_and_name(&a, &ha, &mut cloud);
+        assert_eq!(text(&a, "SELECT host FROM servers WHERE name='hop'").as_deref(), Some("h2"));
+    }
+
+    // Two devices can have a row at one stamp and not the same in it. Whichever
+    // gives it its name, the other loses nothing.
+    #[test]
+    fn a_name_takes_nothing_from_a_row_on_another_device() {
+        let new = |c: &Connection| {
+            c.execute("INSERT INTO servers(name,host,port,start_dir,icon,serial,password) VALUES('web','w',22,'/srv','rocket','{}','pw')", []).unwrap();
+            uuid_of(c, "servers", "web")
+        };
+        let kept = |c: &Connection| text(c, "SELECT name||' '||COALESCE(start_dir,'-')||' '||COALESCE(icon,'-')||' '||COALESCE(serial,'-')||' '||COALESCE(password,'-') FROM servers").unwrap();
+
+        // An older app renames a server and leaves out what it doesn't know. A
+        // new device, which has nothing there, hears of it first.
+        let (a, ha) = own_device("A");
+        let (b, hb) = own_device("B");
+        let mut cloud = std::collections::HashMap::new();
+        let web = new(&a);
+        sync_and_name(&a, &ha, &mut cloud);
+        let old_app = reworked(&cloud[&web], |o| {
+            o.insert("name".into(), "web 2".into());
+            o.remove("start_dir");
+            o.remove("icon");
+        });
+        server_takes(&mut cloud, vec![unnamed(&old_app)]);
+        assert_eq!(sync_and_name(&b, &hb, &mut cloud), 0, "not all of the row is in the record");
+        for _ in 0..2 {
+            for (c, h) in [(&b, &hb), (&a, &ha)] {
+                sync_and_name(c, h, &mut cloud);
+            }
+        }
+        assert_eq!((kept(&a), kept(&b)), ("web 2 /srv rocket {} pw".into(), "web 2 - - {} pw".into()));
+        assert_eq!((left_to_sync(&a, &cloud), left_to_sync(&b, &cloud)), ((0, 0), (0, 0)));
+
+        // A device whose app skipped a version dropped a column; a copy of the
+        // profile file went on with a password of its own; a viewer has theirs.
+        for (theirs, other) in [("serial=NULL", "web /srv rocket - pw"), ("password='mine'", "web /srv rocket {} mine")] {
+            let (a, ha) = own_device("A");
+            let (b, hb) = own_device("B");
+            let mut cloud = std::collections::HashMap::new();
+            let web = new(&a);
+            server_takes(&mut cloud, collect_local_records(&a, &KEY, "").unwrap().iter().map(unnamed).collect());
+            sync_fully(&b, &hb, &mut cloud);
+            b.execute("INSERT INTO sync_flags(key,val) VALUES('merge',1) ON CONFLICT(key) DO UPDATE SET val=1", []).unwrap();
+            b.execute(&format!("UPDATE servers SET {theirs}, updated_at=?1"), [&cloud[&web].updated_at]).unwrap();
+            b.execute("UPDATE sync_flags SET val=0 WHERE key='merge'", []).unwrap();
+            assert_eq!(sync_and_name(&b, &hb, &mut cloud), 0, "not the row the record is of");
+            assert_eq!(sync_and_name(&a, &ha, &mut cloud), 1);
+            for _ in 0..2 {
+                for (c, h) in [(&a, &ha), (&b, &hb)] {
+                    assert_eq!(sync_and_name(c, h, &mut cloud), 0);
+                }
+            }
+            assert_eq!((kept(&a), kept(&b)), ("web /srv rocket {} pw".into(), other.into()));
+            assert!(open_record(&cloud[&web], &KEY).unwrap().contains_key(SEALED_NAME));
+            assert_eq!((left_to_sync(&a, &cloud), left_to_sync(&b, &cloud)), ((0, 0), (0, 0)));
+            assert!(approvals::held_deletions(&b, &KEY).is_empty());
+        }
+    }
+
+    // A viewer's own password is theirs: it doesn't go to everyone when they are
+    // made an editor, and an owner's rename neither waits for them nor takes it.
+    #[test]
+    fn a_viewers_own_password_stays_theirs() {
+        let (o, ho) = member("O", "owner");
+        let (v, hv) = member("V", "user");
+        let mut cloud = std::collections::HashMap::new();
+        o.execute("INSERT INTO servers(name,host,port,username) VALUES('web','w',22,'me')", []).unwrap();
+        let web = uuid_of(&o, "servers", "web");
+        server_takes(&mut cloud, collect_local_records(&o, &KEY, "").unwrap().iter().map(unnamed).collect());
+        sync_fully(&v, &hv, &mut cloud);
+        v.execute("UPDATE servers SET password='mine'", []).unwrap();
+
+        // The owner's older app renames it, and says nothing of a password.
+        let renamed = unnamed(&with_field(&cloud[&web], "name", "web 2".into()));
+        server_takes(&mut cloud, vec![renamed]);
+        sync_fully(&v, &hv, &mut cloud);
+        let row = |c: &Connection| text(c, "SELECT name||' '||COALESCE(password,'-') FROM servers").unwrap();
+        assert_eq!((row(&v).as_str(), approvals::held_deletions(&v, &KEY).len()), ("web 2 mine", 0));
+
+        // An editor now. Neither their next sync nor the owner's name for the record moves it.
+        note_share_role(&v, "editor").unwrap();
+        for _ in 0..2 {
+            for (c, h) in [(&v, &hv), (&o, &ho)] {
+                sync_and_name(c, h, &mut cloud);
+            }
+        }
+        assert_eq!((row(&v).as_str(), row(&o).as_str()), ("web 2 mine", "web 2 -"));
+        assert!(approvals::held_deletions(&v, &KEY).is_empty());
+
+        // Asked about a record that may be another's, a viewer's yes takes that, and not their password.
+        note_share_role(&v, "user").unwrap();
+        let another = reworked(&cloud[&web], |o| {
+            o.insert("name".into(), "other".into());
+            o.insert("host".into(), "elsewhere".into());
+        });
+        let another = unnamed(&resealed(SyncRecord { updated_at: ahead(120_000), ..another }));
+        apply_remote_records(&v, &KEY, &[another], &hv).unwrap();
+        let held = &approvals::held_deletions(&v, &KEY)[0];
+        assert_eq!((held.replaced, held.name.as_str(), held.becomes.as_deref()), (true, "web 2 (w)", Some("other (elsewhere)")));
+        resolve_all(&v, &hv, true).unwrap();
+        assert_eq!(row(&v), "other mine");
+    }
+
+    type Device = (Connection, std::sync::Arc<hlc::Hlc>);
+    type Cloud = std::collections::HashMap<String, SyncRecord>;
+
+    /// What an app from before records had a name does to a row now, in the cloud.
+    fn older_app_edits(cloud: &mut Cloud, uuid: &str, edit: &[(&str, &str)]) {
+        a_moment_later();
+        let at = hlc::Hlc::new("a1b2c3d4e5f60718".into(), 0).tick();
+        let edited = reworked(&cloud[uuid], |o| edit.iter().for_each(|(k, v)| drop(o.insert(k.to_string(), (*v).into()))));
+        server_takes(cloud, vec![unnamed(&resealed(SyncRecord { updated_at: at, ..edited }))]);
+        a_moment_later();
+    }
+
+    /// A server these two have, which an older app gave another name and
+    /// address: both of them ask about it.
+    fn both_ask(p: &Device, q: &Device) -> (Cloud, String) {
+        let mut cloud = Cloud::new();
+        p.0.execute("INSERT INTO servers(name,host,port,username) VALUES('web','w',22,'me')", []).unwrap();
+        for (c, h) in [p, q] {
+            sync_and_name(c, h, &mut cloud);
+        }
+        let web = uuid_of(&p.0, "servers", "web");
+        older_app_edits(&mut cloud, &web, &[("name", "web 2"), ("host", "w2")]);
+        for (c, h) in [p, q] {
+            sync_and_name(c, h, &mut cloud);
+            assert_eq!((the_server(c).as_str(), questions(c)), ("web w 22 me", 1));
+        }
+        (cloud, web)
+    }
+
+    fn the_server(c: &Connection) -> String {
+        text(c, "SELECT name||' '||host||' '||port||' '||username FROM servers").unwrap()
+    }
+
+    fn questions(c: &Connection) -> usize {
+        approvals::held_deletions(c, &KEY).len()
+    }
+
+    /// Both have `now`, nothing is asked and nothing left to sync.
+    fn settled(p: &Device, q: &Device, cloud: &mut Cloud, now: &str) {
+        for (c, h) in [q, p, q, p, q, p] {
+            sync_and_name(c, h, cloud);
+        }
+        for (c, _) in [p, q] {
+            assert_eq!((the_server(c).as_str(), questions(c), left_to_sync(c, cloud)), (now, 0, (0, 0)));
+        }
+    }
+
+    // An edit made while a question about its row is open has the newer stamp.
+    // It would take what the older app did from every other device, and the
+    // question with it, before anyone answered that.
+    #[test]
+    fn an_edit_here_doesnt_answer_the_question_about_its_row() {
+        for yes in [true, false] {
+            let (p, q) = (own_device("P"), own_device("Q"));
+            let (mut cloud, web) = both_ask(&p, &q);
+            let theirs = cloud[&web].updated_at.clone();
+            q.0.execute("UPDATE servers SET port=2222", []).unwrap();
+            for _ in 0..2 {
+                sync_and_name(&q.0, &q.1, &mut cloud);
+                let held = approvals::held_deletions(&q.0, &KEY);
+                assert_eq!((held.len(), held[0].replaced, held[0].becomes.as_deref()), (1, true, Some("web 2 (w2)")));
+                assert_eq!((the_server(&q.0).as_str(), left_to_sync(&q.0, &cloud)), ("web w 2222 me", (0, 0)));
+            }
+            assert_eq!(cloud[&web].updated_at, theirs, "it hasn't gone up");
+
+            // Something else edited after it does, and the next push still
+            // starts before the row.
+            q.0.execute("INSERT INTO notes(title,body) VALUES('n','b')", []).unwrap();
+            let sent = collect_local_records(&q.0, &KEY, "").unwrap();
+            let end = end_of_collection(&q.0, &q.1);
+            assert_eq!((sent.len(), &sent[0].entity_type), (1, &"notes".to_string()));
+            assert!(pushed_through_after("", &sent, true, &end) < text(&q.0, "SELECT updated_at FROM servers").unwrap());
+
+            resolve_all(&q.0, &q.1, yes).unwrap();
+            settled(&p, &q, &mut cloud, if yes { "web 2 w2 2222 me" } else { "web w 2222 me" });
+            assert_eq!(count(&q.0, "held_wipes"), 0);
+        }
+    }
+
+    // The question is answered on another device, which didn't see what was
+    // edited here: before that or after it, nobody's work is lost.
+    #[test]
+    fn an_answer_from_another_device_keeps_what_was_edited_here() {
+        for (yes, edited_first) in [(true, true), (true, false), (false, true), (false, false)] {
+            let (p, q) = (own_device("P"), own_device("Q"));
+            let (mut cloud, _web) = both_ask(&p, &q);
+            let edit = || q.0.execute("UPDATE servers SET port=2222", []).unwrap();
+            if edited_first {
+                edit();
+                a_moment_later();
+            }
+            p.0.execute("UPDATE servers SET username='you'", []).unwrap();
+            resolve_all(&p.0, &p.1, yes).unwrap();
+            sync_and_name(&p.0, &p.1, &mut cloud);
+            if !edited_first {
+                a_moment_later();
+                edit();
+            }
+            settled(&p, &q, &mut cloud, if yes { "web 2 w2 2222 you" } else { "web w 2222 you" });
+        }
+    }
+
+    // They go up in a round of their own right after the merge. Until then the
+    // next edit of the row on another device would take them away.
+    #[test]
+    fn edits_that_went_into_an_answer_go_up_at_once() {
+        let (p, q) = (own_device("P"), own_device("Q"));
+        let (mut cloud, web) = both_ask(&p, &q);
+        q.0.execute("UPDATE servers SET port=2222", []).unwrap();
+        let merge = |of: &Device, cloud: &Cloud| {
+            let answer: Vec<SyncRecord> = cloud.values().cloned().collect();
+            merge_answer(&of.0, &KEY, &answer, &of.1, Err("no file"), false).unwrap().with_edits
+        };
+        older_app_edits(&mut cloud, &web, &[("username", "you")]);
+        assert_eq!((merge(&p, &cloud), merge(&q, &cloud), questions(&q.0)), (0, 0, 1), "it's still a question");
+        resolve_all(&p.0, &p.1, true).unwrap();
+        server_takes(&mut cloud, collect_local_records(&p.0, &KEY, "").unwrap());
+        assert_eq!((merge(&p, &cloud), merge(&q, &cloud), merge(&q, &cloud)), (0, 1, 0));
+        settled(&p, &q, &mut cloud, "web 2 w2 2222 you");
+    }
+
+    // The older app goes on with the row, later than the edit made here.
+    #[test]
+    fn a_later_record_from_the_older_app_joins_the_question() {
+        let (p, q) = (own_device("P"), own_device("Q"));
+        let (mut cloud, web) = both_ask(&p, &q);
+        q.0.execute("UPDATE servers SET port=2222", []).unwrap();
+        older_app_edits(&mut cloud, &web, &[("username", "you")]);
+        sync_and_name(&q.0, &q.1, &mut cloud);
+        assert_eq!((the_server(&q.0).as_str(), questions(&q.0)), ("web w 2222 me", 1));
+        resolve_all(&q.0, &q.1, true).unwrap();
+        settled(&p, &q, &mut cloud, "web 2 w2 2222 you");
+    }
+
+    // An old record of the very row, which the server kept from before names, is
+    // let in like an edit. Not while a question is open and there is something
+    // new here: a password typed since would go into the old address with it.
+    #[test]
+    fn an_old_record_joins_the_question_when_there_is_something_new_here() {
+        for typed in [true, false] {
+            let (p, q) = (own_device("P"), own_device("Q"));
+            let (cloud, web) = both_ask(&p, &q);
+            if typed {
+                q.0.execute("UPDATE servers SET password='new'", []).unwrap();
+            }
+            let old = reworked(&cloud[&web], |o| {
+                o.insert("name".into(), "web".into());
+                o.insert("host".into(), "w0".into());
+            });
+            apply_remote_records(&q.0, &KEY, &[unnamed(&old)], &q.1).unwrap();
+            let held = approvals::held_deletions(&q.0, &KEY);
+            let becomes = held.first().and_then(|h| h.becomes.as_deref());
+            let expected = if typed { ("web w 22 me", Some("web (w0)")) } else { ("web w0 22 me", None) };
+            assert_eq!((the_server(&q.0).as_str(), becomes), expected);
+            // One that has the name and address of now becomes nothing else.
+            if typed {
+                let same = reworked(&old, |o| { o.insert("host".into(), "w".into()); });
+                apply_remote_records(&q.0, &KEY, &[unnamed(&same)], &q.1).unwrap();
+                let held = approvals::held_deletions(&q.0, &KEY);
+                assert_eq!((held.len(), held[0].replaced, held[0].name.as_str(), held[0].becomes.as_deref()), (1, true, "web (w)", None));
+            }
+        }
+    }
+
+    // An edit that was undone again is none, however late: the answer lands.
+    // What was changed both here and there is as the answer says.
+    #[test]
+    fn only_what_was_really_edited_here_is_kept() {
+        for (sql, now) in [
+            ("UPDATE servers SET port=2222; UPDATE servers SET port=22", "web 2 w2 22 me"),
+            ("UPDATE servers SET host='w3', port=2222", "web 2 w2 2222 me"),
+        ] {
+            let (p, q) = (own_device("P"), own_device("Q"));
+            let (mut cloud, _web) = both_ask(&p, &q);
+            resolve_all(&p.0, &p.1, true).unwrap();
+            a_moment_later();
+            q.0.execute_batch(sql).unwrap();
+            settled(&p, &q, &mut cloud, now);
+        }
+    }
+
+    // A login is told from another by its user and password. A link set here is
+    // an edit too, and one to a row the others don't have yet goes with it.
+    #[test]
+    fn a_logins_question_keeps_edits_too() {
+        let (p, q) = (own_device("P"), own_device("Q"));
+        let mut cloud = Cloud::new();
+        p.0.execute("INSERT INTO credentials(name,auth_type,username,password) VALUES('db','password','admin','a-pw')", []).unwrap();
+        for (c, h) in [&p, &q] {
+            sync_and_name(c, h, &mut cloud);
+        }
+        let db = uuid_of(&p.0, "credentials", "db");
+        older_app_edits(&mut cloud, &db, &[("username", "app"), ("password", "b-pw")]);
+        sync_and_name(&q.0, &q.1, &mut cloud);
+        assert_eq!(questions(&q.0), 1);
+        q.0.execute("INSERT INTO ssh_keys(name,public_key,private_key) VALUES('k','pub','priv')", []).unwrap();
+        q.0.execute("UPDATE credentials SET name='db main', key_id=(SELECT id FROM ssh_keys)", []).unwrap();
+        sync_and_name(&q.0, &q.1, &mut cloud);
+        resolve_all(&q.0, &q.1, true).unwrap();
+        for (c, h) in [&q, &p] {
+            sync_and_name(c, h, &mut cloud);
+        }
+        for (c, _) in [&p, &q] {
+            let login = text(c, "SELECT l.name||':'||l.username||':'||l.password||':'||k.name FROM credentials l JOIN ssh_keys k ON k.id=l.key_id");
+            assert_eq!((login.as_deref(), questions(c)), (Some("db main:app:b-pw:k"), 0));
+        }
+    }
+
+    // In a shared profile a record that takes a password waits, but the answer
+    // of a co-member doesn't take one saved here since the question came.
+    #[test]
+    fn an_answer_doesnt_empty_what_was_saved_here_since() {
+        let (o, m) = (member("O", "owner"), member("M", "editor"));
+        let (mut cloud, _web) = both_ask(&o, &m);
+        m.0.execute("UPDATE servers SET password='pw'", []).unwrap();
+        a_moment_later();
+        resolve_all(&o.0, &o.1, true).unwrap();
+        sync_and_name(&o.0, &o.1, &mut cloud);
+        let answer: Vec<SyncRecord> = cloud.values().cloned().collect();
+        assert_eq!(rows_to_empty(&m.0, &KEY, &answer), 0);
+        settled(&o, &m, &mut cloud, "web 2 w2 22 me");
+        for (c, _) in [&o, &m] {
+            assert_eq!(text(c, "SELECT password FROM servers").as_deref(), Some("pw"));
+        }
+    }
+
+    // A yes that also takes the password says so. A viewer's doesn't.
+    #[test]
+    fn a_question_tells_that_a_password_goes_too() {
+        for (role, goes) in [("editor", true), ("user", false)] {
+            let (o, m) = (member("O", "owner"), member("M", role));
+            let (cloud, web) = both_ask(&o, &m);
+            let asked = || {
+                let held = approvals::held_deletions(&m.0, &KEY);
+                (held.len(), held[0].replaced, held[0].emptied)
+            };
+            assert_eq!(asked(), (1, true, false), "there is none to lose");
+            m.0.execute("DELETE FROM held_wipes", []).unwrap();
+            m.0.execute("INSERT INTO sync_flags(key,val) VALUES('merge',1) ON CONFLICT(key) DO UPDATE SET val=1", []).unwrap();
+            m.0.execute("UPDATE servers SET password='pw'", []).unwrap();
+            m.0.execute("UPDATE sync_flags SET val=0 WHERE key='merge'", []).unwrap();
+            apply_remote_records(&m.0, &KEY, std::slice::from_ref(&cloud[&web]), &m.1).unwrap();
+            assert_eq!(asked(), (1, true, goes));
+            resolve_all(&m.0, &m.1, true).unwrap();
+            let left = text(&m.0, "SELECT COALESCE(password,'') FROM servers").unwrap();
+            assert_eq!((the_server(&m.0).as_str(), left.as_str()), ("web 2 w2 22 me", if goes { "" } else { "pw" }));
+        }
+    }
+
+    // A yes is the end of it in a personal profile. In a shared one, what the
+    // new address would set off there is still for this device's user to allow.
+    #[test]
+    fn a_yes_in_a_personal_profile_leaves_nothing_to_allow() {
+        for (p, q, shared) in [
+            (own_device("P"), own_device("Q"), false),
+            (member("P", "owner"), member("Q", "editor"), true),
+        ] {
+            both_ask(&p, &q);
+            resolve_all(&q.0, &q.1, true).unwrap();
+            assert_eq!(the_server(&q.0), "web 2 w2 22 me");
+            let id: i64 = q.0.query_row("SELECT id FROM servers", [], |r| r.get(0)).unwrap();
+            assert_eq!(approvals::held_by_server(&q.0).is_empty(), !shared);
+            assert_eq!(approvals::refuse_held_move(&q.0, id).is_ok(), !shared);
+        }
+    }
+
+    // What the user said yes to and can't be done stays a question. The rest is done.
+    #[test]
+    fn what_a_yes_cant_do_is_still_held() {
+        let (p, q) = (own_device("P"), own_device("Q"));
+        let (mut cloud, web) = both_ask(&p, &q);
+        p.0.execute("INSERT INTO servers(name,host,port) VALUES('gone','g',22)", []).unwrap();
+        for (c, h) in [&p, &q] {
+            sync_and_name(c, h, &mut cloud);
+        }
+        server_takes(&mut cloud, vec![bare_deletion("servers", &uuid_of(&p.0, "servers", "gone"), &ahead(1_000))]);
+        // Not a value the port can have.
+        older_app_edits(&mut cloud, &web, &[("port", "x")]);
+        sync_and_name(&q.0, &q.1, &mut cloud);
+        assert_eq!(questions(&q.0), 2);
+        let e = resolve_all(&q.0, &q.1, true).unwrap_err();
+        assert!(e.contains("BAD_VALUE servers.port"), "{e}");
+        assert_eq!((count(&q.0, "servers"), the_server(&q.0).as_str()), (1, "web w 22 me"));
+        let held = approvals::held_deletions(&q.0, &KEY);
+        assert_eq!((held.len(), held[0].replaced), (1, true));
+        assert_eq!(resolve_all(&q.0, &q.1, false), Ok(1));
+        assert_eq!((questions(&q.0), the_server(&q.0).as_str()), (0, "web w 22 me"));
+    }
+
+    // The answer is about what was shown. What came for the row since is asked.
+    #[test]
+    fn an_answer_is_not_about_what_came_since() {
+        let (p, q) = (own_device("P"), own_device("Q"));
+        let (mut cloud, web) = both_ask(&p, &q);
+        let shown = || approvals::held_deletions(&q.0, &KEY).into_iter().map(|held| (held.uuid, held.at)).collect::<Vec<_>>();
+        let first = shown();
+        assert_eq!(still_as_shown(&q.0, first.clone()), [web.clone()]);
+        older_app_edits(&mut cloud, &web, &[("name", "web 3")]);
+        sync_and_name(&q.0, &q.1, &mut cloud);
+        assert!(still_as_shown(&q.0, first).is_empty());
+        assert_eq!(still_as_shown(&q.0, shown()), [web]);
+    }
+
+    // One script under another's id would take that one's text. A new name or a
+    // new text alone is an edit.
+    #[test]
+    fn a_script_or_command_isnt_turned_into_another_unasked() {
+        for (table, text_col) in [("scripts", "body"), ("commands", "content")] {
+            let (p, q) = (own_device("P"), own_device("Q"));
+            let mut cloud = Cloud::new();
+            p.0.execute(&format!("INSERT INTO {table}(title,{text_col}) VALUES('deploy','make'),('clean','rm x')"), []).unwrap();
+            for (c, h) in [&p, &q] {
+                sync_and_name(c, h, &mut cloud);
+            }
+            let all = |c: &Connection| text(c, &format!("SELECT group_concat(title||':'||{text_col}, ' ') FROM (SELECT * FROM {table} ORDER BY id)")).unwrap();
+            let [deploy, clean] = ["deploy", "clean"].map(|t| text(&p.0, &format!("SELECT uuid FROM {table} WHERE title='{t}'")).unwrap());
+            older_app_edits(&mut cloud, &deploy, &[(text_col, "make all")]);
+            sync_and_name(&p.0, &p.1, &mut cloud);
+            older_app_edits(&mut cloud, &deploy, &[("title", "ship")]);
+            sync_and_name(&p.0, &p.1, &mut cloud);
+            assert_eq!((all(&p.0).as_str(), questions(&p.0)), ("ship:make all clean:rm x", 0));
+
+            let other = unnamed(&cloud[&clean]);
+            apply_remote_records(&p.0, &KEY, &[SyncRecord { uuid: deploy, updated_at: ahead(1_000), ..other }], &p.1).unwrap();
+            let held = approvals::held_deletions(&p.0, &KEY);
+            assert_eq!((all(&p.0).as_str(), held.len()), ("ship:make all clean:rm x", 1));
+            assert_eq!((held[0].name.as_str(), held[0].becomes.as_deref()), ("ship", Some("clean")));
+            resolve_all(&p.0, &p.1, false).unwrap();
+            assert_eq!((all(&p.0).as_str(), questions(&p.0)), ("ship:make all clean:rm x", 0));
+        }
+    }
+
+    // One thing is asked about a row: the last that came for it.
+    #[test]
+    fn a_row_is_asked_about_once() {
+        let (p, q) = (own_device("P"), own_device("Q"));
+        let (cloud, web) = both_ask(&p, &q);
+        let held = || (count(&q.0, "held_deletions"), count(&q.0, "held_wipes"));
+        let edit = cloud[&web].clone();
+        let comes = |rec: &SyncRecord| {
+            apply_remote_records(&q.0, &KEY, std::slice::from_ref(rec), &q.1).unwrap();
+        };
+
+        // Deleted by the older app after its edit.
+        let [deleted_at, deleted_again_at, edited_at] = [1_000, 1_500, 2_000].map(ahead);
+        let gone = bare_deletion("servers", &web, &deleted_at);
+        comes(&gone);
+        assert_eq!((held(), approvals::held_deletions(&q.0, &KEY)[0].replaced), ((1, 0), false));
+        comes(&edit);
+        assert_eq!(held(), (1, 0), "older than the deletion");
+
+        // Edited after that on a device that hadn't heard of it.
+        let later = unnamed(&resealed(SyncRecord { updated_at: edited_at, ..edit }));
+        comes(&later);
+        assert_eq!((held(), approvals::held_deletions(&q.0, &KEY)[0].replaced), ((0, 1), true));
+        comes(&gone);
+        assert_eq!((held(), questions(&q.0), the_server(&q.0).as_str()), ((0, 1), 1, "web w 22 me"));
+        // Also when a device vouches for the deletion: the edit came later.
+        comes(&deletion("servers", &web, &deleted_again_at));
+        assert_eq!((held(), count(&q.0, "servers")), ((0, 1), 1));
+        resolve_all(&q.0, &q.1, true).unwrap();
+        assert_eq!((held(), the_server(&q.0).as_str()), ((0, 0), "web 2 w2 22 me"));
+    }
+
+    // The cloud's copy was deleted, or it is another cloud: the question went
+    // with it, and the row goes up like the rest.
+    #[test]
+    fn a_question_about_what_the_server_doesnt_hold_is_over() {
+        let (p, q) = (own_device("P"), own_device("Q"));
+        let (cloud, _web) = both_ask(&p, &q);
+        q.0.execute("UPDATE servers SET port=2222", []).unwrap();
+        approvals::drop_questions_but(&q.0, &cloud.values().cloned().collect::<Vec<_>>()).unwrap();
+        assert_eq!((questions(&q.0), collect_local_records(&q.0, &KEY, "").unwrap().len()), (1, 0));
+        approvals::drop_questions_but(&q.0, &[]).unwrap();
+        assert_eq!((questions(&q.0), collect_local_records(&q.0, &KEY, "").unwrap().len()), (0, 1));
+    }
+
+    // What is held came sealed with the key from before.
+    #[test]
+    fn a_question_outlives_the_key_it_came_under() {
+        let new_key = [2u8; 32];
+        let (o, m) = (member("O", "owner"), member("M", "editor"));
+        let (_cloud, web) = both_ask(&o, &m);
+        m.0.execute("UPDATE servers SET port=2222", []).unwrap();
+        note_share_key(&m.0, &new_key).unwrap();
+        take_pending_key(&m.0, &key_fingerprint(&hex::encode(new_key)).unwrap()).unwrap();
+        let held = approvals::held_deletions(&m.0, &new_key);
+        assert_eq!((held.len(), held[0].becomes.as_deref()), (1, Some("web 2 (w2)")));
+        resolve_held(&m.0, &new_key, &m.1, &[web], true).unwrap();
+        assert_eq!(the_server(&m.0), "web 2 w2 2222 me");
+        let up = collect_local_records(&m.0, &new_key, "").unwrap();
+        assert!(up.iter().all(|r| open_record(r, &new_key).is_ok()) && up.len() == 1);
+    }
+
+    // Deletions that wait for being many at once were vouched for with the old
+    // key. They still are under the new one, and none goes by coming again alone.
+    #[test]
+    fn deletions_that_wait_stay_vouched_for_under_a_new_key() {
+        let new_key = [2u8; 32];
+        let (a, _ha, b, hb, _batch) = mass_deleted();
+        b.execute("INSERT INTO sync_meta(key,value) VALUES('dek',?1)", [hex::encode(KEY)]).unwrap();
+        replace_dek(&b, &hex::encode(new_key)).unwrap();
+        let held = approvals::held_deletions(&b, &new_key);
+        assert_eq!((held.len(), held.iter().any(|h| h.unconfirmed)), (12, false));
+        bump_for_new_key(&a).unwrap();
+        for one in collect_local_records(&a, &new_key, "").unwrap().iter().filter(|r| r.deleted) {
+            apply_remote_records(&b, &new_key, std::slice::from_ref(one), &hb).unwrap();
+        }
+        let held = approvals::held_deletions(&b, &new_key);
+        assert_eq!((count(&b, "servers"), held.len(), held.iter().any(|h| h.unconfirmed)), (15, 12, false));
+    }
+
+    // A released version made this table, without the column for the row.
+    #[test]
+    fn a_profile_that_held_records_before_opens_as_it_was() {
+        let (c, h) = device("C");
+        let recs = with_secrets(&c, &h);
+        c.execute_batch("CREATE TABLE held_wipes (uuid TEXT PRIMARY KEY, entity_type TEXT NOT NULL, updated_at TEXT NOT NULL, blob TEXT NOT NULL, since INTEGER NOT NULL)")
+            .unwrap();
+        let emptied = with_field(of(&recs, "servers"), "password", "".into());
+        c.execute("INSERT INTO held_wipes VALUES(?1,?2,?3,?4,1)", rusqlite::params![emptied.uuid, emptied.entity_type, emptied.updated_at, emptied.blob])
+            .unwrap();
+        for _ in 0..2 {
+            approvals::create_schema(&c).unwrap();
+            let held = approvals::held_deletions(&c, &KEY);
+            assert_eq!((held.len(), held[0].emptied), (1, true));
+        }
+        assert!(approvals::question(&c, "servers", &emptied.uuid).is_none() && approvals::held_back(&c).is_empty());
+        resolve_all(&c, &h, true).unwrap();
+        assert_eq!(text(&c, "SELECT COALESCE(password,'') FROM servers").as_deref(), Some(""));
+    }
+
+    // Two devices edited a row at the same moment, in apps that gave records no
+    // name. With one name for both, each would keep its own for good.
+    #[test]
+    fn two_edits_of_one_moment_dont_get_the_same_name() {
+        let (a, b) = (own_device("A"), own_device("B"));
+        let mut cloud = Cloud::new();
+        a.0.execute("INSERT INTO servers(name,host,port,username) VALUES('web','w',22,'me')", []).unwrap();
+        for (c, h) in [&a, &b] {
+            sync_and_name(c, h, &mut cloud);
+        }
+        a_moment_later();
+        let moment = ahead(0)[..21].to_string();
+        for ((c, h), node) in [(&a, "a1"), (&b, "b1")] {
+            c.execute("INSERT INTO sync_flags(key,val) VALUES('merge',1) ON CONFLICT(key) DO UPDATE SET val=1", []).unwrap();
+            c.execute("UPDATE servers SET host=?1, updated_at=?2", [format!("from-{node}"), format!("{moment}:{node}")]).unwrap();
+            c.execute("UPDATE sync_flags SET val=0 WHERE key='merge'", []).unwrap();
+            // Sent by the older app; updated since.
+            server_takes(&mut cloud, collect_local_records(c, &KEY, "").unwrap().iter().map(unnamed).collect());
+            let answer: Vec<SyncRecord> = cloud.values().cloned().collect();
+            assert_eq!(merge_answer(c, &KEY, &answer, h, Err("no file"), false).unwrap().named, 1);
+        }
+        for (c, h) in [&a, &b, &a, &b] {
+            sync_and_name(c, h, &mut cloud);
+        }
+        assert_eq!(the_server(&a.0), the_server(&b.0));
+        assert_eq!((left_to_sync(&a.0, &cloud), left_to_sync(&b.0, &cloud)), ((0, 0), (0, 0)));
+    }
+
+    // A new device has nothing to compare a record to. It gives one its name
+    // that the server passed off as another's, and the others still ask.
+    #[test]
+    fn a_name_from_a_new_device_vouches_for_nothing_else() {
+        let (p, hp) = own_device("P");
+        let (q, hq) = own_device("Q");
+        let mut cloud = std::collections::HashMap::new();
+        p.execute("INSERT INTO credentials(name,auth_type,username,password) VALUES('prod','password','root','prod-pw'),('test','password','me','test-pw')", []).unwrap();
+        // Two logins of one name.
+        p.execute("INSERT INTO credentials(name,auth_type,username,password) VALUES('db','password','admin','a-pw')", []).unwrap();
+        let admin = uuid_of(&p, "credentials", "db");
+        p.execute("INSERT INTO credentials(name,auth_type,username,password) VALUES('db','password','app','b-pw')", []).unwrap();
+        for (c, h) in [(&p, &hp), (&q, &hq)] {
+            sync_and_name(c, h, &mut cloud);
+        }
+        let app = text(&p, "SELECT uuid FROM credentials WHERE username='app'").unwrap();
+        let test = uuid_of(&p, "credentials", "test");
+        for (from, to) in [(uuid_of(&p, "credentials", "prod"), &test), (admin, &app)] {
+            // As a device stamps an edit: its id is hex.
+            let at = ahead(1_000).replace(":zzz", ":a1b2c3d4e5f60718");
+            let old = SyncRecord { uuid: to.clone(), updated_at: at, ..unnamed(&cloud[&from]) };
+            cloud.insert(to.clone(), old);
+        }
+        let (new, hn) = own_device("N");
+        let answer: Vec<SyncRecord> = cloud.values().cloned().collect();
+        assert_eq!(merge_answer(&new, &KEY, &answer, &hn, Err("no file"), false).unwrap().named, 2);
+        server_takes(&mut cloud, collect_local_records(&new, &KEY, "").unwrap());
+        assert!([&test, &app].iter().all(|u| open_record(&cloud[*u], &KEY).unwrap().contains_key(SEALED_NAME)));
+
+        let logins = |c: &Connection| text(c, "SELECT group_concat(name||':'||username||':'||password, ' ') FROM (SELECT * FROM credentials ORDER BY name, username)").unwrap();
+        let before = logins(&p);
+        assert_eq!(sync_and_name(&p, &hp, &mut cloud), 0);
+        assert_eq!(logins(&p), before);
+        let held = approvals::held_deletions(&p, &KEY);
+        assert_eq!((held.len(), held.iter().all(|h| h.replaced && h.unconfirmed)), (2, true));
+        // Two of one name are told apart by who logs in.
+        let mut shown: Vec<String> = held.iter().map(|h| format!("{} -> {}", h.name, h.becomes.as_deref().unwrap_or("-"))).collect();
+        shown.sort();
+        assert_eq!(shown, ["db (app) -> db (admin)", "test (me) -> prod (root)"]);
+
+        // A yes to one of the two is for that one. It is this device's word from
+        // then on, which the others take.
+        assert_eq!(resolve_held(&p, &KEY, &hp, std::slice::from_ref(&test), true).unwrap(), (1, None));
+        assert_eq!(approvals::held_deletions(&p, &KEY).iter().map(|h| &h.uuid).collect::<Vec<_>>(), [&app]);
+        assert_eq!(resolve_held(&p, &KEY, &hp, std::slice::from_ref(&app), false).unwrap(), (1, None));
+        for (c, h) in [(&p, &hp), (&q, &hq), (&new, &hn)] {
+            sync_and_name(c, h, &mut cloud);
+            assert!(approvals::held_deletions(c, &KEY).is_empty());
+            assert_eq!(logins(c), "db:admin:a-pw db:app:b-pw prod:root:prod-pw prod:root:prod-pw");
+        }
+    }
+
+    // Deleted here, and later by an app that vouches for nothing: gone on both
+    // sides, with two stamps. Nothing is left to receive.
+    #[test]
+    fn a_row_deleted_twice_is_in_sync() {
+        let (p, hp) = own_device("P");
+        let mut cloud = std::collections::HashMap::new();
+        p.execute("INSERT INTO servers(name,host,port) VALUES('s','h',22)", []).unwrap();
+        sync_fully(&p, &hp, &mut cloud);
+        let uuid = uuid_of(&p, "servers", "s");
+        p.execute("DELETE FROM servers", []).unwrap();
+        assert_eq!(left_to_sync(&p, &cloud), (1, 0), "the cloud still has it");
+        server_takes(&mut cloud, vec![bare_deletion("servers", &uuid, &ahead(1_000))]);
+        sync_fully(&p, &hp, &mut cloud);
+        assert_eq!(left_to_sync(&p, &cloud), (0, 0));
+    }
+
+    // The one thing left that a server which kept old records could do with
+    // them: pass one row's off as another's. That row would get another name
+    // and another address or secret at once, which an edit rarely does.
+    #[test]
+    fn an_unnamed_record_doesnt_turn_a_row_into_another() {
+        let (p, hp) = own_device("P");
+        p.execute("INSERT INTO credentials(name,auth_type,username,password) VALUES('prod','password','root','prod-pw')", []).unwrap();
+        p.execute("INSERT INTO credentials(name,auth_type,username,password) VALUES('test','password','me','test-pw')", []).unwrap();
+        p.execute("INSERT INTO servers(name,host,port) VALUES('web','w',22)", []).unwrap();
+        let recs = collect_local_records(&p, &KEY, "").unwrap();
+        let by_uuid = |u: &str| recs.iter().find(|r| r.uuid == u).unwrap();
+        let (prod, test) = (uuid_of(&p, "credentials", "prod"), uuid_of(&p, "credentials", "test"));
+        let row = |c: &Connection, uuid: &str| -> (String, String) {
+            c.query_row("SELECT name, password FROM credentials WHERE uuid=?1", [uuid], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+        };
+        let swapped = SyncRecord { uuid: test.clone(), updated_at: ahead(1_000), ..unnamed(by_uuid(&prod)) };
+        let m = merge_answer(&p, &KEY, std::slice::from_ref(&swapped), &hp, Err("no file"), false).unwrap();
+        assert_eq!((m.skipped, m.emptied, m.named), (0, 0, 0));
+        assert_eq!(row(&p, &test), ("test".into(), "test-pw".into()));
+        let held = approvals::held_deletions(&p, &KEY);
+        assert_eq!((held.len(), held[0].replaced, held[0].unconfirmed, held[0].emptied), (1, true, true, false));
+        assert_eq!((held[0].name.as_str(), held[0].becomes.as_deref()), ("test (me)", Some("prod (root)")));
+
+        // Kept: the row goes up again as it is. Or it was the user's own edit.
+        resolve_all(&p, &hp, false).unwrap();
+        assert_eq!((row(&p, &test).0.as_str(), approvals::held_deletions(&p, &KEY).len()), ("test", 0));
+        let again = SyncRecord { updated_at: ahead(5_000), ..swapped };
+        apply_remote_records(&p, &KEY, &[again], &hp).unwrap();
+        resolve_all(&p, &hp, true).unwrap();
+        assert_eq!(row(&p, &test), ("prod".into(), "prod-pw".into()));
+
+        // What people do in an older app lands as before: a new name, a new
+        // password, a new address.
+        let web = uuid_of(&p, "servers", "web");
+        for (uuid, field, value, ms) in [(&prod, "name", "prod 2", 10_000), (&prod, "password", "new", 11_000), (&web, "host", "w2", 12_000)] {
+            let edited = reworked(by_uuid(uuid), |o| {
+                if field == "password" {
+                    o.insert("name".into(), "prod 2".into());
+                }
+                o.insert(field.into(), value.into());
+            });
+            let edited = unnamed(&resealed(SyncRecord { updated_at: ahead(ms), ..edited }));
+            assert_eq!(apply_remote_records(&p, &KEY, &[edited], &hp).unwrap(), 0);
+        }
+        assert_eq!(row(&p, &prod), ("prod 2".into(), "new".into()));
+        assert_eq!(p.query_row("SELECT host FROM servers", [], |r| r.get::<_, String>(0)).unwrap(), "w2");
+        assert!(approvals::held_deletions(&p, &KEY).is_empty());
+    }
+
     /// What the sync server does with what's pushed: a newer stamp replaces
     /// what it has, anything else leaves it (`sharing.php`, `sync.php`).
     fn server_takes(server: &mut std::collections::HashMap<String, SyncRecord>, pushed: Vec<SyncRecord>) {
@@ -6501,6 +7998,20 @@ mod sync_engine_tests {
         recs.iter().find(|r| r.entity_type == table).unwrap()
     }
 
+    /// `rec` sealed again under the id and stamp it has now, as a device with
+    /// the key sends it. Without this a changed one is a swapped one.
+    fn resealed(rec: SyncRecord) -> SyncRecord {
+        let plain = decrypt_entity(rec.blob.as_deref().unwrap(), &KEY).unwrap();
+        let mut obj: serde_json::Value = serde_json::from_slice(&plain).unwrap();
+        obj[SEALED_NAME] = record_name(&rec.entity_type, &rec.uuid, &rec.updated_at).into();
+        SyncRecord { blob: Some(encrypt_entity(&serde_json::to_vec(&obj).unwrap(), &KEY).unwrap()), ..rec }
+    }
+
+    /// `rec` sent again at `updated_at`.
+    fn restamp(rec: &mut SyncRecord, updated_at: String) {
+        *rec = resealed(SyncRecord { updated_at, ..rec.clone() });
+    }
+
     /// `rec` with `field` set to `value`, at a newer stamp.
     fn with_field(rec: &SyncRecord, field: &str, value: serde_json::Value) -> SyncRecord {
         reworked(rec, |o| {
@@ -6543,10 +8054,11 @@ mod sync_engine_tests {
 
         // It doesn't land: older than what's here, no such row, can't be read.
         let mut older = with_field(key, "private_key", json!(""));
-        older.updated_at = key.updated_at.clone();
+        restamp(&mut older, key.updated_at.clone());
         assert!(!empties(&older));
         let mut new_row = with_field(key, "private_key", json!(""));
         new_row.uuid = "0123456789abcdef".into();
+        let new_row = resealed(new_row);
         assert!(!empties(&new_row));
         let mut sealed_elsewhere = with_field(key, "private_key", json!(""));
         sealed_elsewhere.blob = Some(encrypt_entity(b"{}", &[9u8; 32]).unwrap());
@@ -6558,7 +8070,7 @@ mod sync_engine_tests {
         // Nothing there to lose.
         let empty = with_field(key, "private_key", json!(""));
         p.execute("UPDATE ssh_keys SET private_key='', passphrase=NULL", []).unwrap();
-        assert!(!empties(&SyncRecord { updated_at: ahead(120_000), ..empty }));
+        assert!(!empties(&resealed(SyncRecord { updated_at: ahead(120_000), ..empty })));
     }
 
     // Personal profiles aren't held (the owner's decision): the record lands,
@@ -6599,8 +8111,8 @@ mod sync_engine_tests {
         assert_eq!((merged.skipped, merged.emptied), (0, 0), "nothing was skipped or lost");
         assert!(merged.backup.is_some());
         assert_eq!(private_key(&b), "priv");
-        let held = approvals::held_deletions(&b);
-        assert_eq!((held.len(), held[0].name.as_str(), held[0].emptied), (1, "k", true));
+        let held = approvals::held_deletions(&b, &KEY);
+        assert_eq!((held.len(), held[0].name.as_str(), held[0].emptied, held[0].becomes.as_deref()), (1, "k", true, None));
 
         assert!(merge_answer(&b, &KEY, answer, &hb, Err("no file"), false).unwrap().backup.is_none());
         assert_eq!(rows_to_empty(&b, &KEY, answer), 0, "held already");
@@ -6609,7 +8121,7 @@ mod sync_engine_tests {
 
         // A newer record that leaves the key alone: nothing is left to decide.
         let mut renamed = with_field(of(&recs, "ssh_keys"), "name", serde_json::json!("k2"));
-        renamed.updated_at = ahead(120_000);
+        restamp(&mut renamed, ahead(120_000));
         assert_eq!(apply_remote_records(&b, &KEY, &[renamed], &hb).unwrap(), 0);
         assert_eq!(count(&b, "held_wipes"), 0);
         assert_eq!(private_key(&b), "priv");
@@ -6636,7 +8148,7 @@ mod sync_engine_tests {
         o.execute("UPDATE credentials SET username='ops'", []).unwrap();
         let mut from_owner = collect_local_records(&o, &KEY, "").unwrap();
         for r in &mut from_owner {
-            r.updated_at = ahead(60_000);
+            restamp(r, ahead(60_000));
         }
         let dir = std::env::temp_dir().join(format!("submarine-viewer-own-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -6645,7 +8157,7 @@ mod sync_engine_tests {
         let merged = merge_answer(&v, &KEY, &from_owner, &hv, Ok(&vault), false).unwrap();
         assert_eq!((merged.skipped, merged.removed, merged.emptied), (0, 0, 0));
         assert_eq!(merged.backup, None, "nothing is lost, so nothing to keep a copy of");
-        assert!(approvals::held_deletions(&v).is_empty(), "nothing to review");
+        assert!(approvals::held_deletions(&v, &KEY).is_empty(), "nothing to review");
 
         let server = |c: &str| -> Option<String> { v.query_row(&format!("SELECT {c} FROM servers"), [], |r| r.get(0)).unwrap() };
         assert_eq!(server("host").as_deref(), Some("new.example"));
@@ -6661,7 +8173,7 @@ mod sync_engine_tests {
 
         // A password the owner does give out still arrives.
         let mut shared_one = with_field(of(&from_owner, "servers"), "password", serde_json::json!("from the owner"));
-        shared_one.updated_at = ahead(120_000);
+        restamp(&mut shared_one, ahead(120_000));
         apply_remote_records(&v, &KEY, &[shared_one], &hv).unwrap();
         assert_eq!(server("password").as_deref(), Some("from the owner"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -6704,7 +8216,7 @@ mod sync_engine_tests {
             o.insert("private_key".into(), json!("another key"));
             o.insert("passphrase".into(), json!(""));
         });
-        replaced.updated_at = ahead(120_000);
+        restamp(&mut replaced, ahead(120_000));
         assert_eq!(apply_remote_records(&v, &KEY, &[replaced], &hv).unwrap(), 0);
         assert_eq!(private_key(&v), "another key");
         assert_eq!(passphrase(&v).as_deref(), Some(""), "the old key's passphrase went with it");
@@ -6727,7 +8239,7 @@ mod sync_engine_tests {
         let recs = with_secrets(&b, &hb);
         let first = with_field(of(&recs, "ssh_keys"), "private_key", serde_json::json!(""));
         let mut second = with_field(of(&recs, "ssh_keys"), "passphrase", serde_json::json!(""));
-        second.updated_at = ahead(120_000);
+        restamp(&mut second, ahead(120_000));
         apply_remote_records(&b, &KEY, std::slice::from_ref(&second), &hb).unwrap();
         apply_remote_records(&b, &KEY, std::slice::from_ref(&first), &hb).unwrap();
         let held = approvals::held_wipes(&b);
@@ -6742,9 +8254,9 @@ mod sync_engine_tests {
         let recs = with_secrets(&b, &hb);
         let wipe = with_field(of(&recs, "ssh_keys"), "private_key", serde_json::json!(""));
         apply_remote_records(&b, &KEY, std::slice::from_ref(&wipe), &hb).unwrap();
-        assert_eq!(resolve_held(&b, &KEY, &hb, true).unwrap(), 1);
+        assert_eq!(resolve_all(&b, &hb, true).unwrap(), 1);
         assert_eq!(private_key(&b), "");
-        assert!(approvals::held_deletions(&b).is_empty());
+        assert!(approvals::held_deletions(&b, &KEY).is_empty());
         let stamp: String = b.query_row("SELECT updated_at FROM ssh_keys", [], |r| r.get(0)).unwrap();
         assert_eq!(stamp, wipe.updated_at, "the same row as everywhere else");
 
@@ -6756,7 +8268,7 @@ mod sync_engine_tests {
         apply_remote_records(&other, &KEY, std::slice::from_ref(&wipe), &ho).unwrap();
         assert_eq!(private_key(&other), "", "a device where it landed");
         apply_remote_records(&b, &KEY, std::slice::from_ref(&wipe), &hb).unwrap();
-        assert_eq!(resolve_held(&b, &KEY, &hb, false).unwrap(), 1);
+        assert_eq!(resolve_all(&b, &hb, false).unwrap(), 1);
         assert_eq!(private_key(&b), "priv");
         assert_eq!(count(&b, "held_wipes"), 0);
         apply_remote_records(&b, &KEY, std::slice::from_ref(&wipe), &hb).unwrap();
@@ -6778,7 +8290,7 @@ mod sync_engine_tests {
         });
         apply_remote_records(&b, &KEY, std::slice::from_ref(&wipe), &hb).unwrap();
         assert!(approvals::held_for(&b, &server.uuid).is_empty(), "nothing of it landed yet");
-        resolve_held(&b, &KEY, &hb, true).unwrap();
+        resolve_all(&b, &hb, true).unwrap();
         assert!(approvals::held_for(&b, &server.uuid).contains(approvals::RUN_ON_CONNECT));
     }
 
@@ -6824,7 +8336,7 @@ mod sync_engine_tests {
         c.execute("INSERT INTO sync_meta(key,value) VALUES('share_name','n'),('share_grant','a'),('share_grant_unread','b'),('share_grant_refused','b'),('pending_dek','c')", []).unwrap();
         c.execute("INSERT INTO share_member_keys VALUES('s1','m@x','pk'),('s2','m@x','pk')", []).unwrap();
         c.execute("INSERT INTO held_deletions VALUES('u1','servers','s',0)", []).unwrap();
-        c.execute("INSERT INTO held_wipes VALUES('u2','ssh_keys','s','b',0)", []).unwrap();
+        c.execute("INSERT INTO held_wipes(uuid,entity_type,updated_at,blob,since) VALUES('u2','ssh_keys','s','b',0)", []).unwrap();
         assert_eq!(escrow_stamp(&c), ESCROW_UAT, "a profile that never left a share");
 
         leave_share_locally(&c, "s1", "owner", &h).unwrap();
@@ -6923,11 +8435,11 @@ mod sync_engine_tests {
         let plain = decrypt_entity(rec.blob.as_deref().unwrap(), &KEY).unwrap();
         let mut obj: serde_json::Value = serde_json::from_slice(&plain).unwrap();
         edit(obj.as_object_mut().unwrap());
-        SyncRecord {
+        resealed(SyncRecord {
             updated_at: ahead(60_000),
             blob: Some(encrypt_entity(&serde_json::to_vec(&obj).unwrap(), &KEY).unwrap()),
             ..rec.clone()
-        }
+        })
     }
 
     fn live<'a>(recs: &'a [SyncRecord], table: &str) -> &'a SyncRecord {
@@ -6950,12 +8462,13 @@ mod sync_engine_tests {
         let mut far = reworked(live(&seed, "servers"), |o| {
             o.insert("host".into(), "elsewhere".into());
         });
-        far.updated_at = "999999999999999:99999:zzz".into();
+        restamp(&mut far, "999999999999999:99999:zzz".into());
         let undeletable = SyncRecord { deleted: true, blob: None, updated_at: "~".into(), ..live(&seed, "notes").clone() };
         let mut not_hex = reworked(live(&seed, "servers"), |o| {
             o.insert("name".into(), "copy".into());
         });
         not_hex.uuid = "not-a-hex-id".into();
+        let not_hex = resealed(not_hex);
         let fine = reworked(live(&seed, "notes"), |o| {
             o.insert("body".into(), "b2".into());
         });
@@ -7180,16 +8693,17 @@ mod sync_engine_tests {
         b.execute("INSERT INTO servers(name,host,port) VALUES('s','h',22)", []).unwrap();
         let uuid: String = b.query_row("SELECT uuid FROM servers", [], |r| r.get(0)).unwrap();
         b.execute("DELETE FROM servers", []).unwrap();
-        let newer = SyncRecord {
-            uuid: uuid.clone(),
-            entity_type: "servers".into(),
-            updated_at: ahead(5_000),
-            deleted: true,
-            blob: None,
-        };
+        let newer = deletion("servers", &uuid, &ahead(5_000));
         apply_remote_records(&b, &KEY, std::slice::from_ref(&newer), &hb).unwrap();
-        let at: String = b.query_row("SELECT updated_at FROM sync_tombstones WHERE uuid=?1", [&uuid], |r| r.get(0)).unwrap();
-        assert_eq!(at, newer.updated_at);
+        let at = |c: &Connection| -> String {
+            c.query_row("SELECT updated_at FROM sync_tombstones WHERE uuid=?1", [&uuid], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(at(&b), newer.updated_at);
+
+        // One nobody vouches for doesn't: B would vouch for it from then on,
+        // for a moment the server picked.
+        apply_remote_records(&b, &KEY, &[bare_deletion("servers", &uuid, &ahead(9_000))], &hb).unwrap();
+        assert_eq!(at(&b), newer.updated_at);
     }
 
     /// One full sync of `c` with this cloud, as `sync_round` does it: what it
@@ -7365,10 +8879,10 @@ mod sync_engine_tests {
         sync_fully(&o, &ho, &mut cloud);
         assert_eq!(left_to_sync(&m, &cloud), (0, 2), "to receive, until a sync brings them");
         sync_fully(&m, &hm, &mut cloud);
-        assert_eq!((count(&m, "ssh_keys"), approvals::held_deletions(&m).len()), (2, 2));
+        assert_eq!((count(&m, "ssh_keys"), approvals::held_deletions(&m, &KEY).len()), (2, 2));
         assert_eq!(left_to_sync(&m, &cloud), (0, 0));
 
-        resolve_held(&m, &KEY, &hm, false).unwrap();
+        resolve_all(&m, &hm, false).unwrap();
         assert_eq!(left_to_sync(&m, &cloud), (2, 0), "kept: they go back up");
         sync_fully(&m, &hm, &mut cloud);
         assert_eq!(left_to_sync(&m, &cloud), (0, 0));
@@ -7421,14 +8935,14 @@ mod sync_engine_tests {
     // stays as it was, and still opens.
     #[test]
     fn a_vault_too_large_to_open_is_not_saved() {
-        let conn = Connection::open_in_memory().unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
         conn.execute_batch("CREATE TABLE t(b BLOB)").unwrap();
         conn.execute("INSERT INTO t VALUES(zeroblob(?1))", [VAULT_MAX_BYTES as i64 + 1]).unwrap();
         let dir = std::env::temp_dir().join(format!("submarine-vault-cap-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("p.submarine");
         std::fs::write(&path, b"the old vault").unwrap();
-        let err = save_vault_blocking(&conn, &Zeroizing::new([7u8; 32]), &[1u8; SALT_LEN], &path).unwrap_err();
+        let err = save_vault_blocking(&mut conn, &Zeroizing::new([7u8; 32]), &[1u8; SALT_LEN], &path).unwrap_err();
         assert!(err.contains("TOO_LARGE"), "{err}");
         assert_eq!(std::fs::read(&path).unwrap(), b"the old vault");
         let _ = std::fs::remove_dir_all(&dir);
@@ -7460,13 +8974,13 @@ async fn save_vault_async(state: &DbState) -> Result<(), String> {
         }
     };
     tokio::task::spawn_blocking(move || {
-        let cg = conn_arc.lock().map_err(|_| "[STATE] MUTEX_POISON_CONN")?;
+        let mut cg = conn_arc.lock().map_err(|_| "[STATE] MUTEX_POISON_CONN")?;
         // The database now under the lock has to be the one the key and path
         // above belong to.
         if generation.load(std::sync::atomic::Ordering::SeqCst) != opened {
             return Err("[STATE] PROFILE_CHANGED: the profile was locked, or another one opened, before it could be saved.".to_string());
         }
-        let conn = cg.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
+        let conn = cg.as_mut().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
         save_vault_blocking(conn, &key, &salt, &path)?;
         saved_at.store(conn.total_changes(), std::sync::atomic::Ordering::SeqCst);
         // Free again, as in `save_vault_internal`.
@@ -7668,11 +9182,18 @@ async fn force_push_profile(
     set_cloud_deleted(&cloud_deleted_path(&app)?, &cloud_deleted_key(session.base(), &cloud_profile), false)?;
     let removed = cloud::delete_sync_profile(&app, &cloud, &session, &cloud_profile).await?;
     eprintln!("[SYNC] force push: server dropped {removed} record(s) for '{cloud_profile}'");
+    // What this device has is what counts now, also where a question about it
+    // is open: all of it goes up.
+    {
+        let conn_g = db_state.conn.lock().map_err(|_| "[STATE] LOCK_CONN")?;
+        db_state.still_open(generation)?;
+        approvals::drop_questions_but(conn_g.as_ref().ok_or("[STATE] DB_NOT_OPEN")?, &[])?;
+    }
     // Pushes are always a full set, so the very next sync repopulates the
     // partition from this vault — including a fresh DEK escrow record. Only
     // this profile's, though: if another opened meanwhile, the sync refuses,
     // and this profile's next sync fills its partition back up.
-    sync_with(&app, &db_state, &cloud, &session, Some(generation)).await
+    sync_with(&app, &db_state, &cloud, &session, Some(generation)).await?.whole()
 }
 
 /// Mark a profile as the active one. Subsequent `check_db_exists` /
@@ -7736,6 +9257,10 @@ async fn close_after_reload(app: tauri::AppHandle, _closing: tokio::sync::OwnedM
     sessions.extend(app.state::<vnc_client::VncClients>().lock().await.keys().cloned());
     sessions.extend(app.state::<RdpClients>().lock().await.keys().cloned());
     sessions.extend(app.state::<telnet::Pending>().lock().await.keys().cloned());
+    // The last uploads of files that are open in an editor get their time here,
+    // once for all tabs: a wait in each `disconnect_session` took longer than the
+    // limits below.
+    live_edit::uploads_in(app_temp_root(), live_edit::LAST_UPLOADS).await;
     let disconnect_all = async {
         for session_id in sessions {
             let _ = disconnect_session(app.clone(), app.state(), app.state(), app.state(), app.state(), app.state(), app.state(), app.state(), session_id).await;
@@ -7831,7 +9356,10 @@ async fn teardown_profile(
     // stops its own; after a reload, or a tab whose Disconnect didn't finish
     // in time, this is what does.
     mirror::stop_all(app.state::<MirrorMap>().inner()).await;
-    ssh.live_edits.lock().await.clear();
+    // A watcher that ends here leaves its copy to the wipe below. That goes
+    // by the watchers too: a tab whose connection had dropped, or an FTP one, is
+    // in none of the connections.
+    let mut to_wipe = live_edit::end_all(&ssh.live_edits, app_temp_root()).await;
     app.state::<docker::DockerStreams>().stop_all().await;
 
     // 2b. Collect every active session id, then run the standard
@@ -7845,11 +9373,10 @@ async fn teardown_profile(
         ssh.sftp_elevation.lock().await.remove(sid);
         ssh.sftp_shell.lock().await.remove(sid);
         ssh.connections.lock().await.remove(sid);
-        for dir in [session_sftp_dir(sid), session_drag_dir(sid)].into_iter().flatten() {
-            if dir.exists() {
-                let _ = std::fs::remove_dir_all(&dir);
-            }
-        }
+    }
+    to_wipe.extend(session_ids);
+    for sid in to_wipe {
+        wipe_session_temp(app, &sid, None).await;
     }
 
     // 3. Close every terminal channel. The spawned PTY task watches its
@@ -7888,6 +9415,8 @@ async fn teardown_profile(
     // FTP tabs: their connections, and the password each keeps for them.
     ssh.ftp_sessions.lock().await.clear();
     ssh.connections.lock().await.clear();
+    ssh.targets.lock().await.clear();
+    ssh.live_edits.lock().await.clear();
     ssh.jump_connections.lock().await.clear();
     // The forwarding rules each tab replays when it connects again. A tab is
     // `session-<server id>`, and the next profile's servers are numbered from
@@ -7971,12 +9500,16 @@ async fn delete_profile(app_handle: tauri::AppHandle, name: String, state: tauri
     // delete the user asked for.
     let _ = fs::remove_file(path.with_extension("submarine.tmp"));
     vault_backup::clear_put_back(&path);
+    // Its kept copies are whole vaults too, and "gone for good" means them as
+    // well: a new profile of the same name would even offer them. What can't
+    // be removed is told at the end, once the rest is gone.
+    let copies_gone = vault_backup::forget(&path);
     // Its copy in a folder stops; the copy already there is the user's.
     folder_copy::forget(&path);
     // And its quick unlock on this device (#166), with its Windows Hello key.
     quick_unlock::forget(&app_handle, &name);
     app_lock::forget(&app_handle, &name);
-    Ok(())
+    copies_gone.map_err(|e| format!("The profile is deleted, but a copy kept of it isn't: {e}"))
 }
 
 /// The copies kept of a profile (vault_backup.rs), newest first.
@@ -16594,6 +18127,23 @@ fn server_proxy(conn: &rusqlite::Connection, server_id: i32) -> Result<Option<di
     dial::Proxy::of_row(kind.as_deref(), host.as_deref(), port)
 }
 
+/// How a connection gets to its server, as part of what its tab is connected to
+/// (`SshState::targets`): by another way, one address can be another machine's.
+/// A saved jump host counts by where it is itself, as its entry keeps its id
+/// when it gets another address.
+fn way_there(db: &StdMutex<Option<Connection>>, jump_host_id: Option<i32>, proxy: Option<&dial::Proxy>) -> String {
+    let by = |proxy: Option<&dial::Proxy>| proxy.map(|p| format!("through {}", p.describe())).unwrap_or_default();
+    let Some(id) = jump_host_id else { return by(proxy) };
+    let hop = || {
+        let db = db.lock().ok()?;
+        let conn = db.as_ref()?;
+        let at: String = conn.query_row(&format!("SELECT {HOST_PORT} FROM servers h WHERE h.id = ?1"), [id], |r| r.get(0)).ok()?;
+        Some(format!("through {at} {}", by(server_proxy(conn, id).ok()?.as_ref())))
+    };
+    // One that can't be read can't be gone through either.
+    hop().unwrap_or_else(|| format!("through {id}"))
+}
+
 /// A route's hops being connected, boxed: the steps below call each other.
 type HopChain<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<russh::client::Handle<ssh_manager::ClientHandler>>, String>> + Send + 'a>>;
@@ -17024,7 +18574,7 @@ const AGENT_DID_NOT_SIGN: &str =
 /// no-op. Bumps the key's generation so the secondary's own health watcher
 /// observes the change on its next tick and bows out WITHOUT emitting a
 /// `session-disconnected-{key}`.
-async fn teardown_connection_key(state: &SshState, mirrors: &MirrorMap, key: &str) {
+async fn teardown_connection_key(app: &tauri::AppHandle, state: &SshState, mirrors: &MirrorMap, key: &str) {
     // Bump the generation FIRST — before removing the connection — so a connect
     // worker for this key that's still handshaking observes the newer value at
     // its "still wanted?" registration guard and bails instead of registering a
@@ -17051,11 +18601,7 @@ async fn teardown_connection_key(state: &SshState, mirrors: &MirrorMap, key: &st
     state.connections.lock().await.remove(key);
     state.jump_connections.lock().await.remove(key);
     // Wipe temp files the secondary's SFTP downloads / drags left behind.
-    for dir in [session_sftp_dir(key), session_drag_dir(key)].into_iter().flatten() {
-        if dir.exists() {
-            let _ = std::fs::remove_dir_all(&dir);
-        }
-    }
+    wipe_session_temp(app, key, None).await;
 }
 
 #[tauri::command]
@@ -17225,8 +18771,8 @@ async fn initiate_connection(
     // entirely for keys that already carry a `::` suffix (i.e. this IS a
     // secondary), and a plain no-op on first connect / shared mode.
     if !is_secondary {
-        teardown_connection_key(state.inner(), mirrors.inner(), &format!("{}::sftp", session_id)).await;
-        teardown_connection_key(state.inner(), mirrors.inner(), &format!("{}::fwd", session_id)).await;
+        teardown_connection_key(&app, state.inner(), mirrors.inner(), &format!("{}::sftp", session_id)).await;
+        teardown_connection_key(&app, state.inner(), mirrors.inner(), &format!("{}::fwd", session_id)).await;
     } else {
         // Dedicated-transport reconnect (manual button / auto-retry) OVER a
         // still-live old handle: the base-tagged tunnels ride this transport and
@@ -17452,6 +18998,12 @@ async fn initiate_connection(
         "{}:{}|{}|{}|{:?}|{:?}",
         host, port, user.trim(), server_auth_type, effective_key_id, jump_host_id
     );
+
+    let state_targets = Arc::clone(&state.targets);
+    let way = {
+        let proxy = dial::Proxy::of_row(Some(&proxy_type), proxy_host.as_deref(), proxy_port.map(i64::from)).unwrap_or_default();
+        format!("{host}:{port} {} {config_proxy:?}", way_there(&db_state.conn, jump_host_id, proxy.as_ref()))
+    };
 
     // Shared between the handler and the connect driver so we can tell host-
     // key timeouts apart from real auth errors on the failure path. See
@@ -17997,6 +19549,7 @@ async fn initiate_connection(
                         let registered = {
                             let g = state_session_generation.lock().await;
                             if g.get(&session_id_clone).copied().unwrap_or(0) == connect_generation {
+                                state_targets.lock().await.insert(session_id_clone.clone(), format!("{} {way}", effective_user.as_str()));
                                 state_connections
                                     .lock()
                                     .await
@@ -18492,8 +20045,8 @@ async fn initiate_connection(
                                     // them, and may have opened new ones.
                                     if !sid_w.contains("::") && attempt_w.is_current().await {
                                         let ssh = app_w.state::<SshState>();
-                                        teardown_connection_key(ssh.inner(), &state_mirrors_w, &format!("{sid_w}::sftp")).await;
-                                        teardown_connection_key(ssh.inner(), &state_mirrors_w, &format!("{sid_w}::fwd")).await;
+                                        teardown_connection_key(&app_w, ssh.inner(), &state_mirrors_w, &format!("{sid_w}::sftp")).await;
+                                        teardown_connection_key(&app_w, ssh.inner(), &state_mirrors_w, &format!("{sid_w}::fwd")).await;
                                     }
                                     let reason = match server_goodbye_w.take() {
                                         Some(said) if !said.is_empty() => format!("The server closed the connection: {said}"),
@@ -21544,6 +23097,7 @@ async fn ftp_connect(
     app: tauri::AppHandle,
     state: tauri::State<'_, SshState>,
     db_state: tauri::State<'_, DbState>,
+    mirrors: tauri::State<'_, MirrorMap>,
     session_id: String,
     server_id: i32,
     use_ssh_agent: Option<bool>,
@@ -21562,6 +23116,10 @@ async fn ftp_connect(
         next
     };
     let attempt = ssh_manager::ConnectAttempt::new(Arc::clone(&state.session_generation), session_id.clone(), generation);
+    // So do its mirrors, as when an SSH tab reconnects. One went on over the old
+    // connections, beside the new ones.
+    let mirrors: MirrorMap = mirrors.inner().clone();
+    mirror::stop_all_for_session(&mirrors, &session_id).await;
 
     let ((name, host, port, user, password, protocol, jump_id, jump_name, proxy), card_choice) = {
         let guard = db_state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
@@ -21697,6 +23255,7 @@ async fn ftp_connect(
 
         // The way there: straight, through a proxy, or channels through the
         // SSH server.
+        let way = format!("{user} {target} {}", way_there(&db, jump_id, proxy.as_ref()));
         let (dial, via): (ftp::Dial, Option<String>) = match jump_id {
             None => match proxy {
                 None => (ftp::dial_direct(&host, card.clone()), None),
@@ -21829,11 +23388,13 @@ async fn ftp_connect(
             user: user.clone(),
         };
         let link = ftp_sftp::Link { dial, port, security, tls, cert, ca_valid, user, password };
-        // No connection can be made any more: the tab hears it once.
+        // No connection can be made any more: the tab hears it once, and its
+        // mirrors stop, which their cards say. They went on watching, and what was
+        // saved until the server was back never got there.
         let lost: Box<dyn Fn(String) + Send + Sync> = {
-            let (app, sid, sessions) = (app.clone(), session_id.clone(), Arc::clone(&sessions));
+            let (app, sid, sessions, mirrors) = (app.clone(), session_id.clone(), Arc::clone(&sessions), mirrors.clone());
             Box::new(move |why: String| {
-                let (app, sid, sessions) = (app.clone(), sid.clone(), Arc::clone(&sessions));
+                let (app, sid, sessions, mirrors) = (app.clone(), sid.clone(), Arc::clone(&sessions), mirrors.clone());
                 tauri::async_runtime::spawn(async move {
                     let mut map = sessions.lock().await;
                     if map.get(&sid).is_some_and(|l| l.generation == generation) {
@@ -21843,6 +23404,7 @@ async fn ftp_connect(
                             &format!("session-disconnected-{sid}"),
                             serde_json::json!({"reason": format!("The FTP server can't be reached: {why}")}),
                         );
+                        mirror::stop_all_for_session(&mirrors, &sid).await;
                     }
                 });
             })
@@ -21863,7 +23425,7 @@ async fn ftp_connect(
             if !attempt.is_current().await {
                 return;
             }
-            map.insert(session_id.clone(), ftp_sftp::Live { generation, sftp: Arc::new(sftp), info: info.clone(), limit, gauge });
+            map.insert(session_id.clone(), ftp_sftp::Live { generation, sftp: Arc::new(sftp), target: way, info: info.clone(), limit, gauge });
         }
         match &via {
             Some(v) => log(&format!("Connected to {target} through {v}."), "success"),
@@ -22524,11 +24086,12 @@ async fn disconnect_session(
     // user just turned off (which would then steal / strand tunnels). Done for
     // every key, including secondaries — this is the toggle-off / reconnect-
     // button invalidation path.
-    {
+    let closing = {
         let mut g = state.session_generation.lock().await;
         let next = g.get(&session_id).copied().unwrap_or(0).wrapping_add(1);
         g.insert(session_id.clone(), next);
-    }
+        next
+    };
     // Disconnecting a dedicated transport directly (toggle-off / reconnect
     // button): tunnels are tagged under the BASE session id but ride this
     // `::fwd` connection. Stop them ONLY when the dedicated connection actually
@@ -22569,10 +24132,9 @@ async fn disconnect_session(
     cancel_session_transfers(state.inner(), &session_id).await;
     // Docker's live logs and the live-edit watchers end with the tab too. A
     // log stream holds a channel of its own, which kept the connection up
-    // after the Disconnect, `docker logs -f` running on the server.
+    // after the Disconnect, `docker logs -f` running on the server. (The
+    // watchers go further down, once the connections have.)
     app.state::<docker::DockerStreams>().stop_for_session(&session_id).await;
-    let live_edit_prefix = ssh_manager::live_edit_key(&session_id, "");
-    state.live_edits.lock().await.retain(|key, _| !key.starts_with(&live_edit_prefix));
     // Drop SFTP first so the channel it holds is freed before we tear down the
     // underlying SSH handle. The tab is gone, so is its root (sudo) mode and
     // the in-memory sudo password.
@@ -22580,9 +24142,11 @@ async fn disconnect_session(
     state.sftp_elevation.lock().await.remove(&session_id);
     state.sftp_shell.lock().await.remove(&session_id);
     state.connections.lock().await.remove(&session_id);
-    // Drop any ProxyJump bastion handle for this session — closes the jump
-    // connection once the target it was carrying is gone.
-    state.jump_connections.lock().await.remove(&session_id);
+    state.targets.lock().await.remove(&session_id);
+    // Any ProxyJump bastion handle for this session. Dropped below, which closes
+    // the jump connection: the last saves of files that are open in another
+    // program are still on their way through it (`wipe_session_temp`).
+    let bastion = state.jump_connections.lock().await.remove(&session_id);
     // An RDP tab: its SSH route, forward and .rdp file (issue #3). Its view
     // hears it (the tab menu's Disconnect); a closing tab has gone already.
     if rdp_sessions.lock().await.remove(&session_id).is_some() {
@@ -22596,8 +24160,11 @@ async fn disconnect_session(
         let _ = app.emit(&format!("session-disconnected-{session_id}"), serde_json::json!({"reason": "Disconnected."}));
     }
     // A serial port tab (#451): its port closes with its terminal (below) or
-    // with the waiting connection (above); this is only its Send break.
-    serial_open.lock().await.remove(&session_id);
+    // with the waiting connection (above). But one whose far end holds the line
+    // (flow control) is waiting to write, and hears of neither: it is told.
+    if let Some(mut port) = serial_open.lock().await.remove(&session_id) {
+        port.wait_closed(std::time::Duration::ZERO, true).await;
+    }
     // An FTP tab: its connections close with its file access.
     if state.ftp_sessions.lock().await.remove(&session_id).is_some() {
         use tauri::Emitter;
@@ -22622,21 +24189,17 @@ async fn disconnect_session(
     let term_prefix = format!("{}-term-", session_id);
     state.terminal_txs.lock().await.retain(|k, _| !k.starts_with(&term_prefix));
     state.resize_txs.lock().await.retain(|k, _| !k.starts_with(&term_prefix));
-    // Wipe any temp files this session left behind (live-edit downloads + drag
-    // staging). Best-effort: failures are usually because an editor still holds
-    // a lock on a file, in which case the file persists until the OS cleans temp.
-    for dir in [session_sftp_dir(&session_id), session_drag_dir(&session_id)].into_iter().flatten() {
-        if dir.exists() {
-            let _ = std::fs::remove_dir_all(&dir);
-        }
-    }
+    // Only now that the tab is connected to nothing: a file still being opened
+    // either has its watcher in here or sees that (`sftp_open_remote_file`).
+    let live_edit_prefix = ssh_manager::live_edit_prefix(&session_id);
+    state.live_edits.lock().await.retain(|key, _| !key.starts_with(&live_edit_prefix));
     // Separate-sessions: reap the dedicated `::sftp` / `::fwd` secondaries so an
     // explicit primary disconnect doesn't leak their SSH sessions. Only when
     // this IS a primary id (no `::` suffix) — a direct disconnect of a secondary
     // must not recurse into non-existent grandchildren.
     if !session_id.contains("::") {
-        teardown_connection_key(state.inner(), mirrors.inner(), &format!("{}::sftp", session_id)).await;
-        teardown_connection_key(state.inner(), mirrors.inner(), &format!("{}::fwd", session_id)).await;
+        teardown_connection_key(&app, state.inner(), mirrors.inner(), &format!("{}::sftp", session_id)).await;
+        teardown_connection_key(&app, state.inner(), mirrors.inner(), &format!("{}::fwd", session_id)).await;
         // Explicitly disconnecting a whole tab also forgets any connect-time
         // secret the user typed for it (issue #30) — a fresh connect re-asks.
         // Gated to a base id so toggling a `::sftp` / `::fwd` secondary off
@@ -22660,6 +24223,10 @@ async fn disconnect_session(
             "user_initiated": true,
         }),
     );
+    // This comes last, as it can wait for uploads. The user may open the tab
+    // again meanwhile, which has the same id: all of the above would end it.
+    wipe_session_temp(&app, &session_id, Some(closing)).await;
+    drop(bastion);
     Ok(())
 }
 
@@ -23992,10 +25559,15 @@ const ELEVATED_SFTP_READY: &str = "__SUB_SUDO_READY__";
 
 // POSIX sh, run by `exec_with_stdin_capture` (remote_sh), so whatever the
 // login shell is. `SUB_MODE=pw` makes sudo read the password from stdin;
-// `-k` ignores a cached ticket so the password is really checked. `sudo -l
-// <cmd>` tests the exact command we will run, which also works for sudoers
-// rules scoped to sftp-server.
-const SUDO_SFTP_PROBE: &str = r#"S=
+// `-k` ignores a cached ticket so the password is really checked. sudo starts
+// sftp-server itself, with no input, at which it ends at once: the exact
+// command we will run, so it also works for sudoers rules scoped to it. Asking
+// `sudo -l <cmd>` instead isn't the same: that needs no password as soon as any
+// of the user's rules is NOPASSWD, whichever command it is for (sudoers'
+// `listpw`), and the password was then never asked for. LC_ALL: what sudo says
+// is read by classify_sudo_failure, in English.
+const SUDO_SFTP_PROBE: &str = r#"LC_ALL=C; export LC_ALL
+S=
 for p in /usr/lib/openssh/sftp-server /usr/libexec/openssh/sftp-server /usr/lib/ssh/sftp-server /usr/libexec/sftp-server /usr/lib/sftp-server /usr/local/libexec/sftp-server /usr/local/lib/sftp-server /usr/lib64/misc/sftp-server; do
   if [ -x "$p" ]; then S=$p; break; fi
 done
@@ -24007,7 +25579,7 @@ fi
 if [ -z "$S" ]; then echo __SUB_SUDO:NO_SFTP_SERVER; exit 0; fi
 echo "__SUB_SUDO:PATH:$S"
 if command -v sudo >/dev/null 2>&1; then :; else echo __SUB_SUDO:NO_SUDO; exit 0; fi
-if [ "$SUB_MODE" = pw ]; then OUT=$(sudo -S -k -p "" -l "$S" 2>&1); else OUT=$(sudo -n -l "$S" 2>&1); fi
+if [ "$SUB_MODE" = pw ]; then OUT=$(sudo -S -k -p "" "$S" 2>&1); else OUT=$(sudo -n "$S" 2>&1 </dev/null); fi
 if [ $? -eq 0 ]; then echo __SUB_SUDO:OK; else echo "__SUB_SUDO:FAIL:$(printf %s "$OUT" | tr "\n" " ")"; fi"#;
 
 /// Only plain absolute paths are ever interpolated into a remote command.
@@ -24044,6 +25616,31 @@ fn classify_sudo_failure(msg: &str) -> String {
     } else {
         format!("{}: {}", SUDO_FAILED, msg.trim())
     }
+}
+
+/// What a sudo probe printed: the sftp-server's path, when it looked for one.
+fn read_sudo_probe(out: &str) -> Result<Option<String>, String> {
+    let mut path = None;
+    for line in out.lines() {
+        let Some(rest) = line.trim().strip_prefix("__SUB_SUDO:") else { continue };
+        if let Some(p) = rest.strip_prefix("PATH:") {
+            path = Some(p.trim().to_string());
+            continue;
+        }
+        if let Some(msg) = rest.strip_prefix("FAIL:") {
+            // sudo says why it doesn't run a command. With nothing said, it
+            // ran: an sftp-server of another make that takes the missing
+            // input for an error.
+            return if msg.trim().is_empty() { Ok(path) } else { Err(classify_sudo_failure(msg)) };
+        }
+        match rest {
+            "NO_SFTP_SERVER" => return Err(SUDO_NO_SFTP_SERVER.into()),
+            "NO_SUDO" => return Err(SUDO_NO_SUDO.into()),
+            "OK" => return Ok(path),
+            _ => {}
+        }
+    }
+    Err(format!("{}: unexpected reply from the server", SUDO_FAILED))
 }
 
 /// Run a script with sh on its own exec channel, optionally feeding its
@@ -24087,37 +25684,20 @@ async fn probe_sudo_sftp(session_arc: &SessionHandleArc, password: Option<&str>)
     let script = format!("SUB_MODE={}\n{}", mode, SUDO_SFTP_PROBE);
     let stdin = password.map(|p| zeroize::Zeroizing::new(format!("{}\n", p)));
     let out = exec_with_stdin_capture(session_arc, &script, stdin.as_ref().map(|s| s.as_bytes()), 25).await?;
-    let mut path: Option<String> = None;
-    for line in out.lines() {
-        let Some(rest) = line.trim().strip_prefix("__SUB_SUDO:") else { continue };
-        if let Some(p) = rest.strip_prefix("PATH:") {
-            path = Some(p.trim().to_string());
-            continue;
-        }
-        if let Some(msg) = rest.strip_prefix("FAIL:") {
-            return Err(classify_sudo_failure(msg));
-        }
-        match rest {
-            "NO_SFTP_SERVER" => return Err(SUDO_NO_SFTP_SERVER.into()),
-            "NO_SUDO" => return Err(SUDO_NO_SUDO.into()),
-            "OK" => {
-                let p = path.ok_or_else(|| format!("{}: sftp-server path missing", SUDO_FAILED))?;
-                if !is_safe_remote_exec_path(&p) {
-                    return Err(format!("{}: unusual sftp-server path", SUDO_FAILED));
-                }
-                return Ok(p);
-            }
-            _ => {}
-        }
+    let p = read_sudo_probe(&out)?.ok_or_else(|| format!("{}: sftp-server path missing", SUDO_FAILED))?;
+    if !is_safe_remote_exec_path(&p) {
+        return Err(format!("{}: unusual sftp-server path", SUDO_FAILED));
     }
-    Err(format!("{}: unexpected reply from the server", SUDO_FAILED))
+    Ok(p)
 }
 
 // For a server without sftp-server: file operations as root run as shell
 // commands under sudo (`shell_sftp`), so sudo must allow `sh`. Run the same
-// way as SUDO_SFTP_PROBE.
-const SUDO_SHELL_PROBE: &str = r#"if command -v sudo >/dev/null 2>&1; then :; else echo __SUB_SUDO:NO_SUDO; exit 0; fi
-if [ "$SUB_MODE" = pw ]; then OUT=$(sudo -S -k -p "" -l sh 2>&1); else OUT=$(sudo -n -l sh 2>&1); fi
+// way as SUDO_SFTP_PROBE. `sh -c :` reads no input: a password line sudo left
+// unread would run as a command.
+const SUDO_SHELL_PROBE: &str = r#"LC_ALL=C; export LC_ALL
+if command -v sudo >/dev/null 2>&1; then :; else echo __SUB_SUDO:NO_SUDO; exit 0; fi
+if [ "$SUB_MODE" = pw ]; then OUT=$(sudo -S -k -p "" sh -c : 2>&1); else OUT=$(sudo -n sh -c : 2>&1 </dev/null); fi
 if [ $? -eq 0 ]; then echo __SUB_SUDO:OK; else echo "__SUB_SUDO:FAIL:$(printf %s "$OUT" | tr "\n" " ")"; fi"#;
 
 /// Check sudo for file operations as root. `Some(path)`: run that
@@ -24133,19 +25713,7 @@ async fn probe_sudo_files(session_arc: &SessionHandleArc, password: Option<&str>
     let script = format!("SUB_MODE={}\n{}", mode, SUDO_SHELL_PROBE);
     let stdin = password.map(|p| zeroize::Zeroizing::new(format!("{}\n", p)));
     let out = exec_with_stdin_capture(session_arc, &script, stdin.as_ref().map(|s| s.as_bytes()), 25).await?;
-    for line in out.lines() {
-        match line.trim().strip_prefix("__SUB_SUDO:") {
-            Some("OK") => return Ok(None),
-            Some("NO_SUDO") => return Err(SUDO_NO_SUDO.into()),
-            Some(rest) => {
-                if let Some(msg) = rest.strip_prefix("FAIL:") {
-                    return Err(classify_sudo_failure(msg));
-                }
-            }
-            None => {}
-        }
-    }
-    Err(format!("{}: unexpected reply from the server", SUDO_FAILED))
+    read_sudo_probe(&out).map(|_| None)
 }
 
 /// Settings for every SFTP session the app opens: file browser, transfers,
@@ -24419,9 +25987,9 @@ mod elevated_sftp_tests {
     /// What sudo-rs 0.2.13 prints (Ubuntu 26.04) for the probe's two commands.
     #[test]
     fn sudo_rs_errors_map_to_the_same_codes() {
-        // `sudo -n -l <server>`, where a password is needed.
+        // `sudo -n <server>`, where a password is needed.
         assert_eq!(classify_sudo_failure("sudo: interactive authentication is required"), SUDO_NEED_PASSWORD);
-        // `sudo -S -k -p "" -l <server>`: a wrong password, three of them, none at all.
+        // `sudo -S -k -p "" <server>`: a wrong password, three of them, none at all.
         assert_eq!(
             classify_sudo_failure(" sudo: Authentication failed, try again.  sudo: Authentication required but not attempted"),
             SUDO_WRONG_PASSWORD
@@ -24433,6 +26001,62 @@ mod elevated_sftp_tests {
         assert_eq!(classify_sudo_failure(" sudo: Authentication required but not attempted"), SUDO_WRONG_PASSWORD);
         // A user with no sudo rule at all (the original says the same for `-l`).
         assert_eq!(classify_sudo_failure("sudo: Sorry, user bob may not run sudo on web1."), SUDO_NOT_ALLOWED);
+    }
+
+    #[test]
+    fn a_probe_tells_the_path_or_why_not() {
+        let path = "__SUB_SUDO:PATH:/usr/lib/openssh/sftp-server";
+        let server = Ok(Some("/usr/lib/openssh/sftp-server".to_string()));
+        assert_eq!(read_sudo_probe(&format!("motd\n{path}\r\n__SUB_SUDO:OK\r\n")), server);
+        // It ran, and ended with an error of its own.
+        assert_eq!(read_sudo_probe(&format!("{path}\n__SUB_SUDO:FAIL:\n")), server);
+        assert_eq!(read_sudo_probe(&format!("{path}\n__SUB_SUDO:FAIL:sudo: a password is required\n")), Err(SUDO_NEED_PASSWORD.to_string()));
+        assert_eq!(read_sudo_probe(&format!("{path}\n__SUB_SUDO:NO_SUDO\n")), Err(SUDO_NO_SUDO.to_string()));
+        assert_eq!(read_sudo_probe("__SUB_SUDO:NO_SFTP_SERVER\n"), Err(SUDO_NO_SFTP_SERVER.to_string()));
+        assert_eq!(read_sudo_probe("__SUB_SUDO:OK\n"), Ok(None));
+        assert!(read_sudo_probe("This account is not available.\n").unwrap_err().starts_with(SUDO_FAILED));
+    }
+
+    // A user who may run anything with a password, and one command without:
+    // `sudo -l` then answers without a password for any command. The script,
+    // run by this machine's sh with a stand-in for sudo.
+    #[cfg(unix)]
+    #[test]
+    fn one_nopasswd_rule_is_not_taken_for_all() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let bin = std::env::temp_dir().join(format!("sub-sudo-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&bin);
+        std::fs::create_dir_all(&bin).unwrap();
+        let sudo = bin.join("sudo");
+        std::fs::write(
+            &sudo,
+            r#"#!/bin/sh
+for a; do [ "$a" = -l ] && exit 0; done
+if [ "$1" = -n ]; then echo "sudo: a password is required" >&2; exit 1; fi
+read -r pw
+if [ "$pw" != right ]; then echo "Sorry, try again." >&2; echo "sudo: no password was provided" >&2; exit 1; fi
+while :; do case "$1" in -S|-k) shift;; -p) shift 2;; *) break;; esac; done
+exec "$@"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&sudo, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let probe = |mode: &str, typed: &str| {
+            let mut sh = std::process::Command::new("sh")
+                .args(["-c", &format!("SUB_MODE={mode}\n{SUDO_SHELL_PROBE}")])
+                .env("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()))
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            sh.stdin.take().unwrap().write_all(typed.as_bytes()).unwrap();
+            read_sudo_probe(&String::from_utf8_lossy(&sh.wait_with_output().unwrap().stdout))
+        };
+        assert_eq!(probe("n", ""), Err(SUDO_NEED_PASSWORD.to_string()));
+        assert_eq!(probe("pw", "wrong\n"), Err(SUDO_WRONG_PASSWORD.to_string()));
+        assert_eq!(probe("pw", "right\n"), Ok(None));
+        std::fs::remove_dir_all(&bin).unwrap();
     }
 
     #[test]
@@ -24890,12 +26514,13 @@ async fn sftp_list_dir(
     // open as folders, and dangling ones are flagged. Pipelined with a cap; a
     // folder with an extreme number of links (thousands of .so links in
     // /usr/lib) keeps plain link rows instead of stalling the listing.
+    // The same for an entry the server left without a type: it may be a folder.
     const MAX_LINKS_TO_RESOLVE: usize = 2000;
     const RESOLVE_CONCURRENCY: usize = 32;
     let link_rows: Vec<usize> = entries
         .iter()
         .enumerate()
-        .filter(|(_, e)| e.is_symlink)
+        .filter(|(_, e)| e.is_symlink || e.permissions.is_none())
         .map(|(i, _)| i)
         .collect();
     if !link_rows.is_empty() && link_rows.len() <= MAX_LINKS_TO_RESOLVE {
@@ -24924,8 +26549,14 @@ async fn sftp_list_dir(
                     if !row.is_dir {
                         row.size = meta.size.unwrap_or(row.size);
                     }
+                    if !row.is_symlink {
+                        row.permissions = meta.permissions;
+                        row.uid = row.uid.or(meta.uid);
+                        row.gid = row.gid.or(meta.gid);
+                        row.modified = row.modified.or(meta.mtime.map(|t| t as u64));
+                    }
                 }
-                Ok(Err(_)) => row.broken_link = true,
+                Ok(Err(_)) => row.broken_link = row.is_symlink,
                 // Slow server: leave it as a plain link row.
                 Err(_) => {}
             }
@@ -24933,13 +26564,7 @@ async fn sftp_list_dir(
     }
 
     // Sort: directories first, then alphabetically
-    entries.sort_by(|a, b| {
-        if a.is_dir != b.is_dir {
-            b.is_dir.cmp(&a.is_dir)
-        } else {
-            a.name.to_lowercase().cmp(&b.name.to_lowercase())
-        }
-    });
+    entries.sort_by_cached_key(|e| (!e.is_dir, e.name.to_lowercase()));
     
     Ok(SftpListResult {
         current_path: canonical_path,
@@ -25319,6 +26944,11 @@ async fn sftp_download_file(
             Err(e) => { drop(local_file); scrap_temp(&temp_path).await; emit_progress(transferred, "error", Some(e.to_string())); return Err(format!("read: {e}")); }
         };
         if n == 0 { break; }
+        // 0: a size the server doesn't know, or a device the user picked.
+        if total > 0 && transferred + n as u64 > most_bytes(total) {
+            let msg = format!("{name}: {PAST_ITS_SIZE}");
+            drop(local_file); scrap_temp(&temp_path).await; emit_progress(transferred, "error", Some(msg.clone())); return Err(msg);
+        }
         if let Err(e) = local_file.write_all(&buf[..n]).await {
             drop(local_file); scrap_temp(&temp_path).await; emit_progress(transferred, "error", Some(e.to_string())); return Err(format!("write: {e}"));
         }
@@ -25609,6 +27239,14 @@ mod dir_files_tests {
     }
 }
 
+/// The most bytes taken for a file of a folder download, where its size is
+/// known, and for all of them together.
+#[derive(Clone, Copy)]
+struct DirFileLimits {
+    file: Option<u64>,
+    all: u64,
+}
+
 /// One file of a folder download (sftp_download_dir), into `local_root`: to a
 /// sibling temp renamed over its final name at the end (see
 /// sftp_download_file), so a failure or a cancel part way through a tree
@@ -25618,6 +27256,7 @@ async fn download_dir_file(
     remote_file_path: String,
     rel: String,
     local_root: std::path::PathBuf,
+    most: DirFileLimits,
     transferred: Arc<std::sync::atomic::AtomicU64>,
     cancel: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<(), DirFileEnd> {
@@ -25650,6 +27289,7 @@ async fn download_dir_file(
     let mut local_file = tokio::fs::File::create(&temp).await
         .map_err(|e| DirFileEnd::Failed(format!("create {}: {}", dest.display(), e)))?;
     let mut buf = vec![0u8; 256 * 1024];
+    let mut got: u64 = 0;
     let copied: Result<(), DirFileEnd> = async {
         loop {
             if cancel.load(Ordering::Relaxed) {
@@ -25659,6 +27299,13 @@ async fn download_dir_file(
                 .map_err(|e| DirFileEnd::Failed(format!("read {}: {}", remote_file_path, e)))?;
             if n == 0 {
                 break;
+            }
+            got += n as u64;
+            if most.file.is_some_and(|most| got > most) {
+                return Err(DirFileEnd::Failed(format!("{remote_file_path}: {PAST_ITS_SIZE}")));
+            }
+            if transferred.load(Ordering::Relaxed).saturating_add(n as u64) > most.all {
+                return Err(DirFileEnd::Failed("the folder's files went on far past the sizes the server gave for them, so the download was stopped".into()));
             }
             local_file.write_all(&buf[..n]).await
                 .map_err(|e| DirFileEnd::Failed(format!("write {}: {}", dest.display(), e)))?;
@@ -25692,36 +27339,58 @@ async fn upload_dir_file(
     cancel: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<(), DirFileEnd> {
     use std::sync::atomic::Ordering;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let halted = || cancel.load(Ordering::Relaxed);
-    let mut local_file = tokio::fs::File::open(&local_file_path).await
+    let local_file = tokio::fs::File::open(&local_file_path).await
         .map_err(|e| DirFileEnd::Failed(format!("open {:?}: {}", local_file_path, e)))?;
     // See sftp_upload_file: no truncating open after a cancel.
-    if halted() {
+    if cancel.load(Ordering::Relaxed) {
         return Err(DirFileEnd::Stopped(None));
     }
     // Whether each file was there isn't asked (a round trip per file):
     // EXCL alone tells a file this upload created.
-    let (mut remote_file, created) = open_upload_target(&sftp, &remote_full, false).await
+    let target = open_upload_target(&sftp, &remote_full, false).await
         .map_err(|e| DirFileEnd::Failed(format!("open remote {}: {}", remote_full, e)))?;
+    send_file(&sftp, local_file, target, &remote_full, &shown, &cancel, |n| {
+        transferred.fetch_add(n, Ordering::Relaxed);
+    })
+    .await
+}
+
+/// Sends `local_file` to `target`, an upload's open remote file and whether
+/// this upload made it, and closes it. When it is cancelled or breaks off, the
+/// half-sent file is dealt with too (`end_partial_upload`), also when that shows
+/// only at the end: the server's answers are read after the first 1 MiB, so a
+/// smaller file's all come with the close, and so does what a server says last.
+/// `sent` hears each part's size. `shown` is how messages name the file.
+async fn send_file(
+    sftp: &russh_sftp::client::SftpSession,
+    mut local_file: tokio::fs::File,
+    target: (russh_sftp::client::fs::File, bool),
+    remote_path: &str,
+    shown: &str,
+    cancel: &std::sync::atomic::AtomicBool,
+    mut sent: impl FnMut(u64) + Send,
+) -> Result<(), DirFileEnd> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (mut remote_file, created) = target;
+    // See sftp_download_file — 256 KiB matches the bigger SSH window.
     let mut buf = vec![0u8; 256 * 1024];
-    loop {
-        if halted() {
-            let note = finish_cancelled_upload(&sftp, remote_file, &remote_full, &shown, created).await;
-            return Err(DirFileEnd::Stopped(note));
+    let failed = loop {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(DirFileEnd::Stopped(finish_cancelled_upload(sftp, remote_file, remote_path, shown, created).await));
         }
-        let n = local_file.read(&mut buf).await
-            .map_err(|e| DirFileEnd::Failed(format!("read {:?}: {}", local_file_path, e)))?;
-        if n == 0 {
-            break;
+        match local_file.read(&mut buf).await {
+            Ok(0) => match remote_file.shutdown().await {
+                Ok(()) => return Ok(()),
+                Err(e) => break format!("close {remote_path}: {e}"),
+            },
+            Ok(n) => match remote_file.write_all(&buf[..n]).await {
+                Ok(()) => sent(n as u64),
+                Err(e) => break format!("write {remote_path}: {e}"),
+            },
+            Err(e) => break format!("read the local file of {shown}: {e}"),
         }
-        remote_file.write_all(&buf[..n]).await
-            .map_err(|e| DirFileEnd::Failed(format!("write {}: {}", remote_full, e)))?;
-        transferred.fetch_add(n as u64, Ordering::Relaxed);
-    }
-    // See sftp_upload_file: a failed close must end the card too.
-    remote_file.shutdown().await
-        .map_err(|e| DirFileEnd::Failed(format!("close {}: {}", remote_full, e)))
+    };
+    Err(DirFileEnd::Failed(finish_failed_upload(sftp, remote_file, remote_path, shown, created, failed).await))
 }
 
 /// What sftp_upload_dir sends: each file under `root` (its path, its path
@@ -25777,30 +27446,57 @@ const DIR_LISTINGS_AT_ONCE: usize = 8;
 /// What sftp_download_dir moves.
 #[derive(Default)]
 struct DownloadTree {
-    /// Each file: its remote path, its path below the root, its size.
-    files: Vec<(String, String, u64)>,
+    /// Each file: its remote path, its path below the root, its size, where the
+    /// server says one.
+    files: Vec<(String, String, Option<u64>)>,
     total_bytes: u64,
     /// Left out, for `left_out_note`: names this device can't have, and links.
     skipped_names: u64,
     skipped_links: u64,
+    /// Devices, sockets and pipes, and what the server won't tell the type of.
+    skipped_special: u64,
+    /// Folders with nothing to copy in them, by their path below the root:
+    /// those with files are made with their first file.
+    empty: Vec<String>,
 }
 
 impl DownloadTree {
     /// Keeps one of each set of files that have the same place on a disk that
     /// ignores case (`Report.csv`, `report.csv`), and returns the names of the
     /// others: one after the other they'd take the first one's place, and all
-    /// of them would count as downloaded.
+    /// of them would count as downloaded. A file and a folder can clash too
+    /// (`Logs`, `logs/`), and then neither can take the other's place: a folder
+    /// with files in it wins, an empty one doesn't.
     fn drop_case_clashes(&mut self) -> Vec<String> {
+        let folders_of = |place: &str| -> Vec<String> { place.rmatch_indices('/').map(|(end, _)| place[..end].to_string()).collect() };
+        let mut folders = std::collections::HashSet::new();
+        for (_, rel, _) in &self.files {
+            for folder in folders_of(&rel.to_lowercase()) {
+                // Then the ones it is in are there too.
+                if !folders.insert(folder) {
+                    break;
+                }
+            }
+        }
         let mut places = std::collections::HashSet::new();
         let mut dropped = Vec::new();
         let total_bytes = &mut self.total_bytes;
         self.files.retain(|(_, rel, size)| {
-            let first = places.insert(rel.to_lowercase());
+            let place = rel.to_lowercase();
+            let first = !folders.contains(&place) && places.insert(place);
             if !first {
-                *total_bytes = total_bytes.saturating_sub(*size);
+                *total_bytes = total_bytes.saturating_sub(size.unwrap_or(0));
                 dropped.push(rel.clone());
             }
             first
+        });
+        self.empty.retain(|rel| {
+            let place = rel.to_lowercase();
+            let free = !places.contains(&place) && !folders_of(&place).iter().any(|folder| places.contains(folder));
+            if !free {
+                dropped.push(rel.clone());
+            }
+            free
         });
         dropped
     }
@@ -25858,17 +27554,50 @@ async fn walk_download_tree(
             let Some(ended) = ended else { return Ok(()) };
             let (dir, depth, read) = ended.map_err(|e| Some(format!("read_dir: {e}")))?;
             let read = read.map_err(|e| Some(format!("read_dir {}: {}", dir, e)))?;
-            for entry in read {
+            let mut read: Vec<_> = read.map(|entry| (entry.file_name(), entry.metadata())).collect();
+            // A server may leave out what an entry is, and then a listing of
+            // files and folders looks like one of neither: those are asked
+            // about. What it won't tell even then is left out, and counted.
+            let untold: Vec<usize> = read
+                .iter()
+                .enumerate()
+                .filter(|(_, (name, meta))| meta.permissions.is_none() && is_safe_dir_entry_name(name))
+                .map(|(i, _)| i)
+                .collect();
+            if !untold.is_empty() {
+                let paths = untold.iter().map(|&i| format!("{}/{}", dir.trim_end_matches('/'), read[i].0)).collect();
+                let asked = sftp_listing::ask_each(sftp, paths, false);
+                tokio::pin!(asked);
+                let answers = loop {
+                    tokio::select! {
+                        answers = &mut asked => break answers,
+                        _ = tick.tick() => {
+                            if cancel.load(Ordering::Relaxed) {
+                                return Err(None);
+                            }
+                        }
+                    }
+                };
+                for (i, answer) in untold.into_iter().zip(answers) {
+                    match answer {
+                        Ok(meta) => read[i].1 = meta,
+                        // Gone since, or not to be looked at.
+                        Err(russh_sftp::client::error::Error::Status(_)) => {}
+                        Err(e) => return Err(Some(format!("stat {}/{}: {}", dir.trim_end_matches('/'), read[i].0, e))),
+                    }
+                }
+            }
+            let mut empty = true;
+            for (name, meta) in read {
                 // A single directory can hold millions of entries; a Cancel (and
                 // the caps) must take effect inside the walk, not only between
                 // directories.
                 if cancel.load(Ordering::Relaxed) {
                     return Err(None);
                 }
-                if let Some(msg) = download_walk_too_big(tree.files.len() + stack.len(), tree.total_bytes, path_bytes) {
+                if let Some(msg) = download_walk_too_big(tree.files.len() + tree.empty.len() + stack.len(), tree.total_bytes, path_bytes) {
                     return Err(Some(msg));
                 }
-                let name = entry.file_name();
                 if name == "." || name == ".." { continue; }
                 // Skip any entry whose name isn't a single plain component this OS
                 // can store. A hostile SFTP server can return `../../x` or `..\x`
@@ -25886,25 +27615,32 @@ async fn walk_download_tree(
                     .unwrap_or_else(|| name.clone());
                 // What the walk keeps is paths, built here from short names.
                 path_bytes = path_bytes.saturating_add(full.len() + rel.len());
-                if entry.file_type().is_dir() {
+                if meta.file_type().is_dir() {
                     // Each folder goes through the path policy, not just the top
                     // one: a remote `.config/autostart` taken into the home folder
                     // lands where the OS runs things at login. What it would refuse
                     // is left out and counted, and the rest of the tree still comes.
-                    if check_local_path_policy(local_root.join(&rel)).is_err() {
+                    if check_incoming_path(&local_root.join(&rel)).is_err() {
                         tree.skipped_names = tree.skipped_names.saturating_add(1);
                         continue;
                     }
+                    empty = false;
                     stack.push((full, depth + 1));
-                } else if entry.file_type().is_file() {
-                    let size = entry.metadata().size.unwrap_or(0);
-                    tree.total_bytes = tree.total_bytes.saturating_add(size);
-                    tree.files.push((full, rel, size));
-                } else if entry.file_type() == russh_sftp::protocol::FileType::Symlink {
+                } else if meta.file_type().is_file() {
+                    empty = false;
+                    tree.total_bytes = tree.total_bytes.saturating_add(meta.size.unwrap_or(0));
+                    tree.files.push((full, rel, meta.size));
+                } else if meta.file_type() == russh_sftp::protocol::FileType::Symlink {
                     // Not followed, the same conservative policy as the
                     // mirror module's, but told.
                     tree.skipped_links = tree.skipped_links.saturating_add(1);
+                } else {
+                    tree.skipped_special = tree.skipped_special.saturating_add(1);
                 }
+            }
+            if empty {
+                // Its path is counted already, as a folder found.
+                tree.empty.extend(dir.strip_prefix(remote_root).map(|s| s.trim_start_matches('/').to_string()).filter(|rel| !rel.is_empty()));
             }
         }
     }
@@ -25919,9 +27655,9 @@ async fn walk_download_tree(
 mod download_walk_tests {
     use super::*;
     use russh_sftp::client::SftpSession;
-    use russh_sftp::protocol::{File, FileAttributes, Handle, Name, Status, StatusCode};
+    use russh_sftp::protocol::{Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Status, StatusCode};
     use std::collections::HashMap;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::time::Duration;
 
     /// A server with `tree`, folder by folder. It answers one request at a
@@ -25937,6 +27673,10 @@ mod download_walk_tests {
         pause: Duration,
         /// A folder whose listing is never answered.
         stuck: Option<String>,
+        /// What LSTAT says of a path. Nothing about any other.
+        told: HashMap<String, FileAttributes>,
+        /// The READs answered so far. No file here ever ends.
+        reads: Arc<AtomicUsize>,
     }
 
     impl russh_sftp::server::Handler for Server {
@@ -25972,14 +27712,37 @@ mod download_walk_tests {
         }
 
         async fn close(&mut self, id: u32, handle: String) -> Result<Status, StatusCode> {
-            self.open.remove(&handle);
-            self.open_now.fetch_sub(1, Ordering::SeqCst);
+            if self.open.remove(&handle).is_some() {
+                self.open_now.fetch_sub(1, Ordering::SeqCst);
+            }
             Ok(Status { id, status_code: StatusCode::Ok, error_message: "Ok".into(), language_tag: "en-US".into() })
+        }
+
+        async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, StatusCode> {
+            self.told.get(&path).cloned().map(|attrs| Attrs { id, attrs }).ok_or(StatusCode::PermissionDenied)
+        }
+
+        async fn open(&mut self, id: u32, filename: String, _flags: OpenFlags, _attrs: FileAttributes) -> Result<Handle, StatusCode> {
+            Ok(Handle { id, handle: filename })
+        }
+
+        async fn read(&mut self, id: u32, _handle: String, _offset: u64, len: u32) -> Result<Data, StatusCode> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            Ok(Data { id, data: vec![b'x'; len.min(32 * 1024) as usize] })
         }
     }
 
     fn with_mode(name: &str, mode: u32, size: u64) -> File {
-        File::new(name, FileAttributes { permissions: Some(mode), size: Some(size), ..Default::default() })
+        File::new(name, mode_and_size(mode, size))
+    }
+
+    fn mode_and_size(mode: u32, size: u64) -> FileAttributes {
+        FileAttributes { permissions: Some(mode), size: Some(size), ..Default::default() }
+    }
+
+    /// An entry as a server lists it that sends names alone.
+    fn untold(name: &str) -> File {
+        File::new(name, FileAttributes::empty())
     }
 
     fn folder(name: &str) -> File {
@@ -26003,10 +27766,16 @@ mod download_walk_tests {
     struct Lab {
         sftp: Arc<SftpSession>,
         most_open: Arc<AtomicUsize>,
+        reads: Arc<AtomicUsize>,
     }
 
     async fn lab(tree: HashMap<String, Vec<File>>, pause: Duration, stuck: Option<&str>) -> Lab {
+        lab_told(tree, pause, stuck, HashMap::new()).await
+    }
+
+    async fn lab_told(tree: HashMap<String, Vec<File>>, pause: Duration, stuck: Option<&str>, told: HashMap<String, FileAttributes>) -> Lab {
         let most_open = Arc::new(AtomicUsize::new(0));
+        let reads = Arc::new(AtomicUsize::new(0));
         let (client, server) = tokio::io::duplex(64 * 1024);
         let handler = Server {
             tree,
@@ -26016,9 +27785,11 @@ mod download_walk_tests {
             most_open: Arc::clone(&most_open),
             pause,
             stuck: stuck.map(str::to_string),
+            told,
+            reads: Arc::clone(&reads),
         };
         russh_sftp::server::run(server, handler).await;
-        Lab { sftp: Arc::new(SftpSession::new(client).await.unwrap()), most_open }
+        Lab { sftp: Arc::new(SftpSession::new(client).await.unwrap()), most_open, reads }
     }
 
     fn local_root() -> std::path::PathBuf {
@@ -26061,10 +27832,15 @@ mod download_walk_tests {
                 file("top.txt", 1),
                 folder("sub"),
                 with_mode("link", 0o120777, 7),
+                with_mode("pipe", 0o010644, 0),
+                folder("bare"),
+                folder("links"),
                 file("../escape", 100),
                 file("a/b", 100),
             ],
         );
+        tree.insert("/top/bare".to_string(), vec![]);
+        tree.insert("/top/links".to_string(), vec![with_mode("current", 0o120777, 7)]);
         tree.insert("/top/sub".to_string(), vec![folder("deep")]);
         tree.insert("/top/sub/deep".to_string(), vec![file("x", 2)]);
         let lab = lab(tree, Duration::ZERO, None).await;
@@ -26073,13 +27849,89 @@ mod download_walk_tests {
         assert_eq!(
             found.files,
             [
-                ("/top/sub/deep/x".to_string(), "sub/deep/x".to_string(), 2),
-                ("/top/top.txt".to_string(), "top.txt".to_string(), 1),
+                ("/top/sub/deep/x".to_string(), "sub/deep/x".to_string(), Some(2)),
+                ("/top/top.txt".to_string(), "top.txt".to_string(), Some(1)),
             ]
         );
         assert_eq!(found.total_bytes, 3);
         // The two names that aren't one step.
         assert_eq!(found.skipped_names, 2);
+        assert_eq!((found.skipped_links, found.skipped_special), (2, 1));
+        found.empty.sort();
+        assert_eq!(found.empty, ["bare", "links"], "made here too, though no file brings them");
+    }
+
+    // The protocol lets a server list names and nothing about them. Such a
+    // folder was downloaded as an empty one.
+    #[tokio::test]
+    async fn an_entry_listed_without_a_type_is_asked_about() {
+        let mut tree = HashMap::new();
+        tree.insert(
+            "/top".to_string(),
+            vec![untold("a.txt"), untold("sub"), untold("link"), untold("closed"), untold("../escape"), file("told.txt", 5)],
+        );
+        tree.insert("/top/sub".to_string(), vec![untold("b.txt")]);
+        let told = [
+            ("/top/a.txt", mode_and_size(0o100644, 10)),
+            ("/top/sub", mode_and_size(0o040755, 0)),
+            ("/top/link", mode_and_size(0o120777, 3)),
+            // This one's size stays unknown.
+            ("/top/sub/b.txt", FileAttributes { permissions: Some(0o100644), ..FileAttributes::empty() }),
+        ];
+        let told = told.into_iter().map(|(path, attrs)| (path.to_string(), attrs)).collect();
+        let lab = lab_told(tree, Duration::ZERO, None, told).await;
+        let mut found = walk(&lab, 8).await;
+        found.files.sort();
+        assert_eq!(
+            found.files,
+            [
+                ("/top/a.txt".to_string(), "a.txt".to_string(), Some(10)),
+                ("/top/sub/b.txt".to_string(), "sub/b.txt".to_string(), None),
+                ("/top/told.txt".to_string(), "told.txt".to_string(), Some(5)),
+            ]
+        );
+        assert_eq!(found.total_bytes, 15);
+        // The one the server won't talk about is counted, not lost.
+        assert_eq!((found.skipped_names, found.skipped_links, found.skipped_special), (1, 1, 1));
+    }
+
+    // A server that lists a file with 1 byte and answers every read of it
+    // would fill the disk.
+    #[tokio::test]
+    async fn a_file_that_never_ends_is_stopped_and_leaves_nothing() {
+        const MIB: u64 = 1024 * 1024;
+        let into = std::env::temp_dir().join(format!("sub-endless-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&into);
+        let lab = lab(HashMap::new(), Duration::ZERO, None).await;
+        for (most, why) in [
+            (DirFileLimits { file: Some(MIB), all: u64::MAX }, "/top/a.txt: it went on far past the size"),
+            (DirFileLimits { file: None, all: 2 * MIB }, "the folder's files went on far past"),
+        ] {
+            let reads_before = lab.reads.load(Ordering::SeqCst);
+            let transferred = Arc::new(AtomicU64::new(MIB));
+            let ended = tokio::time::timeout(
+                Duration::from_secs(30),
+                download_dir_file(
+                    Arc::clone(&lab.sftp),
+                    "/top/a.txt".into(),
+                    "a.txt".into(),
+                    into.clone(),
+                    most,
+                    Arc::clone(&transferred),
+                    Arc::new(AtomicBool::new(false)),
+                ),
+            )
+            .await
+            .expect("stopped by itself");
+            match ended {
+                Err(DirFileEnd::Failed(msg)) => assert!(msg.starts_with(why), "{msg}"),
+                _ => panic!("a file without end can't be done"),
+            }
+            assert!(transferred.load(Ordering::SeqCst) <= 2 * MIB, "what was written stays within the limit");
+            assert!(lab.reads.load(Ordering::SeqCst) > reads_before, "the server was read");
+            assert_eq!(std::fs::read_dir(&into).unwrap().count(), 0, "no part of it is left");
+        }
+        let _ = std::fs::remove_dir_all(&into);
     }
 
     #[tokio::test]
@@ -26286,9 +28138,18 @@ async fn sftp_download_dir(
         return Err(format!("create root: {}", e));
     }
     let same_place = if mirror::folds_case(&local_root) { tree.drop_case_clashes() } else { Vec::new() };
-    let DownloadTree { files, total_bytes, skipped_names, skipped_links } = tree;
+    let DownloadTree { files, total_bytes, skipped_names, skipped_links, skipped_special, empty } = tree;
+    // Each step of these was checked on the walk, as a file's folders are.
+    for rel in &empty {
+        let dir = local_root.join(rel);
+        if let Err(e) = tokio::fs::create_dir_all(&dir).await {
+            let msg = format!("create {}: {}", dir.display(), e);
+            emit_progress(0, total_bytes, "error", Some(msg.clone()));
+            return Err(msg);
+        }
+    }
     // Shown on the finished transfer card, and in a script's log.
-    let left_out = left_out_note(skipped_names, skipped_links, &same_place);
+    let left_out = left_out_note(skipped_names, skipped_links, skipped_special, &same_place);
     if files.is_empty() {
         emit_progress(0, 0, "done", left_out.clone());
         return Ok(left_out);
@@ -26296,8 +28157,9 @@ async fn sftp_download_dir(
 
     let transferred = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let at_once = files_at_once(&state, &session_id).await;
+    let most_in_all = most_bytes(total_bytes).max(DOWNLOAD_DIR_MAX_BYTES);
     let jobs = files.iter().map(|(remote_file_path, rel, size)| DirJob {
-        alone: *size > DIR_FILE_ALONE_DOWN,
+        alone: size.is_none_or(|size| size > DIR_FILE_ALONE_DOWN),
         // The local name: this disk may ignore case.
         key: rel.to_lowercase(),
         shown: rel.clone(),
@@ -26306,6 +28168,7 @@ async fn sftp_download_dir(
             remote_file_path.clone(),
             rel.clone(),
             local_root.clone(),
+            DirFileLimits { file: size.map(most_bytes), all: most_in_all },
             Arc::clone(&transferred),
             Arc::clone(&cancel),
         ),
@@ -26341,7 +28204,6 @@ async fn sftp_upload_file(
     transfer_id: Option<String>,
 ) -> Result<(), String> {
     use tauri::Emitter;
-    use tokio::io::AsyncWriteExt;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     // Overwrite protection: stat the remote target first; refuse if it
@@ -26349,8 +28211,9 @@ async fn sftp_upload_file(
     // sentinel as the download path. What it finds also tells a cancel
     // whether the file was there before (see open_upload_target).
     let sftp = get_sftp_session(&state, &session_id).await?;
-    let existed = sftp.metadata(&remote_path).await.is_ok();
-    if existed && overwrite != Some(true) {
+    let ask = overwrite != Some(true);
+    let there = there_already(&sftp, &remote_path).await?;
+    if ask && there == Some(true) {
         return Err(format!("EXISTS:{}", remote_path));
     }
 
@@ -26398,59 +28261,110 @@ async fn sftp_upload_file(
     }
     let _guard = CancelGuard { map: Arc::clone(&cancels_map), id: id.clone() };
 
-    emit_progress(0, "progress", None);
-
     // Stream the file from disk in chunks rather than slurping the whole thing
     // into a Vec — keeps memory bounded for multi-GB transfers and lets us
-    // emit progress along the way.
-    let mut local_file = tokio::fs::File::open(&local_path)
-        .await
-        .map_err(|e| { emit_progress(0, "error", Some(e.to_string())); format!("Failed to read local file: {}", e) })?;
-    // The open below truncates a file that is there: a cancel that came in
-    // before it must not cost that file its content.
-    if cancel.load(Ordering::Relaxed) {
-        emit_progress(0, "cancelled", None);
-        return Err("cancelled".into());
-    }
-    let (mut remote_file, created) = open_upload_target(&sftp, &remote_path, existed)
-        .await
-        .map_err(|e| { emit_progress(0, "error", Some(e.to_string())); format!("Failed to open remote file: {}", e) })?;
+    // emit progress along the way. Opened first: nothing is made or emptied on
+    // the server for a file that can't be read.
+    let local_file = tokio::fs::File::open(&local_path).await;
+    // The server didn't say whether the file is there. Before the card shows,
+    // as the question about it comes without one.
+    let made = match there {
+        None if ask && local_file.is_ok() => make_unless_there(&sftp, &remote_path).await?,
+        _ => None,
+    };
 
-    // See sftp_download_file — 256 KiB matches the bigger SSH window.
-    let mut buf = vec![0u8; 256 * 1024];
-    let mut transferred: u64 = 0;
-    let mut last_report = std::time::Instant::now();
-    use tokio::io::AsyncReadExt;
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            let note = finish_cancelled_upload(&sftp, remote_file, &remote_path, &name, created).await;
-            emit_progress(transferred, "cancelled", note);
+    emit_progress(0, "progress", None);
+
+    let local_file = local_file
+        .map_err(|e| { emit_progress(0, "error", Some(e.to_string())); format!("Failed to read local file: {}", e) })?;
+    let target = match made {
+        Some(file) => (file, true),
+        // The open truncates a file that is there: a cancel that came in
+        // before it must not cost that file its content.
+        None if cancel.load(Ordering::Relaxed) => {
+            emit_progress(0, "cancelled", None);
             return Err("cancelled".into());
         }
-        let n = local_file
-            .read(&mut buf)
+        None => open_upload_target(&sftp, &remote_path, there != Some(false))
             .await
-            .map_err(|e| { emit_progress(transferred, "error", Some(e.to_string())); format!("read: {}", e) })?;
-        if n == 0 { break; }
-        remote_file
-            .write_all(&buf[..n])
-            .await
-            .map_err(|e| { emit_progress(transferred, "error", Some(e.to_string())); format!("write: {}", e) })?;
-        transferred += n as u64;
+            .map_err(|e| { emit_progress(0, "error", Some(e.to_string())); format!("Failed to open remote file: {}", e) })?,
+    };
+
+    let mut transferred: u64 = 0;
+    let mut last_report = std::time::Instant::now();
+    let sent = send_file(&sftp, local_file, target, &remote_path, &name, &cancel, |n| {
+        transferred += n;
         if last_report.elapsed() >= std::time::Duration::from_millis(100) {
             emit_progress(transferred, "progress", None);
             last_report = std::time::Instant::now();
         }
+    })
+    .await;
+    // Whatever the end, the card hears it, or it stays on "progress" for good.
+    match sent {
+        Ok(()) => {
+            emit_progress(transferred, "done", None);
+            Ok(())
+        }
+        Err(DirFileEnd::Stopped(note)) => {
+            emit_progress(transferred, "cancelled", note);
+            Err("cancelled".into())
+        }
+        Err(DirFileEnd::Failed(e)) => {
+            emit_progress(transferred, "error", Some(e.clone()));
+            Err(e)
+        }
     }
-    // The close can fail after every write went through (the connection
-    // drops, the server reports a late write error). The card needs to hear
-    // about it like any other failure, or it stays on "progress" for good.
-    remote_file
-        .shutdown()
-        .await
-        .map_err(|e| { emit_progress(transferred, "error", Some(e.to_string())); format!("Failed to close remote file: {}", e) })?;
-    emit_progress(transferred, "done", None);
-    Ok(())
+}
+
+/// Whether something is at `remote_path`, where an upload would go. `None`: the
+/// server won't say (it lets files be put there but not looked at, or an FTP
+/// server had no connection free for the question), which isn't "no": a file
+/// that is there would be replaced unasked. An error: it gave no answer at all.
+async fn there_already(sftp: &russh_sftp::client::SftpSession, remote_path: &str) -> Result<Option<bool>, String> {
+    use russh_sftp::client::error::Error;
+    match sftp.metadata(remote_path).await {
+        Ok(_) => Ok(Some(true)),
+        Err(e) if mirror::is_no_such_file(&e) => Ok(Some(false)),
+        Err(Error::Status(_)) => Ok(None),
+        Err(e) => Err(format!("The server didn't say whether {remote_path} is there: {e}")),
+    }
+}
+
+/// An upload's remote file where the server wouldn't say whether it is there
+/// (`there_already`), opened so that only a new one can be made. An error that
+/// begins with `EXISTS:` means that it is there, or still may be, so the user
+/// is asked. `None`: go on as if it were there. It couldn't be made, or it was
+/// made just now by a server that doesn't say what it opened.
+async fn make_unless_there(
+    sftp: &russh_sftp::client::SftpSession,
+    remote_path: &str,
+) -> Result<Option<russh_sftp::client::fs::File>, String> {
+    use russh_sftp::protocol::OpenFlags;
+    use tokio::io::AsyncWriteExt;
+    // Not TRUNCATE: a server that ignores EXCLUDE opens a file that is there,
+    // and it must keep what it has until the user was asked.
+    let new = OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE;
+    if let Ok(mut file) = sftp.open_with_flags(remote_path, new).await {
+        let size = file.metadata().await.ok().and_then(|m| m.size);
+        if size == Some(0) {
+            return Ok(Some(file));
+        }
+        let _ = file.shutdown().await;
+        drop(file);
+        // No word on its size: a server that heeds EXCLUDE refuses now what it
+        // has just let through. One that doesn't may have opened a file that
+        // was there.
+        if size.is_none() {
+            let Ok(mut again) = sftp.open_with_flags(remote_path, new).await else { return Ok(None) };
+            let _ = again.shutdown().await;
+        }
+        return Err(format!("EXISTS:{remote_path}"));
+    }
+    match there_already(sftp, remote_path).await? {
+        Some(false) => Ok(None),
+        _ => Err(format!("EXISTS:{remote_path}")),
+    }
 }
 
 /// Open an upload's remote file for writing, and tell whether this upload
@@ -26474,6 +28388,23 @@ async fn open_upload_target(
     Ok((sftp.open_with_flags(remote_path, truncate).await?, false))
 }
 
+/// Ends the remote file of an upload that broke off, as for a cancel
+/// (`finish_cancelled_upload`), and adds what is left of it to the error: a
+/// half-sent file looked like any other in the listing.
+async fn finish_failed_upload(
+    sftp: &russh_sftp::client::SftpSession,
+    remote_file: russh_sftp::client::fs::File,
+    remote_path: &str,
+    name: &str,
+    created: bool,
+    error: String,
+) -> String {
+    match end_partial_upload(sftp, remote_file, remote_path, name, created, "the error").await {
+        Some(note) => format!("{error}. {note}"),
+        None => error,
+    }
+}
+
 /// Close the remote file of an upload cancelled mid-write and, when this
 /// upload created it, delete it, so no half-written copy stays on the
 /// server. Awaited (for up to 20 s: the writes on their way go first, 1 MiB,
@@ -26483,24 +28414,348 @@ async fn open_upload_target(
 /// `name` is how the note names the file.
 async fn finish_cancelled_upload(
     sftp: &russh_sftp::client::SftpSession,
-    mut remote_file: russh_sftp::client::fs::File,
+    remote_file: russh_sftp::client::fs::File,
     remote_path: &str,
     name: &str,
     created: bool,
 ) -> Option<String> {
+    end_partial_upload(sftp, remote_file, remote_path, name, created, "the cancel").await
+}
+
+/// `finish_cancelled_upload` and `finish_failed_upload`; `what` ended it.
+async fn end_partial_upload(
+    sftp: &russh_sftp::client::SftpSession,
+    remote_file: russh_sftp::client::fs::File,
+    remote_path: &str,
+    name: &str,
+    created: bool,
+    what: &str,
+) -> Option<String> {
     use tokio::io::AsyncWriteExt;
     let cleanup = async {
+        let mut remote_file = remote_file;
         let _ = remote_file.shutdown().await;
+        // That ends at the next write the server refuses, with the file still
+        // open there, and not every server deletes an open one. This closes it.
+        drop(remote_file);
         if created { sftp.remove_file(remote_path).await.err() } else { None }
     };
     let outcome = tokio::time::timeout(std::time::Duration::from_secs(20), cleanup).await;
     if !created {
-        return Some(format!("{name} on the server holds only the part sent before the cancel."));
+        return Some(format!("{name} on the server holds only the part sent before {what}."));
     }
     match outcome {
         Ok(None) => None,
         Ok(Some(e)) => Some(format!("The partly sent {name} is still on the server: {e}")),
         Err(_) => Some(format!("The partly sent {name} may still be on the server: the server took too long to remove it.")),
+    }
+}
+
+#[cfg(test)]
+mod upload_tests {
+    use super::*;
+    use russh_sftp::client::SftpSession;
+    use russh_sftp::protocol::{Attrs, FileAttributes, Handle, OpenFlags, Status, StatusCode};
+    use std::collections::{BTreeMap, HashSet};
+    use std::sync::atomic::AtomicBool;
+
+    type Files = Arc<StdMutex<BTreeMap<String, Vec<u8>>>>;
+
+    /// A server whose disk runs full, or that won't say what is there.
+    #[derive(Default)]
+    struct Shelf {
+        files: Files,
+        /// The most bytes a file may have.
+        room: Option<usize>,
+        /// It refuses STAT.
+        silent: bool,
+        /// And FSTAT.
+        mute: bool,
+        /// It ignores EXCLUDE.
+        careless: bool,
+        /// It refuses to open anything, with this answer.
+        shut: Option<StatusCode>,
+        /// It never answers an OPEN.
+        deaf: bool,
+        /// The open files, which it doesn't delete.
+        open: HashSet<String>,
+    }
+
+    impl russh_sftp::server::Handler for Shelf {
+        type Error = StatusCode;
+
+        fn unimplemented(&self) -> StatusCode {
+            StatusCode::OpUnsupported
+        }
+        async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, StatusCode> {
+            if self.silent {
+                return Err(StatusCode::PermissionDenied);
+            }
+            let size = self.files.lock().unwrap().get(&path).ok_or(StatusCode::NoSuchFile)?.len();
+            Ok(Attrs { id, attrs: FileAttributes { size: Some(size as u64), permissions: Some(0o100644), ..Default::default() } })
+        }
+        async fn open(&mut self, id: u32, filename: String, flags: OpenFlags, _attrs: FileAttributes) -> Result<Handle, StatusCode> {
+            if self.deaf {
+                std::future::pending::<()>().await;
+            }
+            let mut files = self.files.lock().unwrap();
+            if let Some(no) = self.shut {
+                return Err(no);
+            }
+            if flags.contains(OpenFlags::EXCLUDE) && !self.careless && files.contains_key(&filename) {
+                return Err(StatusCode::Failure);
+            }
+            let file = files.entry(filename.clone()).or_default();
+            if flags.contains(OpenFlags::TRUNCATE) {
+                file.clear();
+            }
+            self.open.insert(filename.clone());
+            Ok(Handle { id, handle: filename })
+        }
+        async fn fstat(&mut self, id: u32, handle: String) -> Result<Attrs, StatusCode> {
+            if self.mute {
+                return Err(StatusCode::OpUnsupported);
+            }
+            let size = self.files.lock().unwrap().get(&handle).ok_or(StatusCode::Failure)?.len();
+            Ok(Attrs { id, attrs: FileAttributes { size: Some(size as u64), ..Default::default() } })
+        }
+        async fn write(&mut self, id: u32, handle: String, _offset: u64, data: Vec<u8>) -> Result<Status, StatusCode> {
+            let mut files = self.files.lock().unwrap();
+            let file = files.get_mut(&handle).ok_or(StatusCode::Failure)?;
+            if self.room.is_some_and(|room| file.len() + data.len() > room) {
+                return Err(StatusCode::Failure);
+            }
+            file.extend(data);
+            Ok(fine(id))
+        }
+        async fn close(&mut self, id: u32, handle: String) -> Result<Status, StatusCode> {
+            self.open.remove(&handle);
+            Ok(fine(id))
+        }
+        async fn remove(&mut self, id: u32, filename: String) -> Result<Status, StatusCode> {
+            if self.open.contains(&filename) {
+                return Err(StatusCode::Failure);
+            }
+            self.files.lock().unwrap().remove(&filename).map(|_| fine(id)).ok_or(StatusCode::NoSuchFile)
+        }
+    }
+
+    fn fine(id: u32) -> Status {
+        Status { id, status_code: StatusCode::Ok, error_message: "Ok".into(), language_tag: "en-US".into() }
+    }
+
+    async fn on(shelf: Shelf) -> SftpSession {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        russh_sftp::server::run(server, shelf).await;
+        SftpSession::new(client).await.unwrap()
+    }
+
+    fn holding(name: &str) -> Files {
+        Arc::new(StdMutex::new(BTreeMap::from([(name.to_string(), b"theirs".to_vec())])))
+    }
+
+    /// How an upload of `size` bytes to `/up/a` ends, and how much of it was counted.
+    async fn upload(sftp: &SftpSession, size: usize, there: bool, cancel: bool) -> (Result<(), DirFileEnd>, u64) {
+        let local = std::env::temp_dir().join(format!("submarine-upload-{}-{}", std::process::id(), transfer_id()));
+        std::fs::write(&local, vec![b'x'; size]).unwrap();
+        let file = tokio::fs::File::open(&local).await.unwrap();
+        let target = open_upload_target(sftp, "/up/a", there).await.unwrap();
+        assert_eq!(target.1, !there, "made by this upload");
+        let mut counted = 0;
+        let ended = send_file(sftp, file, target, "/up/a", "a", &AtomicBool::new(cancel), |n| counted += n).await;
+        std::fs::remove_file(&local).unwrap();
+        (ended, counted)
+    }
+
+    // The first answers are read after 1 MiB, so a small file was all sent when
+    // the server's "no" came, and only a refusal before that was cleaned up after:
+    // an empty file stayed, and looked like the whole one.
+    #[tokio::test]
+    async fn an_upload_onto_a_full_disk_leaves_no_half_file() {
+        for size in [300 << 10, 3 << 20] {
+            let files = Files::default();
+            let sftp = on(Shelf { files: Arc::clone(&files), room: Some(100 << 10), ..Default::default() }).await;
+            let Err(DirFileEnd::Failed(why)) = upload(&sftp, size, false, false).await.0 else { panic!("{size} bytes fit") };
+            assert!(!why.contains("still"), "{why}");
+            assert!(files.lock().unwrap().is_empty(), "{size}: the part that was sent went");
+
+            // One that was there before isn't deleted, and what is left of it is told.
+            let files = holding("/up/a");
+            let sftp = on(Shelf { files: Arc::clone(&files), room: Some(100 << 10), ..Default::default() }).await;
+            let Err(DirFileEnd::Failed(why)) = upload(&sftp, size, true, false).await.0 else { panic!("{size} bytes fit") };
+            assert!(why.ends_with("a on the server holds only the part sent before the error."), "{why}");
+            assert!(files.lock().unwrap().contains_key("/up/a"));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_upload_arrives_whole_or_ends_with_its_cancel() {
+        let files = Files::default();
+        let sftp = on(Shelf { files: Arc::clone(&files), ..Default::default() }).await;
+        let (ended, counted) = upload(&sftp, 700 << 10, false, false).await;
+        assert!(ended.is_ok());
+        assert_eq!((counted, files.lock().unwrap()["/up/a"].len()), (700 << 10, 700 << 10));
+
+        files.lock().unwrap().clear();
+        let (ended, counted) = upload(&sftp, 700 << 10, false, true).await;
+        assert!(matches!(ended, Err(DirFileEnd::Stopped(None))));
+        assert_eq!(counted, 0);
+        assert!(files.lock().unwrap().is_empty());
+    }
+
+    // Any "no" to the question whether the file is there counted as "it isn't",
+    // and the upload replaced it without a word.
+    #[tokio::test]
+    async fn a_file_that_may_be_there_is_not_replaced_unasked() {
+        let files = holding("/up/a");
+        let sftp = on(Shelf { files: Arc::clone(&files), ..Default::default() }).await;
+        assert_eq!(there_already(&sftp, "/up/a").await, Ok(Some(true)));
+        assert_eq!(there_already(&sftp, "/up/b").await, Ok(Some(false)));
+
+        let sftp = on(Shelf { files: Arc::clone(&files), silent: true, ..Default::default() }).await;
+        assert_eq!(there_already(&sftp, "/up/a").await, Ok(None));
+        assert_eq!(make_unless_there(&sftp, "/up/a").await.err().as_deref(), Some("EXISTS:/up/a"));
+        assert_eq!(files.lock().unwrap()["/up/a"], b"theirs");
+        // A new one goes up without a question.
+        assert!(make_unless_there(&sftp, "/up/b").await.unwrap().is_some());
+        assert!(files.lock().unwrap().contains_key("/up/b"));
+
+        // One that opens it all the same: it isn't emptied before the question.
+        let sftp = on(Shelf { files: Arc::clone(&files), silent: true, careless: true, ..Default::default() }).await;
+        assert_eq!(make_unless_there(&sftp, "/up/a").await.err().as_deref(), Some("EXISTS:/up/a"));
+        assert_eq!(files.lock().unwrap()["/up/a"], b"theirs");
+        assert!(make_unless_there(&sftp, "/up/c").await.unwrap().is_some());
+
+        // Nor does it say what it opened: the upload goes on as if the file
+        // had been there, so a cancel doesn't delete it.
+        let sftp = on(Shelf { files: Arc::clone(&files), silent: true, mute: true, ..Default::default() }).await;
+        assert!(matches!(make_unless_there(&sftp, "/up/d").await, Ok(None)));
+        assert!(matches!(open_upload_target(&sftp, "/up/d", true).await, Ok((_, false))));
+        assert_eq!(make_unless_there(&sftp, "/up/a").await.err().as_deref(), Some("EXISTS:/up/a"));
+
+        // And opens what is there all the same: nobody can tell, so the user is asked.
+        let sftp = on(Shelf { files: Arc::clone(&files), silent: true, mute: true, careless: true, ..Default::default() }).await;
+        assert_eq!(make_unless_there(&sftp, "/up/a").await.err().as_deref(), Some("EXISTS:/up/a"));
+        assert_eq!(files.lock().unwrap()["/up/a"], b"theirs");
+
+        // Not there, and it can't be made: no question, the upload says why.
+        let sftp = on(Shelf { shut: Some(StatusCode::Failure), ..Default::default() }).await;
+        assert!(matches!(make_unless_there(&sftp, "/up/c").await, Ok(None)));
+
+        // No answer at all is no question either.
+        sftp.close().await.unwrap();
+        let why = there_already(&sftp, "/up/c").await.unwrap_err();
+        assert!(!why.starts_with("EXISTS:"), "{why}");
+    }
+
+    // A save from an editor empties the server's file as it opens it, and a "no"
+    // to that can come after the emptying. The copy here is then all there is of
+    // the file, also when its user has undone the edit.
+    #[tokio::test]
+    async fn a_save_that_may_have_emptied_the_server_s_file_leaves_the_copy_to_keep() {
+        let dir = std::env::temp_dir().join(format!("submarine-may-be-empty-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let to = dir.join("to");
+        let no = [
+            (StatusCode::PermissionDenied, false),
+            (StatusCode::NoSuchFile, false),
+            (StatusCode::Failure, true),
+            (StatusCode::ConnectionLost, true),
+        ];
+        for (n, (no, may_be_empty)) in no.into_iter().enumerate() {
+            let copy = dir.join(format!("{n}.txt"));
+            live_edit::replace(&copy, b"theirs", None).1.unwrap();
+            let sftp = on(Shelf { files: holding("/up/a"), shut: Some(no), ..Default::default() }).await;
+            write_live_edit(&sftp, "/up/a", &copy, b"mine").await.unwrap_err();
+            let kept = live_edit::keep_unsent(&copy, Some(&to));
+            assert!(kept.failed.is_empty(), "{kept:?}");
+            assert_eq!(kept.at.len(), usize::from(may_be_empty), "{no:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An FTP tab's connection to a server that has stopped answering.
+    async fn silent_link() -> ftp_sftp::Live {
+        ftp_sftp::Live {
+            generation: 1,
+            sftp: Arc::new(on(Shelf { deaf: true, ..Default::default() }).await),
+            target: "me web".into(),
+            info: ftp_sftp::Info { security: "plain", tls: None, home: "/".into(), mlsd: true, mdtm: true, user: "me".into() },
+            limit: Arc::default(),
+            gauge: Arc::default(),
+        }
+    }
+
+    // The network went, and the tab connected again by itself. The upload still
+    // waited for an answer over the old connection, for minutes, and saves of the
+    // file waited for the upload.
+    #[tokio::test(start_paused = true)]
+    async fn an_upload_ends_when_its_connection_is_lost_but_not_when_its_tab_closes() {
+        let dir = std::env::temp_dir().join(format!("submarine-lost-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = "session-1";
+        for (what, says) in [
+            ("lost", "the connection was lost"),
+            ("connected again", "the connection was lost"),
+            ("closed", "Timeout"),
+            ("closed, then opened again", "Timeout"),
+        ] {
+            let state = SshState::new();
+            state.session_generation.lock().await.insert(id.into(), 1);
+            state.ftp_sessions.lock().await.insert(id.into(), silent_link().await);
+            let (watcher, _end) = tokio::sync::oneshot::channel();
+            state.live_edits.lock().await.insert(ssh_manager::live_edit_key(id, "me web", "/up/a"), watcher);
+            let copy = dir.join(format!("{what}.txt"));
+            live_edit::replace(&copy, b"theirs", None).1.unwrap();
+            let meanwhile = async {
+                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                if what != "lost" {
+                    state.session_generation.lock().await.insert(id.into(), 2);
+                }
+                if what.starts_with("closed") {
+                    state.live_edits.lock().await.clear();
+                }
+                state.ftp_sessions.lock().await.remove(id);
+                if what.ends_with("again") {
+                    state.ftp_sessions.lock().await.insert(id.into(), silent_link().await);
+                }
+            };
+            let (ended, ()) = tokio::join!(upload_live_edit(&state, id, "me web", "/up/a", &copy, b"mine"), meanwhile);
+            let live_edit::Upload::Failed(why) = ended else { panic!("{what}: it can't be through") };
+            assert!(why.ends_with(says), "{what}: {why}");
+            let kept = live_edit::keep_unsent(&copy, Some(&dir.join("to")));
+            assert_eq!(kept.at.len(), 1, "{what}: the server's file may be empty");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // The tab was closed right after a save, and opened again while that was on
+    // its way. The end of the closing took the files of the open tab with it.
+    #[tokio::test]
+    async fn a_tab_opened_again_while_its_last_upload_ends_keeps_its_files() {
+        let state = SshState::new();
+        let id = "session-770077";
+        let unsent = std::env::temp_dir().join(format!("submarine-opened-again-{}", std::process::id()));
+        let session = session_sftp_dir(id).unwrap();
+        std::fs::create_dir_all(session.join("a")).unwrap();
+        let copy = session.join("a").join("a.txt");
+        live_edit::replace(&copy, b"theirs", None).1.unwrap();
+        std::fs::write(&copy, b"mine").unwrap();
+        state.session_generation.lock().await.insert(id.into(), 7);
+
+        let uploading = live_edit::turn(&copy).await;
+        let meanwhile = async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            state.session_generation.lock().await.insert(id.into(), 8);
+            drop(uploading);
+        };
+        let (kept, ()) = tokio::join!(wipe_temp(&state, id, Some(7), Some(unsent.clone())), meanwhile);
+        assert_eq!(kept.at.len(), 1, "what didn't go through is safe either way");
+        assert!(copy.exists());
+
+        assert!(wipe_temp(&state, id, Some(8), Some(unsent.clone())).await.at.is_empty(), "once");
+        assert!(!session.exists());
+        let _ = std::fs::remove_dir_all(&unsent);
     }
 }
 
@@ -26547,8 +28802,18 @@ async fn sftp_upload_dir(
     } else {
         format!("{}/{}", remote_path.trim_end_matches('/'), folder_name)
     };
+    let mut root_made = false;
     if overwrite != Some(true) {
-        if sftp.metadata(&remote_root).await.is_ok() {
+        let there = match there_already(&sftp, &remote_root).await? {
+            Some(there) => there,
+            // The server won't say. Making the folder does: that is refused when
+            // it is there.
+            None => {
+                root_made = sftp.create_dir(&remote_root).await.is_ok();
+                !root_made
+            }
+        };
+        if there {
             return Err(format!("EXISTS:{}", remote_root));
         }
     }
@@ -26612,14 +28877,15 @@ async fn sftp_upload_dir(
             return Err(e.to_string());
         }
     };
-    let left_out = left_out_note(0, links, &[]);
+    let left_out = left_out_note(0, links, 0, &[]);
     let at_once = files_at_once(&state, &session_id).await;
 
     // Phase 2: mkdir the destination folder, then each enumerated subdir, a
     // level at a time (a parent before its children), a few at once. One that
     // is there already is fine. A refusal isn't: for a folder without files
     // nothing after this would notice it.
-    if let Err(e) = sftp.create_dir(&remote_root).await {
+    let made = if root_made { Ok(()) } else { sftp.create_dir(&remote_root).await };
+    if let Err(e) = made {
         if !sftp.metadata(&remote_root).await.is_ok_and(|m| m.is_dir()) {
             let msg = format!("mkdir {}: {}", remote_root, e);
             emit_progress(0, total_bytes, "error", Some(msg.clone()));
@@ -27043,33 +29309,152 @@ mod transfer_cancel_tests {
     }
 }
 
-/// Remove this run's temp root (live-edit / drag staging), and any left by a
-/// run that didn't get to. Called on exit, and on startup for the old ones.
-/// Only `submarine-<hex>` dirs older than a day are swept: a newer one may
+/// Where edits the server never got are kept (live_edit.rs): in the app's own
+/// data folder, which only this user reads and nothing cleans up.
+fn unsent_edits_dir(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
+    app.path().app_data_dir().ok().map(|d| d.join("unsent-edits"))
+}
+
+/// Has the page tell what became of the edits `live_edit::keep_unsent` found.
+/// The whole app's page and not the tab's: they are mostly found as the tab
+/// closes, when nobody listens for it any more.
+fn tell_unsent(app: &tauri::AppHandle, kept: live_edit::Kept) {
+    use tauri::Emitter;
+    if live_edit::add_news(kept) {
+        let _ = app.emit("unsent-edits", ());
+    }
+}
+
+/// What the page has yet to tell of them. It asks at its start and with each
+/// `unsent-edits` event.
+#[tauri::command]
+async fn take_unsent_edits(app: tauri::AppHandle) -> Result<live_edit::News, String> {
+    let dir = unsent_edits_dir(&app);
+    tokio::task::spawn_blocking(move || live_edit::take_news(dir.as_deref())).await.map_err(|e| e.to_string())
+}
+
+/// Opens the folder they are kept in.
+#[tauri::command]
+async fn open_unsent_edits(app: tauri::AppHandle) -> Result<(), String> {
+    #[cfg(mobile)]
+    {
+        let _ = app;
+        Err("Opening a folder is not available on a phone or tablet.".into())
+    }
+    #[cfg(desktop)]
+    {
+        let dir = unsent_edits_dir(&app).ok_or("The app's data folder could not be found")?;
+        child_env::open(&dir).map_err(|e| format!("Failed to open folder: {e}"))
+    }
+}
+
+/// Wipe the temp files a session left behind (live-edit downloads and drag
+/// staging), but not before edits the server never got are kept elsewhere.
+/// Best-effort: failures are usually because an editor still holds a lock on a
+/// file, in which case that file stays, and what is saved to it after this is
+/// found when the app closes (live_edit.rs).
+///
+/// `closing` is the session's generation since it closed. If that has moved on
+/// once the last uploads are through, the tab is open again, and the folder has
+/// its files too now: it goes when that one closes.
+async fn wipe_session_temp(app: &tauri::AppHandle, session_id: &str, closing: Option<u64>) {
+    let kept = wipe_temp(&app.state::<SshState>(), session_id, closing, unsent_edits_dir(app)).await;
+    tell_unsent(app, kept);
+}
+
+async fn wipe_temp(state: &SshState, session_id: &str, closing: Option<u64>, unsent: Option<std::path::PathBuf>) -> live_edit::Kept {
+    let edits = session_sftp_dir(session_id).ok();
+    let drags = session_drag_dir(session_id).ok();
+    if let Some(edits) = &edits {
+        live_edit::uploads_in(edits, live_edit::LAST_UPLOADS).await;
+    }
+    let open_again = closing.is_some() && state.session_generation.lock().await.get(session_id).copied() != closing;
+    // It reads, writes and deletes files: not on an async thread.
+    let wiped = tokio::task::spawn_blocking(move || {
+        let kept = edits.as_deref().map(|dir| live_edit::keep_unsent(dir, unsent.as_deref())).unwrap_or_default();
+        if !open_again {
+            for dir in edits.filter(|_| kept.failed.is_empty()).into_iter().chain(drags) {
+                live_edit::wipe(&dir);
+            }
+        }
+        kept
+    });
+    wiped.await.unwrap_or_default()
+}
+
+/// The app closes: remove this run's temp root (live-edit / drag staging), once
+/// the edits in it that the server never got are in `unsent`, and what earlier
+/// runs left. The page is gone by then, so the next start tells of such edits.
+fn wipe_own_temp(ssh: &SshState, unsent: Option<&Path>) {
+    let root = app_temp_root();
+    tauri::async_runtime::block_on(live_edit::end_all(&ssh.live_edits, root));
+    let mut kept = live_edit::keep_unsent(root, unsent);
+    if kept.failed.is_empty() {
+        live_edit::wipe_root(root);
+    }
+    kept.add(sweep_app_temp(&shared_temp_dir(), unsent));
+    live_edit::add_news(kept);
+    if let Some(dir) = unsent {
+        live_edit::leave_news(dir);
+    }
+}
+
+/// Looks after the temp roots in `temp` that runs which didn't get to it left
+/// (a crash), or couldn't remove (a program had a copy open). Edits in them that
+/// the server never got are put in `unsent` first.
+///
+/// Only `submarine-<hex>` dirs older than a day are removed: a newer one may
 /// belong to another copy of the app running right now (the user's installed
 /// app beside a test build, say), whose live files must not go. So may an old
 /// one, as a root's time only moves when a session's folder comes or goes, so
-/// a copy also holds a lock in its root for as long as it runs.
-fn sweep_app_temp(include_own: bool) {
-    if include_own {
-        let _ = std::fs::remove_dir_all(app_temp_root());
-    }
-    let Ok(entries) = std::fs::read_dir(shared_temp_dir()) else { return };
+/// a copy also holds a lock in its root for as long as it runs. With a list in
+/// it a root is of a build that takes this lock, and its edits needn't wait.
+/// With neither, an editor made it (`live_edit::list_made_again`), or it is of a
+/// build from before the lock.
+fn sweep_app_temp(temp: &Path, unsent: Option<&Path>) -> live_edit::Kept {
+    let mut kept = live_edit::Kept::default();
+    let Ok(entries) = std::fs::read_dir(temp) else { return kept };
     let day = std::time::Duration::from_secs(24 * 60 * 60);
     for e in entries.flatten() {
         let name = e.file_name();
-        let Some(name) = name.to_str() else { continue };
-        if !is_app_temp_name(name) {
+        if !name.to_str().is_some_and(is_app_temp_name) {
             continue;
         }
-        let old = e
-            .metadata()
-            .and_then(|m| m.modified())
-            .map(|t| t.elapsed().map(|age| age > day).unwrap_or(false))
-            .unwrap_or(false);
-        if old && temp_root_left_behind(&e.path()) {
-            let _ = std::fs::remove_dir_all(e.path());
+        let Ok(meta) = e.metadata() else { continue };
+        if !is_own_folder(&meta) {
+            continue;
         }
+        let root = e.path();
+        let old = meta.modified().is_ok_and(|t| t.elapsed().is_ok_and(|age| age > day));
+        if !live_edit::has_list(&root) && !root.join(TEMP_ROOT_LOCK).exists() {
+            live_edit::list_made_again(&root);
+        }
+        if !old && !live_edit::has_list(&root) {
+            continue;
+        }
+        let Some(lock) = lock_left_behind(&root) else { continue };
+        let found = live_edit::keep_left_behind(&root, unsent);
+        drop(lock);
+        if old && found.failed.is_empty() {
+            live_edit::wipe_root(&root);
+        }
+        kept.add(found);
+    }
+    kept
+}
+
+/// A folder of this user's. The system's temp folder can be everyone's, and
+/// what somebody else puts there under such a name isn't ours to read.
+fn is_own_folder(meta: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid can't fail.
+        meta.is_dir() && meta.uid() == unsafe { libc::geteuid() }
+    }
+    #[cfg(not(unix))]
+    {
+        meta.is_dir()
     }
 }
 
@@ -27086,10 +29471,13 @@ fn is_app_temp_name(name: &str) -> bool {
 /// however it ends.
 const TEMP_ROOT_LOCK: &str = "in-use.lock";
 
-/// No running copy has this temp root: its lock could be taken. Anything else,
-/// a held lock or a folder that can't be looked into, is left alone.
-fn temp_root_left_behind(root: &std::path::Path) -> bool {
-    matches!(try_lock_file(&root.join(TEMP_ROOT_LOCK)), Ok(ProfileLock::New(_)))
+/// Takes the lock of a temp root that no running copy has. Anything else, a
+/// held lock or a folder that can't be looked into, is left alone.
+fn lock_left_behind(root: &Path) -> Option<fs::File> {
+    match try_lock_file(&root.join(TEMP_ROOT_LOCK)) {
+        Ok(ProfileLock::New(lock)) => Some(lock),
+        _ => None,
+    }
 }
 
 /// The most a remote file read whole into memory may be: live-edit opens the
@@ -27120,6 +29508,20 @@ fn download_walk_too_big(entries: usize, bytes: u64, path_bytes: usize) -> Optio
         None
     }
 }
+
+/// How much more than the size it was listed with a file may bring, at least:
+/// a log grows while it is copied.
+const DOWNLOAD_GROWTH: u64 = 1024 * 1024 * 1024;
+
+/// The most taken of a file the server said has `size` bytes: twice that, or
+/// `DOWNLOAD_GROWTH` more. A server can say 10 bytes and go on for ever, which
+/// would fill the disk.
+pub(crate) fn most_bytes(size: u64) -> u64 {
+    size.saturating_add(size.max(DOWNLOAD_GROWTH))
+}
+
+/// Why a download past `most_bytes` was stopped.
+pub(crate) const PAST_ITS_SIZE: &str = "it went on far past the size the server gave for it, so the download was stopped";
 
 /// A sibling temp name for `dest`, e.g. `foo.txt` → `foo.txt.sub-tmp-<id>`.
 /// A download writes here, then renames over `dest`, so a transfer that fails
@@ -27224,7 +29626,7 @@ fn app_temp_root() -> &'static std::path::PathBuf {
 
 /// Per-session live-edit staging dir, under the unpredictable root.
 fn session_sftp_dir(session_id: &str) -> Result<std::path::PathBuf, String> {
-    Ok(app_temp_root().join(format!("sftp_{}", session_temp_name(session_id)?)))
+    Ok(app_temp_root().join(format!("{}{}", live_edit::SESSION_DIR, session_temp_name(session_id)?)))
 }
 
 /// Per-session drag staging dir, under the unpredictable root.
@@ -27306,15 +29708,59 @@ mod ipc_path_tests {
     // does, and a crash takes it away with the process.
     #[test]
     fn the_startup_sweep_leaves_a_running_copys_temp_root_alone() {
-        assert!(!temp_root_left_behind(app_temp_root()), "this copy holds its own");
+        assert!(lock_left_behind(app_temp_root()).is_none(), "this copy holds its own");
         let root = std::env::temp_dir().join(format!("submarine-rootlock-test-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
-        assert!(temp_root_left_behind(&root), "a root with no lock in it, from a build before the lock");
+        assert!(lock_left_behind(&root).is_some(), "a root with no lock in it, from a build before the lock");
         let held = try_lock_file(&root.join(TEMP_ROOT_LOCK)).unwrap();
-        assert!(!temp_root_left_behind(&root), "another copy, running");
+        assert!(lock_left_behind(&root).is_none(), "another copy, running");
         drop(held);
-        assert!(temp_root_left_behind(&root), "that copy has ended");
+        assert!(lock_left_behind(&root).is_some(), "that copy has ended");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // A crash leaves edits that were never uploaded, and so does a program that
+    // still had the file open when the app closed (Windows).
+    #[test]
+    fn a_later_start_keeps_the_edits_an_earlier_run_left_and_clears_up_a_day_later() {
+        let temp = std::env::temp_dir().join(format!("submarine-sweep-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        let unsent = temp.join("unsent-edits");
+        let root = |n: usize| temp.join(format!("submarine-{n:024x}"));
+        let copy = |n: usize| root(n).join("sftp_session-1").join("0123456789abcdef").join("app.conf");
+        let [crashed, running, long_ago, before_lists] = [1, 2, 3, 4];
+        for n in [crashed, running, long_ago] {
+            std::fs::create_dir_all(copy(n).parent().unwrap()).unwrap();
+            live_edit::replace(&copy(n), b"old", None).1.unwrap();
+            std::fs::write(copy(n), format!("edit {n}")).unwrap();
+        }
+        std::fs::create_dir_all(root(before_lists)).unwrap();
+        let held = try_lock_file(&root(running).join(TEMP_ROOT_LOCK)).unwrap();
+        for n in [running, long_ago] {
+            let mut options = std::fs::OpenOptions::new();
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+                options.write(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+            }
+            #[cfg(not(windows))]
+            options.read(true);
+            let two_days_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(48 * 60 * 60);
+            options.open(root(n)).unwrap().set_modified(two_days_ago).unwrap();
+        }
+
+        let kept = sweep_app_temp(&temp, Some(&unsent));
+        assert!(kept.failed.is_empty(), "{kept:?}");
+        let mut texts: Vec<_> = kept.at.iter().map(|p| std::fs::read_to_string(p).unwrap()).collect();
+        texts.sort();
+        assert_eq!(texts, ["edit 1", "edit 3"]);
+        let there = [crashed, running, long_ago, before_lists].map(|n| root(n).exists());
+        assert_eq!(there, [true, true, false, true], "only what is old and nobody's goes");
+        let kept = sweep_app_temp(&temp, Some(&unsent));
+        assert!(kept.at.is_empty() && kept.failed.is_empty(), "each edit is kept once: {kept:?}");
+        drop(held);
+        let _ = std::fs::remove_dir_all(&temp);
     }
 
     // A key file has to be on this computer's drives: network-share, device
@@ -27372,13 +29818,14 @@ fn safe_temp_leaf_name(remote_path: &str) -> Result<String, String> {
     Ok(raw.to_string())
 }
 
-/// The folder, inside a session's temp dir, that holds the live-edit copy of
-/// one remote file: 16 hex digits of the SHA-256 of its path. The copy keeps
-/// the file's own name (editors go by it), so without a folder per path two
-/// remote files with the same name would share one local copy.
-fn live_edit_dir_name(remote_path: &str) -> String {
+/// The folder, inside a session's temp dir, that holds the live-edit (or
+/// dragged) copy of one remote file: 16 hex digits of the SHA-256 of `file`, its
+/// `live_edit_key` (or its path). The copy keeps the file's own name (editors go
+/// by it), so without a folder per file two remote files with the same name would
+/// share one local copy.
+fn live_edit_dir_name(file: &str) -> String {
     use sha2::{Digest, Sha256};
-    hex::encode(&Sha256::digest(remote_path.as_bytes())[..8])
+    hex::encode(&Sha256::digest(file.as_bytes())[..8])
 }
 
 #[cfg(test)]
@@ -27417,8 +29864,7 @@ mod live_edit_tests {
     /// only events for the copy's own name count.
     #[test]
     fn a_save_by_rename_is_seen_every_time_and_a_swap_file_is_not_a_save() {
-        use notify_debouncer_mini::{new_debouncer, notify::RecursiveMode, DebouncedEventKind};
-        use std::ffi::OsString;
+        use notify_debouncer_mini::notify::RecursiveMode;
         use std::time::Duration;
 
         let dir = std::env::temp_dir().join(format!("submarine-liveedit-test-{}", std::process::id()));
@@ -27426,39 +29872,42 @@ mod live_edit_tests {
         let copy = dir.join("doc.txt");
         std::fs::write(&copy, "v0").unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
-        let mut debouncer = new_debouncer(Duration::from_millis(200), tx).unwrap();
+        let mut debouncer = crate::file_watch::debouncer(Duration::from_millis(200), tx).unwrap();
         debouncer.watcher().watch(&dir, RecursiveMode::NonRecursive).unwrap();
-        // Names of the files that had a change, until things go quiet for a while.
-        let names = |rx: &std::sync::mpsc::Receiver<notify_debouncer_mini::DebounceEventResult>| -> Vec<OsString> {
-            let mut seen = Vec::new();
+        // Whether what came until things went quiet for a while counts as a save.
+        let saved = |rx: &std::sync::mpsc::Receiver<notify_debouncer_mini::DebounceEventResult>| -> bool {
+            let mut saved = false;
             while let Ok(res) = rx.recv_timeout(Duration::from_millis(1500)) {
-                for ev in res.unwrap_or_default() {
-                    if matches!(ev.kind, DebouncedEventKind::Any | DebouncedEventKind::AnyContinuous) {
-                        seen.extend(ev.path.file_name().map(|n| n.to_os_string()));
-                    }
-                }
+                saved |= crate::live_edit::is_saved(&res.unwrap_or_default(), "doc.txt".as_ref());
             }
-            seen
+            saved
         };
-        let copy_name = OsString::from("doc.txt");
         for n in 1..=3 {
             let swap = dir.join(format!(".doc.txt.{n}.swp"));
             std::fs::write(&swap, format!("v{n}")).unwrap();
             std::fs::rename(&swap, &copy).unwrap();
-            let seen = names(&rx);
-            assert!(seen.contains(&copy_name), "save {n} by rename was not seen: {seen:?}");
+            assert!(saved(&rx), "save {n} by rename was not seen");
         }
         // A file the editor keeps beside the copy is not the copy.
         std::fs::write(dir.join("doc.txt~"), "backup").unwrap();
-        let seen = names(&rx);
-        assert!(!seen.contains(&copy_name), "a backup file counted as a save: {seen:?}");
+        assert!(!saved(&rx), "a backup file counted as a save");
         drop(debouncer);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
-/// How long a live-edit copy may go without a save before its watcher ends.
-const LIVE_EDIT_IDLE_LIMIT: std::time::Duration = std::time::Duration::from_secs(12 * 60 * 60);
+/// How long opening a file again waits for the upload of its last save.
+const LIVE_EDIT_TURN_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Which server a tab's files come from now (`SshState::targets`). None: it isn't
+/// connected.
+async fn files_target(state: &SshState, session_id: &str) -> Option<String> {
+    if let Some(live) = state.ftp_sessions.lock().await.get(session_id) {
+        return Some(live.target.clone());
+    }
+    let (connection, _) = sftp_transport(state, session_id).await.ok()?;
+    state.targets.lock().await.get(&connection).cloned()
+}
 
 #[tauri::command]
 async fn sftp_open_remote_file(
@@ -27470,6 +29919,7 @@ async fn sftp_open_remote_file(
     use tauri::Emitter;
 
     let sftp = get_sftp_session(&state, &session_id).await?;
+    let target = files_target(&state, &session_id).await.ok_or("The tab isn't connected")?;
     let filename = safe_temp_leaf_name(&remote_path)?;
     // Opening is what a double-click does: it would RUN a program or a script
     // the server named (open_policy.rs). Decided before anything is fetched.
@@ -27478,12 +29928,6 @@ async fn sftp_open_remote_file(
         return Err(why.clone());
     }
 
-    // Live-edit opens the copy in an editor, so refuse a file too large to
-    // hold in memory (a huge binary, or a broken server's endless read) —
-    // see refuse_if_too_big_to_inline / read_remote_capped.
-    refuse_if_too_big_to_inline(&sftp, &remote_path).await?;
-    let data = read_remote_capped(&sftp, &remote_path).await?;
-
     // Per-session subdirectory so we can sweep everything cleanly on
     // disconnect rather than leaving loose `submarine_sftp_*` files in the global
     // temp dir. The directory is also a smaller blast radius for any path-
@@ -27491,264 +29935,229 @@ async fn sftp_open_remote_file(
     // Inside it, one folder per remote file (live_edit_dir_name). Copies used
     // to sit side by side under their bare names: opening /a/index.php and
     // then /b/index.php wrote b's content over a's copy, and a's watcher
-    // uploaded it to /a/index.php without any edit.
-    let copy_dir = session_sftp_dir(&session_id)?.join(live_edit_dir_name(&remote_path));
-    // The file opened again: the copy is written anew below, and the watcher
-    // made for it the last time ends here, before it, or two watchers would
-    // upload each save. It goes without a word and leaves the copy alone.
-    let (end_tx, end_rx) = tokio::sync::oneshot::channel::<ssh_manager::LiveEditEnd>();
-    if let Some(old) = state.live_edits.lock().await.insert(ssh_manager::live_edit_key(&session_id, &remote_path), end_tx) {
-        let _ = old.send(ssh_manager::LiveEditEnd::Replaced);
+    // uploaded it to /a/index.php without any edit. The same path on another
+    // server is another file too: the tab may have connected to one since, with
+    // the first one's file still open in its editor.
+    let watcher_key = ssh_manager::live_edit_key(&session_id, &target, &remote_path);
+    let copy_dir = session_sftp_dir(&session_id)?.join(live_edit_dir_name(&watcher_key));
+    let copy = copy_dir.join(&filename);
+    // The file may be open already. An upload of its last save goes first: this
+    // would read what the server has of it so far. None starts until the new
+    // copy is in place, with a watcher of its own.
+    let _turn = tokio::time::timeout(LIVE_EDIT_TURN_WAIT, live_edit::turn(&copy))
+        .await
+        .map_err(|_| format!("{filename} is still being uploaded or opened. Try again when that is done."))?;
+    // The program that has the last copy open may let nobody else write to it.
+    // With its watcher at work its saves are uploaded, and that program only has
+    // to show the file again. Without one, saying that it's open would be wrong.
+    if let Err(e) = live_edit::open_to_replace(&copy) {
+        let watched = state.live_edits.lock().await.get(&watcher_key).is_some_and(|watcher| !watcher.is_closed());
+        return if watched && live_edit::in_use(&e) { show_live_edit(&opening, &copy) } else { Err(live_edit::cannot_replace(&copy, &e)) };
     }
+
+    // Live-edit opens the copy in an editor, so refuse a file too large to
+    // hold in memory (a huge binary, or a broken server's endless read) —
+    // see refuse_if_too_big_to_inline / read_remote_capped.
+    refuse_if_too_big_to_inline(&sftp, &remote_path).await?;
+    let data = read_remote_capped(&sftp, &remote_path).await?;
     std::fs::create_dir_all(&copy_dir)
         .map_err(|e| format!("Failed to create temp dir: {}", e))?;
-    let temp_file_path = copy_dir.join(&filename);
-    std::fs::write(&temp_file_path, &data).map_err(|e| format!("Failed to write temporary file: {}", e))?;
-    // What the server holds as far as we know — upload only when the copy
-    // differs from it, not on every write event (an editor touching the file,
-    // the same file opened a second time).
-    let synced_hash = {
-        use sha2::{Digest, Sha256};
-        Sha256::digest(&data).to_vec()
-    };
 
-    // The watcher is made here, before the editor opens, so one that can't start
+    // The watcher is made here, before anything else, so one that can't start
     // (inotify's limits, say) is an error the user sees, not a file that never
     // uploads. It watches the folder that holds the copy (nothing else is in it)
     // and not the file: an editor that saves by writing a new file and renaming
     // it over the old one (gedit, vim, JetBrains' safe write) gives the path a
     // new inode, and a watch on the old one is gone after the first save.
-    use notify_debouncer_mini::{new_debouncer, notify::RecursiveMode, DebouncedEventKind};
+    // Its 750 ms debounce turns such a save into one upload.
+    use notify_debouncer_mini::notify::RecursiveMode;
     let (raw_tx, raw_rx) = std::sync::mpsc::channel();
-    let (tok_tx, mut tok_rx) = tokio::sync::mpsc::channel::<()>(8);
-    let mut debouncer = new_debouncer(std::time::Duration::from_millis(750), raw_tx).map_err(|e| {
-        let _ = std::fs::remove_file(&temp_file_path);
-        let _ = std::fs::remove_dir(&copy_dir);
+    let (tok_tx, tok_rx) = tokio::sync::mpsc::channel::<()>(8);
+    let watching = file_watch::debouncer(std::time::Duration::from_millis(750), raw_tx).and_then(|mut debouncer| {
+        debouncer.watcher().watch(&copy_dir, RecursiveMode::NonRecursive)?;
+        Ok(debouncer)
+    });
+    let debouncer = watching.map_err(|e| {
+        let _ = std::fs::remove_dir(&copy_dir); // if it was made for this copy
         format!("Can't watch the file for changes, so edits to it wouldn't be uploaded: {e}")
     })?;
-    if let Err(e) = debouncer.watcher().watch(&copy_dir, RecursiveMode::NonRecursive) {
-        let _ = std::fs::remove_file(&temp_file_path);
-        let _ = std::fs::remove_dir(&copy_dir);
-        return Err(format!("Can't watch the file for changes, so edits to it wouldn't be uploaded: {e}"));
-    }
     // Forward bridge: std::mpsc::recv blocks, so it has to live on the blocking
-    // pool. Only the copy's own file counts, not an editor's swap or backup file.
-    let copy_name = temp_file_path.file_name().map(|n| n.to_os_string());
+    // pool.
+    let copy_name = std::ffi::OsString::from(&filename);
     tokio::task::spawn_blocking(move || {
         while let Ok(res) = raw_rx.recv() {
-            if let Ok(events) = res {
-                let ours = events.iter().any(|ev| {
-                    matches!(ev.kind, DebouncedEventKind::Any | DebouncedEventKind::AnyContinuous)
-                        && ev.path.file_name().map(|n| n.to_os_string()) == copy_name
-                });
-                if ours && tok_tx.blocking_send(()).is_err() {
-                    break;
-                }
+            if res.is_ok_and(|events| live_edit::is_saved(&events, &copy_name)) && tok_tx.blocking_send(()).is_err() {
+                break;
             }
         }
     });
 
-    // Open local temp file in system default application. The whole
-    // live-edit-in-default-editor feature is desktop-only — Android's
-    // intent-based "open with" model would need a Tauri plugin instead,
-    // and saving back through SAF doesn't fit the temp-file pattern we
-    // depend on. Refuse cleanly so the UI can surface a polite message.
-    #[cfg(mobile)]
-    {
-        let _ = &temp_file_path;
-        return Err("Live edit in system editor is not available on a phone or tablet.".into());
+    // The last copy may hold edits whose upload failed: they are kept elsewhere
+    // first, or the file isn't opened, and the watcher it has goes on.
+    let (kept, replaced) = {
+        let (copy, unsent) = (copy.clone(), unsent_edits_dir(&app_handle));
+        tokio::task::spawn_blocking(move || live_edit::replace(&copy, &data, unsent.as_deref())).await.map_err(|e| e.to_string())?
+    };
+    tell_unsent(&app_handle, kept);
+    replaced?;
+    // The watcher made for the last copy ends here, or two would upload each
+    // save. It goes without a word and leaves the copy alone.
+    let (end_tx, end_rx) = tokio::sync::oneshot::channel::<ssh_manager::LiveEditEnd>();
+    if let Some(old) = state.live_edits.lock().await.insert(watcher_key.clone(), end_tx) {
+        let _ = old.send(ssh_manager::LiveEditEnd::Replaced);
     }
-    #[cfg(desktop)]
-    {
-        let open_res = match opening {
-            open_policy::Opening::Editor => open_policy::open_in_editor(&temp_file_path),
-            _ => child_env::open(&temp_file_path).map_err(|e| e.to_string()),
-        };
-        if let Err(e) = open_res {
-            return Err(format!("Failed to open file: {}", e));
-        }
+    // The tab closed or the profile was locked while the file was fetched, too
+    // early to end this watcher, or it is connected to another server now. Looked
+    // at only here: what closes a tab takes its connections away first and its
+    // watchers then.
+    if files_target(&state, &session_id).await.as_ref() != Some(&target) {
+        state.live_edits.lock().await.remove(&watcher_key);
+        let _ = std::fs::remove_file(&copy);
+        let _ = std::fs::remove_dir(&copy_dir);
+        return Err(format!("{filename} wasn't opened: its tab was disconnected meanwhile"));
     }
 
-    // Spawn modification watcher task in background
-    let connections_clone = Arc::clone(&state.connections);
-    // An FTP tab has no SSH connection: its saves go over its own FTP one.
-    let ftp_sessions_clone = Arc::clone(&state.ftp_sessions);
-    let elevation_clone = Arc::clone(&state.sftp_elevation);
-    let app_handle_clone = app_handle.clone();
-    let session_id_clone = session_id.clone();
-    let remote_path_clone = remote_path.clone();
-    let filename_clone = filename.clone();
-    let temp_file_path_clone = temp_file_path.clone();
+    show_live_edit(&opening, &copy)?;
 
+    let app = app_handle.clone();
     tokio::spawn(async move {
-        // Saves are noticed by the watcher made above, not polled: its 750 ms
-        // debounce turns an editor's swap-then-rename save (vim, vscode) into one
-        // upload. The limit is on idleness, not on the session: any save starts
-        // it again. It used to end two hours after the file was opened, and a save
-        // after that was neither uploaded nor reported.
-        let mut deadline = tokio::time::Instant::now() + LIVE_EDIT_IDLE_LIMIT;
-        let mut idle_end = false;
-        let mut replaced = false;
-        let mut end_rx = end_rx;
-        let mut synced_hash = synced_hash;
-        loop {
-            let wait = tokio::time::sleep_until(deadline);
-            tokio::select! {
-                _ = wait => {
-                    idle_end = true;
-                    break;
-                }
-                // Told to end: the file opened again (Replaced), or the tab
-                // disconnected or the profile closed (the entry dropped).
-                end = &mut end_rx => {
-                    replaced = matches!(end, Ok(ssh_manager::LiveEditEnd::Replaced));
-                    break;
-                }
-                maybe = tok_rx.recv() => {
-                    if maybe.is_none() { break; }
-                    deadline = tokio::time::Instant::now() + LIVE_EDIT_IDLE_LIMIT;
-                    if !temp_file_path_clone.exists() { break; }
-                    let content = match std::fs::read(&temp_file_path_clone) {
-                        Ok(c) => c,
-                        Err(e) => {
-                            let _ = app_handle_clone.emit(
-                                &format!("sftp-sync-status-{}", session_id_clone),
-                                serde_json::json!({ "status": "error", "message": format!("Auto-sync failed: Failed to read file: {}", e) })
-                            );
-                            continue;
-                        }
-                    };
-                    let content_hash = {
-                        use sha2::{Digest, Sha256};
-                        Sha256::digest(&content).to_vec()
-                    };
-                    if content_hash == synced_hash { continue; }
-                    // Cheap pre-check: if the session is gone we exit the
-                    // watcher entirely instead of looping and spamming
-                    // "Auto-sync failed" toasts on every subsequent save. An FTP
-                    // tab is in ftp_sessions, an SSH one in connections (one
-                    // lock at a time).
-                    {
-                        let ftp_tab = ftp_sessions_clone.lock().await.contains_key(&session_id_clone);
-                        let ssh_tab = !ftp_tab && connections_clone.lock().await.contains_key(&session_id_clone);
-                        if !ftp_tab && !ssh_tab {
-                            let _ = app_handle_clone.emit(
-                                &format!("sftp-sync-status-{}", session_id_clone),
-                                serde_json::json!({
-                                    "status": "error",
-                                    "message": format!("Auto-sync stopped — session for {} is gone", filename_clone),
-                                }),
-                            );
-                            break;
-                        }
-                    }
-                    let upload_res = async {
-                    // An FTP tab: the file goes back over the tab's own FTP
-                    // connection, which serves its file pane (ftp_sftp.rs).
-                    let ftp = ftp_sessions_clone.lock().await.get(&session_id_clone).map(|live| Arc::clone(&live.sftp));
-                    let ssh_sftp;
-                    let sftp: &russh_sftp::client::SftpSession = match ftp.as_deref() {
-                        Some(ftp) => ftp,
-                        None => {
-                    let session_arc = {
-                        let connections = connections_clone.lock().await;
-                        connections.get(&session_id_clone).map(|sess| Arc::clone(sess))
-                    };
-
-                    let session_arc = match session_arc {
-                        Some(sess) => sess,
-                        None => return Err("SSH session disconnected".to_string()),
-                    };
-
-                    // Open the SFTP subsystem, then IMMEDIATELY drop the
-                    // session handle's guard: nothing waits on it (it's shared
-                    // for reading), but the save shouldn't keep it longer than
-                    // the open it needs it for.
-                    // An elevated tab (file ops as root via sudo) must save
-                    // back the same way, or root-owned files can't be written.
-                    let elevation = elevation_clone.lock().await.get(&session_id_clone).cloned();
-                    ssh_sftp = if let Some(elev) = elevation {
-                        open_elevated(&session_arc, &elev).await?
-                    } else {
-                        open_sftp(&session_arc).await?
-                    }
-                    .0;
-                    &ssh_sftp
-                        }
-                    };
-
-                    use russh_sftp::protocol::OpenFlags;
-                    use tokio::io::AsyncWriteExt;
-                    // Truncate so shortening the file doesn't leave the old
-                    // tail behind on the server.
-                    let mut remote_file = sftp
-                        .open_with_flags(
-                            &remote_path_clone,
-                            OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE,
-                        )
-                        .await
-                        .map_err(|e| format!("Failed to open remote file: {}", e))?;
-                    remote_file
-                        .write_all(&content)
-                        .await
-                        .map_err(|e| format!("Failed to write to remote: {}", e))?;
-                    remote_file
-                        .shutdown()
-                        .await
-                        .map_err(|e| format!("Failed to close remote file: {}", e))?;
-                    Ok::<(), String>(())
-                    }.await;
-
-                    if let Err(e) = upload_res {
-                        let _ = app_handle_clone.emit(
-                            &format!("sftp-sync-status-{}", session_id_clone),
-                            serde_json::json!({ "status": "error", "message": format!("Auto-sync failed: {}", e) })
-                        );
-                    } else {
-                        synced_hash = content_hash;
-                        let _ = app_handle_clone.emit(
-                            &format!("sftp-sync-status-{}", session_id_clone),
-                            serde_json::json!({ "status": "success", "message": format!("Auto-synced {}", filename_clone) })
-                        );
-                    }
-                }
-            }
-        }
-        // The watcher exited (idle for a long time, the file disappeared, or the
-        // session is gone). The copy is wiped so the remote contents aren't left
-        // lying around in OS temp once editing is done, unless it holds edits that
-        // were never uploaded: those stay, and the user is told. Errors are
-        // intentionally ignored: on Windows the editor may still hold a lock on the
-        // file, and the worst case is the file persists until the OS cleans temp.
-        drop(debouncer);
-        // Replaced: the copy is the new watcher's now.
-        if replaced {
-            return;
-        }
-        let unsynced = {
-            use sha2::{Digest, Sha256};
-            std::fs::read(&temp_file_path_clone).map(|c| Sha256::digest(&c).to_vec() != synced_hash).unwrap_or(false)
-        };
-        if unsynced || idle_end {
-            let message = if unsynced {
-                format!("{filename_clone} has changes that were not uploaded; the copy on this computer was kept")
-            } else {
-                format!("Auto-sync for {filename_clone} stopped after {} hours without a change; open the file again to go on", LIVE_EDIT_IDLE_LIMIT.as_secs() / 3600)
+        let (app, session_id, remote_path, copy, target) = (&app, &session_id, &remote_path, &copy, &target);
+        let upload = |content: Vec<u8>| async move { upload_live_edit(&app.state::<SshState>(), session_id, target, remote_path, copy, &content).await };
+        // A save that arrived shows in the file pane, if that is open. One that
+        // didn't is for the whole app to tell, in the window the tab is in: the
+        // user may be anywhere in it.
+        let tell = |told: Result<String, String>| {
+            let _ = match told {
+                Ok(message) => app.emit(&format!("sftp-sync-status-{session_id}"), serde_json::json!({ "status": "success", "message": message })),
+                Err(message) => app.emit("live-edit-trouble", serde_json::json!({ "sessionId": session_id, "message": message })),
             };
-            let _ = app_handle_clone.emit(
-                &format!("sftp-sync-status-{}", session_id_clone),
-                serde_json::json!({ "status": "error", "message": message }),
-            );
-        }
-        if !unsynced {
-            let _ = std::fs::remove_file(&temp_file_path_clone);
-            if let Some(dir) = temp_file_path_clone.parent() {
-                let _ = std::fs::remove_dir(dir); // the file's own folder, if now empty
-            }
-        }
+        };
+        live_edit::watch(copy, &filename, debouncer, tok_rx, end_rx, upload, tell).await;
     });
 
     Ok(())
+}
+
+/// Opens a live-edit copy in the program the system has for it, or in a text
+/// editor (open_policy.rs). The whole live-edit-in-default-editor feature is
+/// desktop-only — Android's intent-based "open with" model would need a Tauri
+/// plugin instead, and saving back through SAF doesn't fit the temp-file
+/// pattern we depend on. Refuse cleanly so the UI can surface a polite message.
+fn show_live_edit(opening: &open_policy::Opening, copy: &Path) -> Result<(), String> {
+    #[cfg(mobile)]
+    {
+        let _ = (opening, copy);
+        Err("Live edit in system editor is not available on a phone or tablet.".into())
+    }
+    #[cfg(desktop)]
+    {
+        match opening {
+            open_policy::Opening::Editor => open_policy::open_in_editor(copy),
+            _ => child_env::open(copy).map_err(|e| e.to_string()),
+        }
+        .map_err(|e| format!("Failed to open file: {}", e))
+    }
+}
+
+/// The connection a live-edit upload of this tab goes over, to tell it from the
+/// one before or after it.
+async fn upload_connection(state: &SshState, session_id: &str) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+    if let Some(live) = state.ftp_sessions.lock().await.get(session_id) {
+        return Some(Arc::clone(&live.sftp) as _);
+    }
+    state.connections.lock().await.get(session_id).map(|session| Arc::clone(session) as _)
+}
+
+/// Ends when `used` isn't the tab's connection any more because it was lost. An
+/// upload over it would wait minutes for the answer, and until then the file
+/// can't be saved to the server or opened again.
+///
+/// Closing the tab doesn't end its uploads: they get some time
+/// (`live_edit::uploads_in`), and one that needs longer is still better off
+/// going through than broken off. It raises the `generation` before it takes the
+/// connection away, and ends the tab's watchers.
+async fn connection_lost(state: &SshState, session_id: &str, watcher: &str, used: Arc<dyn std::any::Any + Send + Sync>, generation: Option<u64>) {
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let lost = match upload_connection(state, session_id).await {
+            Some(now) if Arc::ptr_eq(&now, &used) => false,
+            Some(_) => state.live_edits.lock().await.get(watcher).is_some_and(|watcher| !watcher.is_closed()),
+            None => state.session_generation.lock().await.get(session_id).copied() == generation,
+        };
+        if lost {
+            return;
+        }
+    }
+}
+
+/// Puts a save of a live-edit copy in the place of the server's file, as long as
+/// the tab is connected to the `target` it came from.
+async fn upload_live_edit(state: &SshState, session_id: &str, target: &str, remote_path: &str, copy: &Path, content: &[u8]) -> live_edit::Upload {
+    use live_edit::Upload;
+    // In this order, see `connection_lost`.
+    let generation = state.session_generation.lock().await.get(session_id).copied();
+    let Some(used) = upload_connection(state, session_id).await else { return Upload::NotConnected };
+    let watcher = ssh_manager::live_edit_key(session_id, target, remote_path);
+    tokio::select! {
+        ended = send_live_edit(state, session_id, target, remote_path, copy, content) => ended,
+        () = connection_lost(state, session_id, &watcher, used, generation) => {
+            live_edit::cut_short(copy);
+            Upload::Failed("the connection was lost".into())
+        }
+    }
+}
+
+async fn send_live_edit(state: &SshState, session_id: &str, target: &str, remote_path: &str, copy: &Path, content: &[u8]) -> live_edit::Upload {
+    use live_edit::Upload;
+    // An FTP tab has no SSH connection: the file goes back over the tab's own
+    // FTP one, which serves its file pane (ftp_sftp.rs). (One lock at a time.)
+    let ftp = state.ftp_sessions.lock().await.get(session_id).map(|live| (Arc::clone(&live.sftp), live.target == target));
+    let over_ssh;
+    let sftp: &russh_sftp::client::SftpSession = match &ftp {
+        Some((ftp, true)) => ftp,
+        Some((_, false)) => return Upload::Elsewhere,
+        None => {
+            let session = state.connections.lock().await.get(session_id).map(Arc::clone);
+            let Some(session) = session else { return Upload::NotConnected };
+            if state.targets.lock().await.get(session_id).is_none_or(|now| now != target) {
+                return Upload::Elsewhere;
+            }
+            // An elevated tab (file ops as root via sudo) must save back the
+            // same way, or root-owned files can't be written.
+            let elevation = state.sftp_elevation.lock().await.get(session_id).cloned();
+            let opened = match &elevation {
+                Some(elevation) => open_elevated(&session, elevation).await,
+                None => open_sftp(&session).await,
+            };
+            over_ssh = match opened {
+                Ok((sftp, _)) => sftp,
+                Err(e) => return Upload::Failed(e),
+            };
+            &over_ssh
+        }
+    };
+    match write_live_edit(sftp, remote_path, copy, content).await {
+        Ok(()) => Upload::Done,
+        Err(e) => Upload::Failed(e),
+    }
+}
+
+async fn write_live_edit(sftp: &russh_sftp::client::SftpSession, remote_path: &str, copy: &Path, content: &[u8]) -> Result<(), String> {
+    use russh_sftp::client::error::Error;
+    use russh_sftp::protocol::{OpenFlags, StatusCode};
+    use tokio::io::AsyncWriteExt;
+    // Truncate so shortening the file doesn't leave the old tail behind on the
+    // server.
+    let opened = sftp.open_with_flags(remote_path, OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE).await;
+    // From here until the last byte is in the server's file is empty. Any answer
+    // but these two can come after the server emptied it, and none at all too.
+    let refused = |e: &Error| matches!(e, Error::Status(s) if matches!(s.status_code, StatusCode::NoSuchFile | StatusCode::PermissionDenied));
+    if !opened.as_ref().is_err_and(refused) {
+        live_edit::cut_short(copy);
+    }
+    let mut file = opened.map_err(|e| format!("Failed to open remote file: {}", e))?;
+    file.write_all(content).await.map_err(|e| format!("Failed to write to remote: {}", e))?;
+    file.shutdown().await.map_err(|e| format!("Failed to close remote file: {}", e))
 }
 
 #[tauri::command]
@@ -27767,13 +30176,14 @@ async fn sftp_prepare_drag(
     // remote_path, and we used to drop the basename straight into the OS
     // temp dir. safe_temp_leaf_name restricts to a safe leaf (no separators,
     // no `..`, no drive markers) and we scope to a per-session subdir so
-    // parallel drags don't clobber each other.
+    // parallel drags don't clobber each other, with a folder per remote path
+    // in it, as two files dragged from two folders may have one name.
     let raw_name = safe_temp_leaf_name(&remote_path)?;
-    let session_dir = session_drag_dir(&session_id)?;
-    std::fs::create_dir_all(&session_dir)
+    let staging = session_drag_dir(&session_id)?.join(live_edit_dir_name(&remote_path));
+    tokio::fs::create_dir_all(&staging).await
         .map_err(|e| format!("Failed to create drag staging dir: {}", e))?;
-    let temp_file_path = session_dir.join(&raw_name);
-    std::fs::write(&temp_file_path, &data).map_err(|e| format!("Failed to write temporary file: {}", e))?;
+    let temp_file_path = staging.join(&raw_name);
+    tokio::fs::write(&temp_file_path, &data).await.map_err(|e| format!("Failed to write temporary file: {}", e))?;
 
     Ok(temp_file_path.to_string_lossy().to_string())
 }
@@ -28642,6 +31052,8 @@ fn parse_filezilla_sites(text: &str) -> Result<Vec<ImportedHost>, String> {
     };
     let mut out: Vec<ImportedHost> = Vec::new();
     let mut names = std::collections::HashSet::new();
+    // As for MobaXterm's list: each name goes on from its own last number.
+    let mut next_number: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
     for site in root.descendants().filter(|n| n.has_tag_name("Server")) {
         let Some(host) = child_text(site, "Host") else { continue };
         if host.chars().any(|c| c.is_whitespace() || c.is_control()) || host.len() > 253 {
@@ -28694,10 +31106,10 @@ fn parse_filezilla_sites(text: &str) -> Result<Vec<ImportedHost>, String> {
         folders.push(own);
         let base = folders.join(" / ");
         let mut name = base.clone();
-        let mut n = 2;
         while !names.insert(name.clone()) {
+            let n = next_number.entry(base.clone()).or_insert(2);
             name = format!("{base} ({n})");
-            n += 1;
+            *n += 1;
         }
         out.push(ImportedHost {
             host_alias: name,
@@ -29248,9 +31660,9 @@ fn own_remote_folder(remote_path: &str) -> Result<String, String> {
 
 /// What a folder's copy left out, for its finished card and a script's log:
 /// names this computer can't store (see is_safe_dir_entry_name) or folders the
-/// path policy refuses, links, and files whose place another one has. `None`:
-/// nothing.
-fn left_out_note(names: u64, links: u64, same_place: &[String]) -> Option<String> {
+/// path policy refuses, links, what is no file at all (`special`), and files
+/// and folders whose place another one has. `None`: nothing.
+fn left_out_note(names: u64, links: u64, special: u64, same_place: &[String]) -> Option<String> {
     let mut parts = Vec::new();
     match names {
         0 => {}
@@ -29262,11 +31674,16 @@ fn left_out_note(names: u64, links: u64, same_place: &[String]) -> Option<String
         1 => parts.push("1 link skipped: links aren't followed".to_string()),
         n => parts.push(format!("{n} links skipped: links aren't followed")),
     }
+    match special {
+        0 => {}
+        1 => parts.push("1 item skipped: it is neither a file nor a folder".to_string()),
+        n => parts.push(format!("{n} items skipped: they are neither files nor folders")),
+    }
     match same_place {
         [] => {}
-        [one] => parts.push(format!("{one} skipped: another file's name is the same on this computer but for upper and lower case")),
+        [one] => parts.push(format!("{one} skipped: another item's name is the same on this computer but for upper and lower case")),
         [one, rest @ ..] => parts.push(format!(
-            "{one} and {} more skipped: other files' names are the same on this computer but for upper and lower case",
+            "{one} and {} more skipped: other items' names are the same on this computer but for upper and lower case",
             rest.len()
         )),
     }
@@ -29496,6 +31913,60 @@ fn check_local_path_policy(canonical: std::path::PathBuf) -> Result<std::path::P
     Ok(canonical)
 }
 
+/// `check_local_path_policy` for a path with names in it that came from
+/// elsewhere: a server's listing, an archive. The policy goes by names, and
+/// Windows also opens a file by the short name it made up for it: with a
+/// `Microsoft` folder there, `MICROS~1` is that folder. So a path with a `~`
+/// is checked again as what it leads to.
+fn check_incoming_path(path: &std::path::Path) -> Result<(), String> {
+    check_local_path_policy(path.to_path_buf())?;
+    if cfg!(windows) && path.to_string_lossy().contains('~') {
+        check_local_path_policy(as_it_resolves(path))?;
+    }
+    Ok(())
+}
+
+/// `path` with the part of it that is there already resolved; what isn't there
+/// yet is made under the name it has.
+fn as_it_resolves(path: &std::path::Path) -> std::path::PathBuf {
+    let mut missing = Vec::new();
+    let mut at = path;
+    loop {
+        if let Ok(real) = std::fs::canonicalize(at) {
+            return missing.iter().rev().fold(real, |p, name| p.join(name));
+        }
+        let (Some(name), Some(parent)) = (at.file_name(), at.parent()) else { return path.to_path_buf() };
+        missing.push(name.to_os_string());
+        at = parent;
+    }
+}
+
+#[cfg(all(test, windows))]
+mod short_name_tests {
+    use super::*;
+
+    #[test]
+    fn a_short_name_does_not_get_past_the_path_policy() {
+        let root = std::env::temp_dir().join(format!("submarine-short-names-{}", std::process::id()));
+        let startup = root.join(r"AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup");
+        std::fs::create_dir_all(&startup).unwrap();
+        let short = root.join(r"AppData\Roaming\MICROS~1");
+        // Not every volume makes short names; without them there is no way past.
+        if short.exists() {
+            for below in [r"Windows\x.bat", r"Windows\STARTM~1\Programs\Startup\x.bat", r"Windows\new folder\x"] {
+                assert!(check_local_path_policy(short.join(below)).is_ok(), "the names alone say nothing");
+                assert!(check_incoming_path(&short.join(below)).is_err(), "{below}");
+            }
+            assert!(check_incoming_path(&short.join("Word").join("x.dot")).is_ok());
+        }
+        // A `~` in a real name, there or not, is no reason to refuse.
+        std::fs::create_dir_all(root.join("a~1")).unwrap();
+        assert!(check_incoming_path(&root.join("a~1").join("b~backup.txt")).is_ok());
+        assert!(check_incoming_path(&root.join("not~there").join("x")).is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
 /// Whether a path on this computer is a folder (or a link to one). A drop from
 /// the file manager gives only paths, and a folder can't go the way a file does.
 #[tauri::command]
@@ -29503,10 +31974,20 @@ async fn local_is_dir(path: String) -> Result<bool, String> {
     tokio::fs::metadata(&path).await.map(|m| m.is_dir()).map_err(|e| e.to_string())
 }
 
+/// Runs file work on a thread of its own. A big folder to delete, a drive that
+/// has to wake up or a share that went away takes its time, and on the async
+/// threads every session would wait along with it.
+async fn off_the_async_threads<T: Send + 'static>(work: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    tokio::task::spawn_blocking(work).await.map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 async fn local_create_dir(path: String) -> Result<(), String> {
-    let safe = guard_local_path(&path, true)?;
-    std::fs::create_dir_all(&safe).map_err(|e| format!("Failed to create directory: {}", e))
+    off_the_async_threads(move || {
+        let safe = guard_local_path(&path, true)?;
+        std::fs::create_dir_all(&safe).map_err(|e| format!("Failed to create directory: {}", e))
+    })
+    .await
 }
 
 /// Remove a symlink / junction itself, never what it points to. Windows
@@ -29529,7 +32010,11 @@ async fn local_remove(path: String, is_dir: bool) -> Result<(), String> {
     // What's on disk decides, not the caller's hint: a link must only ever be
     // unlinked, whatever the UI thought the row was.
     let _ = is_dir;
-    let safe = guard_local_path_nofollow(&path, true)?;
+    off_the_async_threads(move || remove_local(&path)).await
+}
+
+fn remove_local(path: &str) -> Result<(), String> {
+    let safe = guard_local_path_nofollow(path, true)?;
     let ft = std::fs::symlink_metadata(&safe)
         .map_err(|e| format!("Failed to remove: {}", e))?
         .file_type();
@@ -29745,11 +32230,15 @@ fn same_entry(a: &std::path::Path, b: &std::path::Path) -> bool {
 
 #[tauri::command]
 async fn local_rename(from: String, to: String) -> Result<(), String> {
+    off_the_async_threads(move || rename_local(&from, &to)).await
+}
+
+fn rename_local(from: &str, to: &str) -> Result<(), String> {
     // No-follow on both ends: renaming a link must move the link, and an
     // existing link at the destination must not redirect the rename onto its
     // target.
-    let safe_from = guard_local_path_nofollow(&from, true)?;
-    let safe_to = guard_local_path_nofollow(&to, false)?;
+    let safe_from = guard_local_path_nofollow(from, true)?;
+    let safe_to = guard_local_path_nofollow(to, false)?;
     // Never onto something that is there: rename(2) and MoveFileEx both put the
     // moved file in the old one's place, with no question and no recycle bin
     // (the remote pane refuses, as SFTP does). The same entry under another
@@ -29830,7 +32319,11 @@ fn readable_local_dir(path: &str) -> Result<std::path::PathBuf, String> {
 
 #[tauri::command]
 async fn local_list_dir(path: String) -> Result<LocalListResult, String> {
-    let safe = readable_local_dir(&path)?;
+    off_the_async_threads(move || list_local(&path)).await
+}
+
+fn list_local(path: &str) -> Result<LocalListResult, String> {
+    let safe = readable_local_dir(path)?;
 
     let mut entries = Vec::new();
     let read_dir = std::fs::read_dir(&safe).map_err(|e| format!("Failed to read directory: {}", e))?;
@@ -29868,13 +32361,7 @@ async fn local_list_dir(path: String) -> Result<LocalListResult, String> {
     }
 
     // Sort: directories first, then alphabetically
-    entries.sort_by(|a, b| {
-        if a.is_dir != b.is_dir {
-            b.is_dir.cmp(&a.is_dir)
-        } else {
-            a.name.to_lowercase().cmp(&b.name.to_lowercase())
-        }
-    });
+    entries.sort_by_cached_key(|e| (!e.is_dir, e.name.to_lowercase()));
 
     Ok(LocalListResult { current_path: display_path(&safe), entries })
 }
@@ -31067,6 +33554,7 @@ pub fn run() {
             sftp_set_elevated, sftp_elevation_status, sftp_login_user, sftp_resolve_owners,
             archive::local_archive, archive::local_extract, archive::sftp_archive, archive::sftp_extract,
             local_open_file, local_open_in_explorer, sftp_prepare_drag,
+            take_unsent_edits, open_unsent_edits,
             monitor_list, monitor_add, monitor_remove, monitor_set_metrics, monitor_set_custom_metrics,
             monitor_resume, monitor_pause, monitor_resume_all, monitor_pause_all,
             monitor_get_settings, monitor_set_settings,
@@ -31079,17 +33567,21 @@ pub fn run() {
             hardware_keyboard_attached
         ]);
 
+    let app = builder.build(context).expect("error while building tauri application");
+
     // Clear out live-edit / drag temp dirs a crashed earlier run left behind
     // (only ones older than a day — a newer one may be another copy of the app
-    // running right now). This run's own dir is swept on exit, below. On a
-    // thread of its own, so the window doesn't wait: it lists the whole temp
-    // folder, which can hold thousands of entries and sit on a cold disk.
-    let _ = std::thread::Builder::new().name("temp-sweep".into()).spawn(|| sweep_app_temp(false));
+    // running right now), and keep the edits in them that were never uploaded.
+    // This run's own dir is swept on exit, below. On a thread of its own, so the
+    // window doesn't wait: it lists the whole temp folder, which can hold
+    // thousands of entries and sit on a cold disk.
+    let handle = app.handle().clone();
+    let _ = std::thread::Builder::new().name("temp-sweep".into()).spawn(move || {
+        let kept = sweep_app_temp(&shared_temp_dir(), unsent_edits_dir(&handle).as_deref());
+        tell_unsent(&handle, kept);
+    });
 
-    builder
-        .build(context)
-        .expect("error while building tauri application")
-        .run(|_app, event| {
+    app.run(|_app, event| {
             // A phone's app went to the background or came back (Android's
             // onPause and onResume): its WebView still says it is visible, so
             // the page is told here (an RDP tab pauses its picture meanwhile).
@@ -31121,7 +33613,7 @@ pub fn run() {
                 // And the assistant's store (chats, settings).
                 ai::save_on_exit();
                 // The decrypted copies this run staged go with it.
-                sweep_app_temp(true);
+                wipe_own_temp(&_app.state::<SshState>(), unsent_edits_dir(_app).as_deref());
                 // Nothing writes the profile any more: the next start may open
                 // it now. Left to the end of the process, the lock stayed as
                 // long as a copy to a folder that doesn't answer (#400).
@@ -31390,6 +33882,14 @@ mod tests {
         assert!(download_walk_too_big(0, 0, DOWNLOAD_DIR_MAX_PATH_BYTES + 1).is_some());
     }
 
+    #[test]
+    fn a_file_may_grow_while_it_is_copied_but_not_without_end() {
+        assert_eq!(most_bytes(0), DOWNLOAD_GROWTH);
+        assert_eq!(most_bytes(10), DOWNLOAD_GROWTH + 10);
+        assert_eq!(most_bytes(5 * DOWNLOAD_GROWTH), 10 * DOWNLOAD_GROWTH);
+        assert_eq!(most_bytes(u64::MAX), u64::MAX);
+    }
+
     #[cfg(windows)]
     #[test]
     fn only_a_busy_data_folder_is_waited_out() {
@@ -31405,17 +33905,18 @@ mod tests {
 
     #[test]
     fn a_folders_copy_says_what_it_left_out() {
-        assert_eq!(left_out_note(0, 0, &[]), None);
-        assert!(left_out_note(1, 0, &[]).unwrap().starts_with("1 item skipped"));
-        assert!(left_out_note(7, 0, &[]).unwrap().starts_with("7 items skipped"));
-        assert_eq!(left_out_note(0, 1, &[]).unwrap(), "1 link skipped: links aren't followed");
-        let all = left_out_note(2, 3, &["a/report.csv".into(), "b".into()]).unwrap();
+        assert_eq!(left_out_note(0, 0, 0, &[]), None);
+        assert!(left_out_note(1, 0, 0, &[]).unwrap().starts_with("1 item skipped"));
+        assert!(left_out_note(7, 0, 0, &[]).unwrap().starts_with("7 items skipped"));
+        assert_eq!(left_out_note(0, 1, 0, &[]).unwrap(), "1 link skipped: links aren't followed");
+        assert_eq!(left_out_note(0, 0, 1, &[]).unwrap(), "1 item skipped: it is neither a file nor a folder");
+        let all = left_out_note(2, 3, 0, &["a/report.csv".into(), "b".into()]).unwrap();
         assert!(all.contains("2 items skipped") && all.contains(". 3 links skipped") && all.contains(". a/report.csv and 1 more skipped"), "{all}");
     }
 
     #[test]
     fn two_names_with_one_place_on_this_disk_are_one_download() {
-        let file = |rel: &str, size| (format!("/srv/{rel}"), rel.to_string(), size);
+        let file = |rel: &str, size| (format!("/srv/{rel}"), rel.to_string(), Some(size));
         let mut tree = DownloadTree {
             files: vec![file("Report.csv", 10), file("report.csv", 20), file("Q1/a.txt", 1), file("q1/A.txt", 2), file("q1/b.txt", 4)],
             total_bytes: 37,
@@ -31424,5 +33925,17 @@ mod tests {
         assert_eq!(tree.drop_case_clashes(), ["report.csv", "q1/A.txt"]);
         assert_eq!(tree.files.iter().map(|f| f.1.as_str()).collect::<Vec<_>>(), ["Report.csv", "Q1/a.txt", "q1/b.txt"]);
         assert_eq!(tree.total_bytes, 15);
+
+        // A folder in a file's place would end the whole download.
+        let mut tree = DownloadTree {
+            files: vec![file("Logs", 5), file("logs/today", 7), file("Notes", 1), file("a/B/c", 1), file("A/b", 2)],
+            total_bytes: 16,
+            empty: ["notes", "NOTES/old/x", "logs/old", "a/b/d", "other", "note"].map(String::from).to_vec(),
+            ..Default::default()
+        };
+        assert_eq!(tree.drop_case_clashes(), ["Logs", "A/b", "notes", "NOTES/old/x"]);
+        assert_eq!(tree.files.iter().map(|f| f.1.as_str()).collect::<Vec<_>>(), ["logs/today", "Notes", "a/B/c"]);
+        assert_eq!(tree.empty, ["logs/old", "a/b/d", "other", "note"]);
+        assert_eq!(tree.total_bytes, 9);
     }
 }

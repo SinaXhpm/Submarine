@@ -285,7 +285,8 @@ impl Remote {
         }
         input.extend_from_slice(encode_script(&format!("{}{}", PRELUDE, script)).as_bytes());
         let opening = Instant::now();
-        let channel = (self.open)().await.map_err(|e| failure(format!("Couldn't run a command: {}", e)))?;
+        let no_command = |e: String| status(StatusCode::NoConnection, &format!("Couldn't run a command: {}", e));
+        let channel = (self.open)().await.map_err(|e| no_command(e.to_string()))?;
         let sent = async {
             channel.exec(true, self.command()).await?;
             channel.data(&input[..]).await
@@ -297,7 +298,7 @@ impl Remote {
         };
         if let Err(e) = sent {
             let _ = channel.close().await;
-            return Err(failure(format!("Couldn't run a command: {}", e)));
+            return Err(no_command(e));
         }
         Ok(channel)
     }
@@ -308,7 +309,7 @@ impl Remote {
         let mut o = Output::default();
         let mut framer = Framer::default();
         let collect = async {
-            channel.eof().await.map_err(|e| failure(e.to_string()))?;
+            channel.eof().await.map_err(|e| status(StatusCode::ConnectionLost, &e.to_string()))?;
             while let Some(msg) = channel.wait().await {
                 match msg {
                     ChannelMsg::Data { data } => {
@@ -327,7 +328,7 @@ impl Remote {
         };
         let result = match tokio::time::timeout(time, collect).await {
             Ok(r) => r,
-            Err(_) => Err(failure("The server took too long to answer")),
+            Err(_) => Err(status(StatusCode::NoConnection, "The server took too long to answer")),
         };
         if let Err(e) = result {
             // Cut short: end the command rather than leave it running.
@@ -369,6 +370,8 @@ fn outcome(o: &Output) -> Result<(), StatusReply> {
             StatusCode::OpUnsupported,
             "Changing part of a file isn't possible without SFTP",
         )),
+        // Not a word on how it ended: the connection went, not the file.
+        None if o.err.is_empty() => Err(status(StatusCode::ConnectionLost, "The server's answer broke off")),
         _ => Err(from_stderr(&o.err)),
     }
 }
@@ -772,7 +775,7 @@ impl ReadStream {
         };
         tokio::time::timeout(QUICK, first)
             .await
-            .map_err(|_| failure("The server took too long to answer"))??;
+            .map_err(|_| status(StatusCode::NoConnection, "The server took too long to answer"))??;
         Ok(s)
     }
 
@@ -1027,7 +1030,7 @@ impl WriteStream {
                 let _ = writer.close().await;
             }
             if ready.is_err() {
-                return Err(failure("The server took too long to answer"));
+                return Err(status(StatusCode::NoConnection, "The server took too long to answer"));
             }
             return Err(remote.check(&o).err().unwrap_or_else(|| failure("Couldn't open the file for writing")));
         }
@@ -1548,6 +1551,22 @@ mod tests {
             .expect("it gives up on its own");
         assert_eq!(opened.err().as_deref(), Some("the server didn't open a channel"));
         assert!(start.elapsed() >= CHANNEL_OPEN_TIMEOUT);
+    }
+
+    /// A server that takes a command and never says a word about it. Told as a
+    /// plain failure, that was the server's "no" to who had asked.
+    #[tokio::test(start_paused = true)]
+    async fn a_file_that_gets_no_answer_was_not_refused() {
+        use crate::ssh_test_server::{connect, TestServer};
+        let session = connect(TestServer::default(), |_| {}, russh::client::Config::default())
+            .await
+            .expect("in-process SSH connection");
+        let remote = Remote::new(opener(Arc::new(tokio::sync::RwLock::new(session))), Sudo::No);
+        let read = ReadStream::open(&remote, Caps { dd: true, ..Caps::default() }, "/a", 0).await.err();
+        let write = WriteStream::open(&remote, "/a", OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE, None).await.err();
+        for unanswered in [read, write] {
+            assert_eq!(unanswered.expect("nothing came").status_code, StatusCode::NoConnection);
+        }
     }
 
     /// Starting a command, its channel open included, then the longest wait for

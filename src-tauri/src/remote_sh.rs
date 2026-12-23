@@ -250,7 +250,7 @@ mod tests {
     /// Every exec request and shell request in the app, test code left out.
     /// The login shell gets one of these fixed lines, each as many times as
     /// listed, never a script: a new script goes through `run_script` and the
-    /// rest of this module. (CI doesn't run the tests; `cargo test` does.)
+    /// rest of this module.
     #[test]
     fn scripts_reach_a_server_only_through_here() {
         const ALLOWED: &[(&str, &str, usize)] = &[

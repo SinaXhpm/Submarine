@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Send, Square, RotateCcw, Flag, ChevronDown, ChevronUp, MoreHorizontal, Pencil, Trash2, Loader2, ArrowLeft, Paperclip, SlidersHorizontal, MessageSquarePlus, Copy, Check, ArrowDown, ServerCog, ListPlus, X } from "lucide-react";
 import { useConfirm, useTextPrompt } from "../../ui/confirm";
@@ -826,11 +826,6 @@ export const ChatPanel = ({
     }
     await load();
   };
-  /** Undo for a card, when its server's session is open. */
-  const undoFor = (server: string | null | undefined) => {
-    const ok = multi ? !!server && !!memberSessions[server] : !!sessionId;
-    return ok ? (actionId: number, path: string) => void undo(actionId, path, server) : undefined;
-  };
 
   /** Sets the chat's servers (the whole list): it becomes one with several
    *  if it isn't. New servers are probed through their open sessions. */
@@ -971,6 +966,22 @@ export const ChatPanel = ({
     const quoted = points.length > REPORT_QUOTE_MAX ? `${points.slice(0, REPORT_QUOTE_MAX).join("")}…` : text;
     openFeedback({ append: `Report of an AI reply.\n\nThe reply:\n${quoted || "(no text)"}\n\nWhat's wrong with it: ` });
   };
+
+  // What the messages get instead of the functions above, which are new on
+  // every render, and each letter typed in the message box is one. These stay
+  // the same and call the latest ones, so a letter doesn't draw every message
+  // of a long chat again (see Item).
+  const latest = useRef({ openLink, report, undo, onInsert });
+  latest.current = { openLink, report, undo, onInsert };
+  const itemLink = useCallback((url: string) => void latest.current.openLink(url), []);
+  const itemReport = useCallback((item: ChatItem) => void latest.current.report(item), []);
+  const canInsert = onInsert !== undefined;
+  const itemInsert = useMemo(() => (canInsert ? (code: string) => latest.current.onInsert?.(code) : undefined), [canInsert]);
+  /** Undo for a card, when its server's session is open. */
+  const undoFor = useCallback((server: string | null | undefined) => {
+    const ok = multi ? !!server && !!memberSessions[server] : !!sessionId;
+    return ok ? (actionId: number, path: string) => void latest.current.undo(actionId, path, server) : undefined;
+  }, [multi, memberSessions, sessionId]);
 
   const addAttachment = async (what: "selection" | "tail") => {
     setAttachMenu(false);
@@ -1331,7 +1342,7 @@ export const ChatPanel = ({
           )
         )}
         {view.items.map((item, i) => (
-          <Item key={`${item.kind}-${item.seq ?? `n${i}`}`} item={item} onOpenLink={openLink} onInsert={onInsert} onReport={report} undoFor={undoFor} nameOf={multi ? nameOf : undefined} undone={view.undone} />
+          <Item key={`${item.kind}-${item.seq ?? `n${i}`}`} item={item} onOpenLink={itemLink} onInsert={itemInsert} onReport={itemReport} undoFor={undoFor} nameOf={multi ? nameOf : undefined} undone={view.undone} />
         ))}
         {live && (
           <div className="space-y-2">
@@ -1345,7 +1356,7 @@ export const ChatPanel = ({
                 <Thinking key={i} text={s.text} open={i === live.segs.length - 1} />
               ) : (
                 <div key={i} className="text-[13.5px] text-zinc-200 leading-relaxed">
-                  <Markdown text={s.text} streaming={i === lastText} onOpenLink={openLink} onInsert={onInsert} />
+                  <Markdown text={s.text} streaming={i === lastText} onOpenLink={itemLink} onInsert={itemInsert} />
                 </div>
               ),
             )}
@@ -1611,7 +1622,9 @@ const AnswerDetails = ({ item }: { item: ChatItem }) => {
   );
 };
 
-const Item = ({ item, onOpenLink, onInsert, onReport, undoFor, nameOf, undone }: {
+/** One finished message, drawn again only when something it shows changed: the
+ *  chat gives it functions that stay the same from one render to the next. */
+const Item = memo(function Item({ item, onOpenLink, onInsert, onReport, undoFor, nameOf, undone }: {
   item: ChatItem;
   onOpenLink: (url: string) => void;
   onInsert?: (code: string) => void;
@@ -1621,7 +1634,7 @@ const Item = ({ item, onOpenLink, onInsert, onReport, undoFor, nameOf, undone }:
   /** In a chat with several servers: a card's server's name. */
   nameOf?: (uuid: string | undefined) => string | null;
   undone: number[];
-}) => {
+}) {
   if (item.kind === "note") {
     const warn = item.note === "refused" || item.note === "cut_off" || item.note === "context_full" || item.note === "empty" || item.note === "hidden";
     return <div className={`text-center text-[11px] ${warn ? "text-amber-400/90" : "text-zinc-500"}`} dir="auto">{item.text}</div>;
@@ -1668,4 +1681,4 @@ const Item = ({ item, onOpenLink, onInsert, onReport, undoFor, nameOf, undone }:
       <AnswerDetails item={item} />
     </div>
   );
-};
+});

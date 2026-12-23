@@ -32,6 +32,10 @@ const NONCE_LEN: usize = 12;
 pub const MAX_IMAGE: usize = 64 * 1024 * 1024;
 /// Past this the page is told, once per unlock, that the store is filling up.
 const NEAR_FULL: usize = 48 * 1024 * 1024;
+/// The whole store is saved several times in one turn of the assistant, and
+/// compressing it is nearly all of that work. The vault's level takes about
+/// twice as long for a file that is hardly smaller.
+const COMPRESS_LEVEL: i32 = 1;
 
 /// The `meta` keys kept per chat, each followed by the chat's id.
 const CHAT_META: [&str; 8] = ["level_told:", "strip_thinking:", "context:", "draft:", "note_tag:", "servers_told:", "workspace:", "workspace_told:"];
@@ -61,7 +65,8 @@ pub fn derive_key(master: &[u8; 32], salt: &[u8]) -> Zeroizing<[u8; 32]> {
 }
 
 fn seal(image: &[u8], key: &[u8; 32]) -> Result<Vec<u8>, String> {
-    let compressed = Zeroizing::new(crate::vault_compress(image)?);
+    let compressed = zstd::stream::encode_all(image, COMPRESS_LEVEL).map_err(|e| format!("[AI] COMPRESS_FAILED: {e}"))?;
+    let compressed = Zeroizing::new(compressed);
     let (ct, nonce) = crate::encrypt_with_key(&compressed, key)?;
     let mut out = Vec::with_capacity(5 + NONCE_LEN + ct.len());
     out.extend_from_slice(MAGIC);
@@ -176,6 +181,8 @@ pub struct Store {
     notice: Option<String>,
     /// The page was told this store is filling up.
     told_full: bool,
+    /// The last save didn't work.
+    save_failed: bool,
 }
 
 impl Store {
@@ -229,7 +236,7 @@ impl Store {
         if (pruned > 0 || !scrubbed) && conn.execute_batch("VACUUM;").is_ok() && !scrubbed {
             let _ = conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('free_pages_scrubbed', '1')", []);
         }
-        Ok((Store { conn, key, vault: vault.to_path_buf(), path, tmp: tmp_for(vault), generation, notice: None, told_full: false }, notice))
+        Ok((Store { conn, key, vault: vault.to_path_buf(), path, tmp: tmp_for(vault), generation, notice: None, told_full: false, save_failed: false }, notice))
     }
 
     #[cfg(test)]
@@ -241,7 +248,20 @@ impl Store {
 
     /// Writes the store to its file: sealed, then tmp, fsync, rename.
     pub fn save(&mut self) -> Result<(), String> {
-        self.save_capped(MAX_IMAGE, NEAR_FULL)
+        let saved = self.save_capped(MAX_IMAGE, NEAR_FULL);
+        self.save_failed = saved.is_err();
+        saved
+    }
+
+    /// Whether what is logged now will reach the file, for a caller that does
+    /// nothing it can't write down: after a save that failed (the store is
+    /// full, or the disk), the next one is tried here.
+    pub fn can_save(&mut self) -> Result<(), String> {
+        if self.save_failed {
+            self.save()
+        } else {
+            Ok(())
+        }
     }
 
     /// `save`, with the cap and the size the page is told about as arguments.
@@ -576,10 +596,14 @@ impl Store {
         Ok(())
     }
 
-    /// The servers each chat has now, by chat: for the chat list.
-    fn member_tags(&self) -> Result<HashMap<i64, Vec<ServerTag>>, String> {
-        let mut st = self.conn.prepare("SELECT chat_id, server_uuid, label FROM chat_servers WHERE removed = 0 ORDER BY chat_id, pos").map_err(db_err)?;
-        let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))).map_err(db_err)?;
+    /// The servers each chat has now, by chat: for the chat list. With `only`,
+    /// that chat's.
+    fn member_tags(&self, only: Option<i64>) -> Result<HashMap<i64, Vec<ServerTag>>, String> {
+        let mut st = self
+            .conn
+            .prepare("SELECT chat_id, server_uuid, label FROM chat_servers WHERE removed = 0 AND (?1 IS NULL OR chat_id = ?1) ORDER BY chat_id, pos")
+            .map_err(db_err)?;
+        let rows = st.query_map([only], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))).map_err(db_err)?;
         let mut out: HashMap<i64, Vec<ServerTag>> = HashMap::new();
         for row in rows {
             let (chat, uuid, label) = row.map_err(db_err)?;
@@ -589,43 +613,53 @@ impl Store {
     }
 
     pub fn chats(&self, filter: &ChatFilter, search: &str) -> Result<Vec<ChatSummary>, String> {
-        let names: std::collections::HashMap<i64, String> = self
-            .providers()?
-            .into_iter()
-            .map(|p| (p.id, p.name))
-            .collect();
-        let mut tags = self.member_tags()?;
-        let (clause, arg): (&str, Option<&str>) = match filter {
-            ChatFilter::All => ("1=1", None),
-            ChatFilter::Plain => ("c.server_uuid IS NULL AND NOT EXISTS (SELECT 1 FROM chat_servers m WHERE m.chat_id = c.id AND m.removed = 0)", None),
-            ChatFilter::Server { server_uuid } => (
+        let mut found = match filter {
+            ChatFilter::All => self.summaries("1=1", params![], None)?,
+            ChatFilter::Plain => {
+                self.summaries("c.server_uuid IS NULL AND NOT EXISTS (SELECT 1 FROM chat_servers m WHERE m.chat_id = c.id AND m.removed = 0)", params![], None)?
+            }
+            ChatFilter::Server { server_uuid } => self.summaries(
                 "(c.server_uuid = ?1 OR EXISTS (SELECT 1 FROM chat_servers m WHERE m.chat_id = c.id AND m.server_uuid = ?1 AND m.removed = 0))",
-                Some(server_uuid.as_str()),
-            ),
+                params![server_uuid],
+                None,
+            )?,
         };
+        let needle = search.trim().to_lowercase();
+        if !needle.is_empty() {
+            found.retain(|c| c.title.to_lowercase().contains(&needle));
+        }
+        Ok(found)
+    }
+
+    /// The chats `clause` picks, with `args` for it, the latest used first.
+    /// `only`: the one chat it is about, if it is about one.
+    fn summaries(&self, clause: &str, args: &[&dyn rusqlite::ToSql], only: Option<i64>) -> Result<Vec<ChatSummary>, String> {
+        let names: HashMap<i64, String> = self.providers()?.into_iter().map(|p| (p.id, p.name)).collect();
+        let mut tags = self.member_tags(only)?;
+        // Whether the last turn failed is asked for, not the turn: with its
+        // tool results it can be hundreds of KiB, for each chat in the list.
         let sql = format!(
             "SELECT c.id, c.title, c.server_uuid, c.server_label, c.settings, c.last_activity,
                     (SELECT COUNT(*) FROM turns t WHERE t.chat_id = c.id),
-                    (SELECT t.role || '|' || t.ui FROM turns t WHERE t.chat_id = c.id ORDER BY t.seq DESC LIMIT 1),
+                    (SELECT CASE WHEN t.role = 'user' THEN instr(t.ui, '\"failed\"') > 0 ELSE 0 END
+                       FROM turns t WHERE t.chat_id = c.id ORDER BY t.seq DESC LIMIT 1),
                     c.multi
              FROM chats c WHERE {clause} ORDER BY c.last_activity DESC, c.id DESC"
         );
         let mut st = self.conn.prepare(&sql).map_err(db_err)?;
-        type Row = (i64, String, Option<String>, Option<String>, String, i64, i64, Option<String>, bool);
-        let map = |r: &rusqlite::Row| -> rusqlite::Result<Row> {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get::<_, i64>(8)? != 0))
-        };
-        let rows: Vec<_> = match arg {
-            Some(a) => st.query_map([a], map).map_err(db_err)?.collect::<Result<_, _>>().map_err(db_err)?,
-            None => st.query_map([], map).map_err(db_err)?.collect::<Result<_, _>>().map_err(db_err)?,
-        };
-        let needle = search.trim().to_lowercase();
+        type Row = (i64, String, Option<String>, Option<String>, String, i64, i64, bool, bool);
+        let rows = st
+            .query_map(args, |r| -> rusqlite::Result<Row> {
+                let failed = r.get::<_, Option<i64>>(7)?.unwrap_or(0) != 0;
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, failed, r.get::<_, i64>(8)? != 0))
+            })
+            .map_err(db_err)?
+            .collect::<Result<Vec<Row>, _>>()
+            .map_err(db_err)?;
         Ok(rows
             .into_iter()
-            .filter(|r| needle.is_empty() || r.1.to_lowercase().contains(&needle))
-            .map(|(id, title, server_uuid, server_label, settings, last_activity, turns, last, multi)| {
+            .map(|(id, title, server_uuid, server_label, settings, last_activity, turns, failed, multi)| {
                 let settings: ChatSettings = serde_json::from_str(&settings).unwrap_or_default();
-                let failed = last.as_deref().is_some_and(|l| l.starts_with("user|") && l.contains("\"failed\""));
                 ChatSummary {
                     id,
                     title,
@@ -644,7 +678,7 @@ impl Store {
     }
 
     pub fn summary(&self, id: i64) -> Result<ChatSummary, String> {
-        self.chats(&ChatFilter::All, "")?.into_iter().find(|c| c.id == id).ok_or_else(|| "[AI] NO_CHAT: that chat no longer exists".to_string())
+        self.summaries("c.id = ?1", params![id], Some(id))?.pop().ok_or_else(|| "[AI] NO_CHAT: that chat no longer exists".to_string())
     }
 
     pub fn set_chat_settings(&mut self, id: i64, settings: &ChatSettings) -> Result<(), String> {
@@ -1612,6 +1646,45 @@ mod tests {
         assert!(s.chats(&ChatFilter::All, "zzz").unwrap().is_empty());
         s.delete_chat(c, false).unwrap();
         assert!(s.turns(c).unwrap().is_empty(), "turns go with their chat");
+        assert!(s.summary(c).unwrap_err().starts_with("[AI] NO_CHAT"));
+    }
+
+    #[test]
+    fn a_chat_reads_as_failed_by_its_last_message_alone() {
+        let mut s = Store::for_tests();
+        let c = s.create_chat("One", None, "sys", &Value::Null, &ChatSettings::default()).unwrap();
+        let other = s.create_chat("Two", None, "sys", &Value::Null, &ChatSettings::default()).unwrap();
+        let state = |s: &Store| s.summary(c).unwrap().state;
+        assert_eq!(state(&s), "ok", "no message yet");
+        // The word in what was typed is no failure.
+        let asked = s.append_turn(c, &Turn::user_text("x"), None, None, &json!({"text": "why does it say \"failed\"?"})).unwrap();
+        assert_eq!(state(&s), "ok");
+        s.set_turn_ui(c, asked, &json!({"text": "x", "failed": {"error": "no network", "partial": "", "stopped": false}})).unwrap();
+        assert_eq!(state(&s), "failed");
+        // One chat's summary is the list's entry for it.
+        let listed = s.chats(&ChatFilter::All, "").unwrap();
+        assert_eq!(listed.len(), 2);
+        for id in [c, other] {
+            let entry = listed.iter().find(|l| l.id == id).unwrap();
+            assert_eq!(serde_json::to_value(s.summary(id).unwrap()).unwrap(), serde_json::to_value(entry).unwrap());
+        }
+        let answer = Turn { role: Role::Assistant, ..Turn::user_text("done") };
+        s.append_turn(c, &answer, None, None, &json!({"text": "ok", "calls": [{"state": "failed"}]})).unwrap();
+        assert_eq!(state(&s), "ok", "answered since, though a call in it failed");
+    }
+
+    // Agents went on while nothing they did reached the file.
+    #[test]
+    fn a_store_that_cannot_be_saved_says_so_until_it_can() {
+        let mut s = Store::for_tests();
+        assert_eq!(s.can_save(), Ok(()), "nothing failed yet");
+        // A folder where the file is written first.
+        fs::create_dir_all(&s.tmp).unwrap();
+        assert!(s.save().is_err());
+        assert!(s.can_save().is_err(), "tried again, and still not");
+        fs::remove_dir(&s.tmp).unwrap();
+        assert_eq!(s.can_save(), Ok(()), "tried again, and saved");
+        assert!(s.path.exists());
     }
 
     #[test]
@@ -1988,22 +2061,22 @@ mod tests {
             s.append_turn(c, &Turn::user_text(&text), None, None, &json!({ "text": text })).unwrap();
             c
         };
-        let size = |s: &Store| s.conn.serialize(MAIN_DB).unwrap().len();
+        let size = |s: &mut Store| s.conn.serialize(MAIN_DB).unwrap().len();
         let c = big_chat(&mut s);
-        let full = size(&s);
+        let full = size(&mut s);
         // Freed pages stay in the image until it is rebuilt.
         s.conn.execute("DELETE FROM chats WHERE id = ?1", [c]).unwrap();
-        assert_eq!(size(&s), full);
+        assert_eq!(size(&mut s), full);
         s.save_capped(full / 2, usize::MAX).unwrap();
-        assert!(size(&s) < full / 2, "rebuilt, it fits");
+        assert!(size(&mut s) < full / 2, "rebuilt, it fits");
         big_chat(&mut s);
         let err = s.save_capped(full / 2, usize::MAX).unwrap_err();
         assert!(err.starts_with("[AI] STORE_TOO_LARGE") && err.contains("activity log"), "{err}");
 
         let c = big_chat(&mut s);
-        let before = size(&s);
+        let before = size(&mut s);
         s.delete_chat(c, false).unwrap();
-        assert!(size(&s) < before, "a deleted chat leaves the image");
+        assert!(size(&mut s) < before, "a deleted chat leaves the image");
 
         s.save_capped(usize::MAX, 1).unwrap();
         assert!(s.take_notice().is_some_and(|n| n.contains("activity log")));

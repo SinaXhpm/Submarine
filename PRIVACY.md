@@ -1,6 +1,6 @@
 # Privacy policy
 
-*Last updated: 10 December 2026.*
+*Last updated: 21 December 2026.*
 
 This policy covers the Submarine app (Windows, macOS, Linux, Android and iOS), the optional Submarine sync service that the app can use, and the website [submarine.sinaxhpm.com](https://submarine.sinaxhpm.com). It is also published, with translations, at [submarine.sinaxhpm.com/privacy/](https://submarine.sinaxhpm.com/privacy/).
 
@@ -23,6 +23,7 @@ Submarine is made by Sina Xhpm ([sinaxhpm.com](https://sinaxhpm.com)), who also 
 - **Passcode** (optional, off by default): if you set a passcode for the lock screen, this device keeps a check value made from it with Argon2id and the profile's key, the times you chose and the number of wrong tries. The passcode itself is never stored, and none of this is synced, exported or backed up.
 - **The AI assistant's data** (optional, see below): your AI providers and their API keys, your chats, the permission levels and always-run commands you set, and the assistant's activity log. They are kept in a file of their own beside the profile, encrypted with AES-256-GCM using a key made from the profile's key, so they open when the profile opens. This file is never synced, never part of a shared profile and never in an exported profile.
 - **Settings** such as the window position, the last-used profile name and the colour theme, and choices made for this device only (a remote desktop's speed and quality, whether it shares the clipboard, the folder or drive shared with an RDP server, and which servers always get a terminal with its own login) are stored in the app's own settings, not encrypted, and never synced.
+- **Files you open from a server** to edit them on this computer are temporary copies, not encrypted, deleted when their tab or the app closes, or at a later start of the app if that wasn't possible (after a crash, or because another program still had the file open). If a change you made couldn't be uploaded, the changed file is kept instead, in the folder `unsent-edits` in the app's data folder, also not encrypted, until you delete it. The app tells you when that happens and where the file is.
 - **The clipboard** is read only when you paste. What you paste goes to the server you paste it into: a terminal, or a remote desktop's tab. With *Share the clipboard* on (the default for RDP and VNC servers), text copied on the remote desktop is put on this device's clipboard. Nothing from the clipboard is ever sent to us.
 - **Remote Desktop Connection (Windows)** gets a server's saved password in a short-lived .rdp file. The password in it is encrypted with Windows DPAPI for your Windows user, and the file is deleted once it has been read. If you let the RDP app remember a login itself, Windows keeps it, not Submarine.
 - **The activity log** in the app lives in memory and goes away when the app closes. The AI assistant keeps a log of its own (see below).

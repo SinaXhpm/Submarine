@@ -70,12 +70,16 @@ base64 = "0.22"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tokio = { version = "1", features = ["full"] }
+# Several requests to a server side by side (mirror.rs, sftp_listing.rs), and an
+# in-memory ssh-agent for tests (agent_auth.rs). Already in the dependency tree
+# through russh, so this direct dep adds no new crate.
+futures = "0.3"
 # TCP-level keepalive on the SSH transport sockets (poor-network resilience),
 # and a server's network card (netcard.rs: SO_BINDTODEVICE, IP_BOUND_IF).
 # Already in the tree transitively via tokio, with "all" — a direct dep adds no
 # new crates.
 socket2 = { version = "0.6", features = ["all"] }
-rusqlite = { version = "0.40", features = ["bundled", "backup", "serialize", "functions"] }
+rusqlite = { version = "0.41", features = ["bundled", "backup", "serialize", "functions"] }
 argon2 = "0.6"
 aes-gcm = "0.11"
 # E2E profile sharing: X25519 sealed-box (ECIES) so a profile's data key can be
@@ -266,6 +270,9 @@ zbus = "5"
 # (local_term.rs, #442).
 # ---------------------------------------------------------------------------
 [target.'cfg(windows)'.dependencies]
+# The system's proxies (http_proxy.rs). Already in the tree through reqwest,
+# which reads them with it, too.
+windows-registry = "0.6"
 windows = { version = "0.62", features = [
     "Foundation",
     "Security_Credentials",
@@ -303,6 +310,8 @@ ironrdp-rdpdr-native = { path = "vendor/ironrdp-rdpdr-native" }
 # nothing new to download), with only the parts used here. NSData and NSError:
 # the Mac App Store build's folder bookmarks (folder_access.rs).
 [target.'cfg(target_os = "macos")'.dependencies]
+# The system's SOCKS proxy (http_proxy.rs). Already in the tree through reqwest.
+system-configuration = "0.7"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSError", "NSString", "NSURL"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSPasteboard"] }
@@ -332,6 +341,3 @@ app-store = []
 # Tests only: tokio's paused clock, for the VNC session's timed parts
 # (vnc_client tests). The same tokio, one feature more.
 tokio = { version = "1", features = ["full", "test-util"] }
-# Tests only: a one-connection listener for russh's in-memory ssh-agent server
-# (agent_auth tests). Already in the dependency tree through russh.
-futures = "0.3"

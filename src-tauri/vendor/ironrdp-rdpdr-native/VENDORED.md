@@ -28,6 +28,25 @@ The first two are for one thing: a folder as the root.
    ended there.
 7. `src/nix/backend.rs`, lock control: a request is answered `SUCCESS`, as FreeRDP does, without locking; it
    got no answer at all.
+8. `src/nix/backend.rs`, `create_drive`: a file opens for the access the server asks for. An existing one
+   (`FILE_OPEN`) used to open to read only, so nothing in it could be changed, and `FILE_OPEN_IF` always asked
+   for writing, so a file this user may only read didn't open. `FILE_SUPERSEDE` replaces what was in the file
+   (it was added to), `FILE_DELETE_ON_CLOSE` deletes (xrdp deletes that way), and a failure is told by its own
+   status (`NO_SUCH_FILE`, `OBJECT_NAME_COLLISION`, `ACCESS_DENIED` …), which programs go by; all of them were
+   `UNSUCCESSFUL`.
+9. `src/nix/backend.rs`, `query_directory`: any pattern works (`*.txt`, `a?`, and `<`, `>`, `"`, which Windows
+   puts in their place), not only one that ends in `*`; a file that goes while the folder is listed, or a name
+   that isn't UTF-8, no longer ends the listing; "Date modified" is the time of the last change (it was that of
+   the last read); all four forms of a listing are answered; a folder other than the root has `.` and `..`,
+   first; and the folder's handle isn't left open in programs the app starts.
+10. `src/nix/backend.rs`: a write writes all of it, a flush flushes (it was `NOT_SUPPORTED`; on a macOS network
+    volume, which refuses the kind std asks for, with a plain `fsync`), and a handle goes on under the new name
+    after a rename, so that deleting through it doesn't miss.
+11. `src/nix/backend.rs`, `still_there`: a rename or a delete through a handle, and a listing that goes on, only
+    go by the path the handle was opened by while that still leads to what the handle is open on. With the folders
+    on the way renamed since, it could lead through a link out of the shared folder.
+12. `src/windows/directory.rs`, `query_path`: a pattern may have `<`, `>` and `"` (see 9). They were refused, so
+    `dir *.txt` on the server found nothing.
 
 A folder can't be given a drive letter of its own instead (`subst`): Windows refuses to open such a letter
 with `OBJ_DONT_REPARSE` (`STATUS_REPARSE_POINT_ENCOUNTERED`), which this backend uses for every open.

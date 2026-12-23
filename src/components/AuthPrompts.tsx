@@ -2,6 +2,7 @@ import { useEffect, useState, type Dispatch, type MutableRefObject, type SetStat
 import { invoke } from "@tauri-apps/api/core";
 import { Check, X, ShieldAlert, KeyRound } from "lucide-react";
 import { useT, tx } from "../i18n";
+import { sentenceGap } from "../util/sentences";
 
 // The host-key and keyboard-interactive (2FA / password) prompts of a
 // connection, as an SSH tab and an RDP tab (issue #3, its SSH server) show
@@ -85,6 +86,13 @@ export function AuthPrompts({
             ) : (
               <p className="text-zinc-400 mt-2 mb-4 leading-relaxed">
                 {t("The authenticity of host '{host}' can't be established.", { host: fingerprintPrompt.host })}<br/>
+                {/* OpenSSH says so here too: with a key of another kind on file, this isn't quite a first visit. */}
+                {fingerprintPrompt.otherKindListed && (
+                  <span className="block my-2 text-amber-300 text-[12px]">
+                    {t("The known_hosts file on this device has only another kind of key for this host, and the server didn't show that one. It got new keys, or this is another server.")}{sentenceGap()}
+                    {t("Verify the new fingerprint out-of-band (call the admin, check the server console) before accepting.")}
+                  </span>
+                )}
                 {isCert
                   ? tx("{keyType} fingerprint is {fingerprint}.", { keyType: fingerprintPrompt.keyType, fingerprint: <span className="text-white font-bold break-all">{fingerprintPrompt.fingerprint}</span> })
                   : tx("{keyType} key fingerprint is {fingerprint}.", { keyType: fingerprintPrompt.keyType, fingerprint: <span className="text-white font-bold break-all">{fingerprintPrompt.fingerprint}</span> })}<br/>

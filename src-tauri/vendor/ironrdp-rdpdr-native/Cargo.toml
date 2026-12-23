@@ -1,5 +1,5 @@
 # A copy of IronRDP's crates/ironrdp-rdpdr-native at the commit Submarine pins
-# (62246b364a0282bab85087f658a81fe4207b6b31), with one change: see VENDORED.md.
+# (62246b364a0282bab85087f658a81fe4207b6b31), with changes: see VENDORED.md.
 # The workspace values it inherited are written out; its IronRDP dependencies
 # come from the same commit.
 

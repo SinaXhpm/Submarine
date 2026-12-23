@@ -31,6 +31,7 @@ import { useConfirm } from "../ui/confirm";
 import { ErrorBoundary } from "../ui/ErrorBoundary";
 import { parseObjectList } from "../util/serverJson";
 import { heldAsShown, heldChanged } from "../util/held";
+import { segments } from "../util/hiddenChars";
 import { tk, tn, tx, useT } from "../i18n";
 import NotConnected from "./NotConnected";
 import { useWaitToConnect } from "../hooks/useWaitToConnect";
@@ -389,10 +390,11 @@ const TERM_OUT_PX = 60;
 const TAB_DRAG_PX = 6;
 
 // A server's on-connect commands as they are typed: a line each, blank
-// lines left out, each sent with Enter.
+// lines left out, each sent with Enter. A carriage return alone is an Enter to
+// the terminal too, so it starts a line here as well.
 function onConnectText(commands: string): string {
   return commands
-    .split(/\r?\n/)
+    .split(/\r\n|\r|\n/)
     .map((l) => l.trimEnd())
     .filter((l) => l.trim().length > 0)
     .join('\n') + '\n';
@@ -2007,7 +2009,9 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
           // These commands were set or changed elsewhere (a co-member, an
           // imported file) and this device hasn't allowed them: ask, never type
           // them unasked. Cancel has the focus, so a stray Enter is a no.
-          const dialogParams = { server: session.serverName, commands: cmds.trimEnd() };
+          // Hidden characters show as escapes, such as ⟨U+001B⟩: what is
+          // allowed is what gets typed.
+          const dialogParams = { server: session.serverName, commands: segments(cmds.trimEnd()).map((s) => s.text).join("") };
           confirmRef.current({
             title: t("Run the on-connect commands?"),
             message: session.runOnConnectEvery
@@ -2118,17 +2122,23 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
     // good. We read from the ref so a password the user types into the
     // auth-retry input is picked up by later attempts inside this same effect
     // closure (the effect itself only runs once).
+    let gone = false;
     Promise.all([
       unlistenLog, unlistenPrompt, unlistenPromptDismiss, unlistenKbi, unlistenKbiDismiss,
       unlistenSftpOk, unlistenSftpFail, unlistenSftpDown, unlistenFwdOk, unlistenFwdFail, unlistenFwdDown,
       unlistenSuccess, unlistenFailed, unlistenDisconnected,
     ]).then(() =>
-      adopted
+      // The tab was closed first: its disconnect has been and gone, and
+      // nothing would end a connection made now.
+      gone
+        ? undefined
+        : adopted
         ? takeOver(adopted)
         : invoke("initiate_connection", { sessionId: session.id, serverId: session.serverId, customPassword: customPasswordRef.current || null, quickAuth: session.quickAuth || null, sessionRole: "primary", separateSessions: separateFwdRef.current, useSshAgent: readUseSshAgent(), sendKeepalives: readSendKeepalives(session.serverUuid) })
     ).catch(connectRefused);
 
     return () => {
+      gone = true;
       unlistenLog.then(f => f());
       unlistenPrompt.then(f => f());
       unlistenPromptDismiss.then(f => f());

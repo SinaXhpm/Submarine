@@ -91,6 +91,8 @@ export interface ConfirmOptions {
   okTwoStep?: boolean;
   /** What the armed button says, when "Press again to confirm" isn't it. */
   okAgainLabel?: string;
+  /** There is nothing to decide, only something to read: one button. */
+  justTell?: boolean;
 }
 
 type Resolver = (value: boolean) => void;
@@ -179,7 +181,7 @@ const sameConfirm = (a: ConfirmOptions, b: ConfirmOptions) =>
   a.title === b.title && a.message === b.message && a.okLabel === b.okLabel &&
   a.cancelLabel === b.cancelLabel && !!a.destructive === !!b.destructive &&
   a.revealableText === b.revealableText && !!a.okTwoStep === !!b.okTwoStep &&
-  a.okAgainLabel === b.okAgainLabel;
+  a.okAgainLabel === b.okAgainLabel && !!a.justTell === !!b.justTell;
 
 // A dialog comes up under the pointer of the click that asked for it, so the
 // second click of a double-click lands on the dialog: beside it, or on one of
@@ -553,11 +555,13 @@ export const ConfirmProvider = ({ children }: { children: React.ReactNode }) => 
               {confirmRevealed && state.opts.revealableText ? state.opts.revealableText : state.opts.message}
             </p>
             <div className="flex justify-end gap-2">
-              <button onClick={() => close(false)}
-                      data-default-focus={state.opts.safeDefault ? true : undefined}
-                      className="px-3 h-10 sm:h-8 rounded text-[12px] font-semibold bg-white/[0.04] border border-white/10 text-zinc-300 hover:bg-white/[0.08] hover:text-white">
-                {state.opts.cancelLabel || t("Cancel")}
-              </button>
+              {!state.opts.justTell && (
+                <button onClick={() => close(false)}
+                        data-default-focus={state.opts.safeDefault ? true : undefined}
+                        className="px-3 h-10 sm:h-8 rounded text-[12px] font-semibold bg-white/[0.04] border border-white/10 text-zinc-300 hover:bg-white/[0.08] hover:text-white">
+                  {state.opts.cancelLabel || t("Cancel")}
+                </button>
+              )}
               {/* Armed, it says so where it is read: the label changes, and
                   a live region tells it to a screen reader. */}
               <button onClick={() => close(true, true)} ref={confirmOkRef}

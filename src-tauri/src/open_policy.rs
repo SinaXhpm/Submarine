@@ -57,9 +57,10 @@ const PROGRAMS: &[&str] = &[
 const SCRIPTS: &[&str] = &[
     "bat", "cmd", "vbs", "vbe", "wsf", "wsh", "wsc", "hta", "reg", "inf", "sct", "scf", "url",
     // Text that Windows acts on when it's opened: a connection to a server of the file's choosing (.rdp),
-    // a command (.settingcontent-ms), a network location (.library-ms, .searchconnector-ms),
-    // a theme (.theme, as above), a troubleshooter (.diagcfg, .diagpkg).
-    "rdp", "settingcontent-ms", "library-ms", "searchconnector-ms", "theme", "diagcfg", "diagpkg",
+    // a command (.settingcontent-ms), a network location (.library-ms, .searchconnector-ms, and a saved
+    // search, .search-ms), a theme (.theme, as above), a troubleshooter (.diagcfg, .diagpkg), a sandbox
+    // that starts a command and can have this computer's folders in it (.wsb).
+    "rdp", "settingcontent-ms", "library-ms", "searchconnector-ms", "search-ms", "theme", "diagcfg", "diagpkg", "wsb",
 ];
 /// macOS: Terminal runs the command in a settings file or a `.tool`, and
 /// Finder's location files open what they name, a local program included.
@@ -268,7 +269,7 @@ mod tests {
     fn scripts_the_system_runs_open_in_an_editor_on_windows_only() {
         for name in [
             "run.bat", "run.CMD", "x.vbs", "x.wsf", "x.hta", "x.reg", "x.url", "build.pdf      .bat", "x.bat.", "x.rdp", "a.SettingContent-ms", "docs.library-ms", "x.searchConnector-ms", "x.wsc",
-            "dark.theme", "x.diagcfg", "x.diagpkg",
+            "dark.theme", "x.diagcfg", "x.diagpkg", "found.search-ms", "box.wsb",
         ] {
             let want = if cfg!(windows) { Opening::Editor } else { Opening::Default };
             assert_eq!(decide(name), want, "{name:?}");

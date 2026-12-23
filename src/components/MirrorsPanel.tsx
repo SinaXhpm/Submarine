@@ -58,6 +58,7 @@ interface DryRunReport {
   total_bytes: number;
   case_clashes: string[]; // names left alone, as in MirrorStatus.case_skipped
   left_there: string[];   // what stays on the server though the mirror would take it
+  unseen: string[];       // folders that wouldn't list, files that couldn't be compared
 }
 
 // Why a mirror leaves names that differ only in letter case alone.
@@ -65,6 +66,9 @@ const CASE_NOTE = tk("The folder on this device can't hold two names that differ
 
 // Why something on the server isn't copied here.
 const LEFT_THERE_NOTE = tk("These stay on the server: this device can't store the name, or a link here is in the way.");
+
+// Why a mirror doesn't touch what it couldn't look at.
+const UNSEEN_NOTE = tk("These couldn't be listed or compared, so the mirror leaves them alone.");
 
 interface MirrorsPanelProps {
   sessionId: string;
@@ -492,6 +496,7 @@ const MirrorsPanel = ({ sessionId, serverId = 0, configuredMirrors, disabled = f
 
           <LeftAlone note={CASE_NOTE} names={pending.report.case_clashes} />
           <LeftAlone note={LEFT_THERE_NOTE} names={pending.report.left_there} />
+          <LeftAlone note={UNSEEN_NOTE} names={pending.report.unseen} />
 
           <div className="text-[11px] text-zinc-300 bg-black/40 border border-white/5 rounded p-2 max-h-40 overflow-auto custom-scrollbar font-mono">
             {pending.report.entries.length === 0 ? (
