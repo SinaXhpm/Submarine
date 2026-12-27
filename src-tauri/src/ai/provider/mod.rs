@@ -55,7 +55,8 @@ pub struct Endpoint {
     /// The base URL, already checked (`net::normalize_base`), no trailing `/`.
     pub base: String,
     pub key: Option<Zeroizing<String>>,
-    /// OpenRouter only: let it route to providers that may keep or train on data.
+    /// OpenRouter and TrustedRouter only: let it route to providers that may
+    /// keep or train on data.
     pub allow_data_collection: bool,
 }
 

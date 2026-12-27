@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "snake_case")]
 pub enum Profile {
     OpenRouter,
+    TrustedRouter,
     DeepSeek,
     Groq,
     Gemini,
@@ -37,8 +38,9 @@ pub enum Effort {
 }
 
 impl Profile {
-    pub const ALL: [Profile; 8] = [
+    pub const ALL: [Profile; 9] = [
         Profile::OpenRouter,
+        Profile::TrustedRouter,
         Profile::DeepSeek,
         Profile::Groq,
         Profile::Gemini,
@@ -51,6 +53,7 @@ impl Profile {
     pub fn as_str(&self) -> &'static str {
         match self {
             Profile::OpenRouter => "open_router",
+            Profile::TrustedRouter => "trusted_router",
             Profile::DeepSeek => "deep_seek",
             Profile::Groq => "groq",
             Profile::Gemini => "gemini",
@@ -84,6 +87,13 @@ impl Profile {
         !matches!(self, Profile::Ollama)
     }
 
+    /// Passes requests on to other providers, and takes `provider:
+    /// {data_collection: "deny"}` to keep away from those that may keep or
+    /// train on what they get.
+    pub fn takes_data_rule(&self) -> bool {
+        matches!(self, Profile::OpenRouter | Profile::TrustedRouter)
+    }
+
     /// Fields of an assistant message, besides `role`, `content` and
     /// `tool_calls`, that go back with it on the next request. A missing one is
     /// a 400 on DeepSeek (thinking mode with tools) and on Gemini 3 (the thought
@@ -92,7 +102,7 @@ impl Profile {
     /// the server sent stays in the stored copy and isn't sent.
     pub fn echo_fields(&self) -> &'static [&'static str] {
         match self {
-            Profile::OpenRouter => &["reasoning", "reasoning_details"],
+            Profile::OpenRouter | Profile::TrustedRouter => &["reasoning", "reasoning_details"],
             Profile::DeepSeek => &["reasoning_content"],
             Profile::Groq => &["reasoning"],
             Profile::Gemini => &["extra_content"],
@@ -106,7 +116,7 @@ impl Profile {
         match self {
             Profile::OpenRouter => Effort::OpenRouter,
             Profile::DeepSeek => Effort::DeepSeekToggle,
-            Profile::Groq | Profile::Gemini | Profile::Ollama | Profile::LmStudio => Effort::ReasoningEffort,
+            Profile::TrustedRouter | Profile::Groq | Profile::Gemini | Profile::Ollama | Profile::LmStudio => Effort::ReasoningEffort,
             Profile::OpenAiChat | Profile::Custom => Effort::None,
         }
     }
@@ -158,6 +168,7 @@ mod tests {
         assert!(Profile::Gemini.echo_fields().contains(&"extra_content"));
         assert!(!Profile::Ollama.sends_tool_choice());
         assert!(!Profile::OpenRouter.sends_stream_options());
+        assert!(Profile::TrustedRouter.sends_stream_options());
         assert_eq!(Profile::Ollama.default_context(), 4096);
     }
 }

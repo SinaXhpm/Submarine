@@ -1,4 +1,4 @@
-//! Servers that speak OpenAI's Chat Completions: OpenRouter,
+//! Servers that speak OpenAI's Chat Completions: OpenRouter, TrustedRouter,
 //! DeepSeek, Groq, Gemini's OpenAI endpoint, Ollama, LM Studio, and any other
 //! address. They differ in the details a profile records (`profile.rs`).
 //!
@@ -78,16 +78,21 @@ pub fn build(ep: &Endpoint, req: &Request) -> Result<HttpRequest, String> {
             }
         }
     }
-    if p == Profile::OpenRouter && !ep.allow_data_collection {
-        // OpenRouter routes to many upstream providers, and some may keep or
-        // train on what they get; this asks it to use only those that don't.
+    if p.takes_data_rule() && !ep.allow_data_collection {
+        // A router has many upstream providers, and some may keep or train on
+        // what they get; this asks it to use only those that don't.
         body.insert("provider".into(), json!({"data_collection": "deny"}));
     }
-    let mut headers = Vec::new();
+    let mut headers = app_header(p);
     if let Some(key) = ep.key.as_ref().filter(|k| !k.is_empty()) {
         headers.push(("authorization", secret_header(&format!("Bearer {}", key.as_str()))?));
     }
     Ok(HttpRequest { url: format!("{}/chat/completions", ep.base), headers, body: Value::Object(body) })
+}
+
+/// TrustedRouter lists requests by the app they come from.
+fn app_header(p: Profile) -> Vec<(&'static str, reqwest::header::HeaderValue)> {
+    if p == Profile::TrustedRouter { vec![("x-title", plain_header("Submarine"))] } else { vec![] }
 }
 
 /// An entry of the history as it goes out. Assistant messages keep `role`,
@@ -428,15 +433,24 @@ pub fn model_info(m: &Value) -> Option<ModelInfo> {
 }
 
 pub fn models_url(ep: &Endpoint) -> String {
-    if ep.profile == Profile::OpenRouter {
-        format!("{}/models?supported_parameters=tools", ep.base)
-    } else {
-        format!("{}/models", ep.base)
+    match ep.profile {
+        Profile::OpenRouter => format!("{}/models?supported_parameters=tools", ep.base),
+        Profile::TrustedRouter => format!("{}/models?output_modalities=text", ep.base),
+        _ => format!("{}/models", ep.base),
     }
 }
 
+/// Whether the list's entry is for the picker. OpenRouter leaves out models
+/// that don't take tools when asked to; TrustedRouter lists them all, each
+/// with what it takes.
+pub fn offered(p: Profile, m: &Value) -> bool {
+    p != Profile::TrustedRouter
+        || m["supported_parameters"].as_array().is_some_and(|a| a.iter().any(|v| v == "tools"))
+}
+
 pub fn models_headers(ep: &Endpoint) -> Result<Vec<(&'static str, reqwest::header::HeaderValue)>, String> {
-    let mut h = vec![("accept", plain_header("application/json"))];
+    let mut h = app_header(ep.profile);
+    h.push(("accept", plain_header("application/json")));
     if let Some(key) = ep.key.as_ref().filter(|k| !k.is_empty()) {
         h.push(("authorization", secret_header(&format!("Bearer {}", key.as_str()))?));
     }
@@ -485,6 +499,46 @@ mod tests {
         let s2 = st(Some("none"));
         let r2 = Request { system: "s", tools: None, history: vec![], settings: &s2, caps: None, dropped: &dropped };
         assert_eq!(build(&ep(Profile::DeepSeek), &r2).unwrap().body["thinking"], json!({"type": "disabled"}));
+    }
+
+    #[test]
+    fn trustedrouter_takes_the_data_rule_and_the_apps_name() {
+        let dropped = HashSet::new();
+        let s = st(Some("high"));
+        let req = Request { system: "sys", tools: None, history: vec![], settings: &s, caps: None, dropped: &dropped };
+        let title = |h: &[(&'static str, reqwest::header::HeaderValue)]| h.iter().find(|(k, _)| *k == "x-title").map(|(_, v)| v.clone());
+        let mut e = ep(Profile::TrustedRouter);
+        let r = build(&e, &req).unwrap();
+        assert_eq!(r.body["reasoning_effort"], "high");
+        assert_eq!(r.body["stream_options"], json!({"include_usage": true}));
+        assert_eq!(r.body["provider"], json!({"data_collection": "deny"}));
+        assert_eq!(title(&r.headers).unwrap(), "Submarine");
+        assert_eq!(title(&models_headers(&e).unwrap()).unwrap(), "Submarine");
+        e.allow_data_collection = true;
+        assert!(build(&e, &req).unwrap().body.get("provider").is_none());
+        // Its own header: no other provider gets it.
+        for p in Profile::ALL.into_iter().filter(|p| *p != Profile::TrustedRouter) {
+            assert!(title(&build(&ep(p), &req).unwrap().headers).is_none(), "{p:?}");
+            assert!(title(&models_headers(&ep(p)).unwrap()).is_none(), "{p:?}");
+        }
+    }
+
+    #[test]
+    fn trustedrouters_list_keeps_the_models_that_take_tools() {
+        assert_eq!(models_url(&ep(Profile::TrustedRouter)), "https://x.example/v1/models?output_modalities=text");
+        let list = json!([
+            {"id": "anthropic/claude-sonnet-5.5", "name": "Claude Sonnet 5.5", "context_length": 1000000,
+             "top_provider": {"max_completion_tokens": 128000}, "supported_parameters": ["tools", "tool_choice", "max_tokens"]},
+            {"id": "example/no-tools", "name": "No tools", "context_length": 8192, "supported_parameters": ["max_tokens"]},
+            {"id": "example/nothing-listed", "name": "Nothing listed"},
+        ]);
+        let ids = |p: Profile| -> Vec<String> {
+            list.as_array().unwrap().iter().filter(|m| offered(p, m)).filter_map(model_info).map(|m| m.id).collect()
+        };
+        assert_eq!(ids(Profile::TrustedRouter), ["anthropic/claude-sonnet-5.5"]);
+        assert_eq!(ids(Profile::Custom).len(), 3);
+        let m = model_info(&list[0]).unwrap();
+        assert_eq!((m.context, m.max_output), (Some(1_000_000), Some(128_000)));
     }
 
     #[test]

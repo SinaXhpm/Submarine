@@ -6,7 +6,7 @@ import { invoke, Channel } from "@tauri-apps/api/core";
 import { segments } from "./hiddenChars";
 
 export type Kind = "anthropic" | "openai" | "compat";
-export type Profile = "open_router" | "deep_seek" | "groq" | "gemini" | "ollama" | "lm_studio" | "open_ai_chat" | "custom";
+export type Profile = "open_router" | "trusted_router" | "deep_seek" | "groq" | "gemini" | "ollama" | "lm_studio" | "open_ai_chat" | "custom";
 
 /** How a provider's traffic leaves this device. */
 export type Route =
@@ -342,6 +342,7 @@ export const PRESETS: Preset[] = [
   { label: "Anthropic", kind: "anthropic", profile: null, base: "https://api.anthropic.com", model: "claude-opus-5-5" },
   { label: "OpenAI", kind: "openai", profile: null, base: "https://api.openai.com/v1", model: "" },
   { label: "OpenRouter", kind: "compat", profile: "open_router", base: "https://openrouter.ai/api/v1", model: "" },
+  { label: "TrustedRouter", kind: "compat", profile: "trusted_router", base: "https://api.trustedrouter.com/v1", model: "" },
   { label: "DeepSeek", kind: "compat", profile: "deep_seek", base: "https://api.deepseek.com", model: "deepseek-v4-pro" },
   { label: "Groq", kind: "compat", profile: "groq", base: "https://api.groq.com/openai/v1", model: "" },
   { label: "Gemini", kind: "compat", profile: "gemini", base: "https://generativelanguage.googleapis.com/v1beta/openai", model: "" },
@@ -399,8 +400,14 @@ export const consentNote = (p: ProviderView): string | null => {
       ? "OpenRouter passes requests on to other providers, and this provider is set to allow ones that may keep or train on data."
       : "OpenRouter passes requests on to other providers. Submarine asks it to use only providers that don't keep or train on data; this can be changed in the provider's settings.";
   }
-  // Only the OpenRouter preset asks it to keep away from such providers.
+  if (p.profile === "trusted_router") {
+    return p.allow_data_collection
+      ? "TrustedRouter passes requests on to other providers, and this provider is set to allow ones that may keep or train on data."
+      : "TrustedRouter passes requests on to other providers. Submarine asks it to use only providers that don't keep or train on data; this can be changed in the provider's settings.";
+  }
+  // Only a router's own preset asks it to keep away from such providers.
   if (at("openrouter.ai")) return "OpenRouter passes requests on to other providers, and some may keep or train on data. Add it with the OpenRouter preset to have Submarine ask for providers that don't.";
+  if (at("trustedrouter.com")) return "TrustedRouter passes requests on to other providers, and some may keep or train on data. Add it with the TrustedRouter preset to have Submarine ask for providers that don't.";
   return null;
 };
 

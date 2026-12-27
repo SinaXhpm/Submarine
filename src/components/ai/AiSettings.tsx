@@ -13,7 +13,7 @@ import {
 
 const KIND_LABEL: Record<Kind, string> = { anthropic: "Anthropic", openai: "OpenAI", compat: "OpenAI-compatible" };
 const PROFILE_LABEL: Record<Profile, string> = {
-  open_router: "OpenRouter", deep_seek: "DeepSeek", groq: "Groq", gemini: "Gemini", ollama: "Ollama",
+  open_router: "OpenRouter", trusted_router: "TrustedRouter", deep_seek: "DeepSeek", groq: "Groq", gemini: "Gemini", ollama: "Ollama",
   lm_studio: "LM Studio", open_ai_chat: "OpenAI (Chat Completions)", custom: "Other",
 };
 
@@ -24,7 +24,7 @@ export const effortChoices = (kind: Kind, profile: Profile | null): string[] => 
   if (kind === "openai") return ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
   switch (profile) {
     case "deep_seek": return ["none", "high"];
-    case "open_router": case "groq": case "gemini": case "ollama": case "lm_studio": return ["low", "medium", "high"];
+    case "open_router": case "trusted_router": case "groq": case "gemini": case "ollama": case "lm_studio": return ["low", "medium", "high"];
     default: return [];
   }
 };
@@ -481,7 +481,7 @@ const ProviderEditor = ({ input, view, servers, onCancel, onSaved, onDelete }: E
         </div>
       )}
 
-      {f.kind === "compat" && f.profile === "open_router" && (
+      {f.kind === "compat" && (f.profile === "open_router" || f.profile === "trusted_router") && (
         <div className="flex items-center justify-between gap-3">
           <span className="text-[12px] text-zinc-300">Allow upstream providers that may store or train on data</span>
           <Switch on={f.allow_data_collection} label="Allow providers that may store or train on data" onChange={(v) => set({ allow_data_collection: v })} />

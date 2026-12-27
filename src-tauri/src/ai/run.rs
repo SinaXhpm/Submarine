@@ -321,7 +321,7 @@ pub async fn list_models(app: &tauri::AppHandle, db: &crate::DbState, row: Provi
         }
         Kind::Compat => {
             let page = get_json(&client, &provider::compat::models_url(&ep), &provider::compat::models_headers(&ep)?).await?;
-            out.extend(page["data"].as_array().into_iter().flatten().filter_map(provider::compat::model_info));
+            out.extend(page["data"].as_array().into_iter().flatten().filter(|m| provider::compat::offered(ep.profile, m)).filter_map(provider::compat::model_info));
         }
     }
     out.sort_by(|a, b| a.id.cmp(&b.id));
