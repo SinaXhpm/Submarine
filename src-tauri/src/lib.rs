@@ -72,6 +72,7 @@ mod folder_access;
 mod ai;
 mod gateway;
 mod termius;
+mod client_sites;
 #[cfg(target_os = "android")]
 mod android_bridge;
 #[cfg(test)]
@@ -30673,6 +30674,11 @@ async fn parse_ssh_config(path: Option<String>) -> Result<Vec<ImportedHost>, Str
 ///     line under `[Bookmarks]`, `[Bookmarks_1]`, … sections (see
 ///     `parse_mobaxterm_sessions`). SSH sessions only.
 ///
+///   • WinSCP's sites: its `WinSCP.ini`, or a `.reg` export of its registry
+///     key (client_sites.rs). SFTP, SCP and FTP sites.
+///
+///   • MTPuTTY's `mtputty.xml` (client_sites.rs). SSH and telnet servers.
+///
 ///   • A CSV with a header row: Termius's import template (Groups, Label,
 ///     Tags, Hostname/IP, Protocol, Port, Username, Password) and the like
 ///     (termius/csv.rs). SSH and telnet hosts.
@@ -30692,6 +30698,17 @@ fn parse_client_import(text: String) -> Result<Vec<ImportedHost>, String> {
     //    array does, so it used to fail as broken JSON (#25).
     if trimmed.lines().any(|l| l.trim_start().starts_with("[Bookmarks")) {
         return parse_mobaxterm_sessions(trimmed);
+    }
+
+    // ── WinSCP.ini, or WinSCP's registry key. Before JSON as well: it starts
+    //    with a section header too.
+    if client_sites::is_winscp(trimmed) {
+        return client_sites::parse_winscp(trimmed);
+    }
+
+    // ── MTPuTTY's list (mtputty.xml).
+    if client_sites::is_mtputty(trimmed) {
+        return client_sites::parse_mtputty(trimmed, &client_sites::putty_sessions());
     }
 
     // ── FileZilla's site list (sitemanager.xml, or File → Export).
@@ -30767,7 +30784,7 @@ fn parse_client_import(text: String) -> Result<Vec<ImportedHost>, String> {
         return hosts;
     }
 
-    Err("Unrecognised format — paste a JSON array, a PuTTY .reg export, a MobaXterm .mxtsessions block, FileZilla's site list, or a CSV such as Termius's.".into())
+    Err("Unrecognised format — paste a JSON array, a PuTTY .reg export, a MobaXterm .mxtsessions block, FileZilla's site list, WinSCP.ini, mtputty.xml, or a CSV such as Termius's.".into())
 }
 
 /// Termius's hosts on this computer, read from Termius's own data
@@ -33551,6 +33568,7 @@ pub fn run() {
             parse_ssh_config,
             parse_client_import,
             read_filezilla_sites,
+            client_sites::read_winscp_sites, client_sites::read_mtputty_servers,
             read_termius_hosts,
             sftp_list_dir, sftp_create_dir, sftp_remove_file, sftp_remove_dir,
             sftp_rename, sftp_set_permissions, sftp_set_owner, sftp_stat,
