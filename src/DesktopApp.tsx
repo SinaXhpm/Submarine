@@ -32,8 +32,7 @@ import { SHOW_RECENT_KEY, forgetAllRecent, readPinned, readRecent, readShowRecen
 import { setFolderLooksProfile } from "./util/commandFolderLooks";
 import { SHOW_THIS_PC_KEY, listLocalShells, localShellLabel, readShowThisPc, type LocalShell } from "./util/localShells";
 import { useIsNarrow } from "./hooks/useViewport";
-import { appLocked, closeAskedWhileLocked, useAppLocked } from "./util/appLock";
-import { serversCalled } from "./util/openRequest";
+import { appLocked, closeAskedWhileLocked } from "./util/appLock";
 import { IS_IOS, IS_MOBILE } from "./util/platform";
 import { FONT_FAMILY_KEY, FONT_SIZE_KEY, FONT_SIZE_REQUEST, readFontFamily, readFontSize, requestedFontSize } from "./util/terminalFont";
 import { UI_FONT_FAMILY_KEY, applyFonts, readUiFontFamily } from "./util/uiFont";
@@ -77,6 +76,8 @@ import { normalizeMirror, normalizeTunnel, parseObjectList } from "./util/server
 import { tk, tn, tx, useT } from "./i18n";
 import { joinSentences } from "./util/sentences";
 import { heldAsShown, heldChanged, isMove, movedOnTheWay, shareGoneFrom, type ShareGone } from "./util/held";
+import { useAppLocked } from "./util/appLock";
+import { serversCalled } from "./util/openRequest";
 import { sameServerFields } from "./util/serverRow";
 import { useWindowNote } from "./components/WindowNote";
 import {
