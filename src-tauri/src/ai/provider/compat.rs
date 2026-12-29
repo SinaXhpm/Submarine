@@ -26,9 +26,9 @@ pub const DROPPABLE: &[(&str, &str)] = &[
     ("tool_choice", "tool_choice"),
     ("max_completion_tokens", "max_tokens"),
     ("max_tokens", "max_tokens"),
-    // Never `provider`: it carries OpenRouter's `data_collection: "deny"`, and
-    // its errors say "Provider returned error". Dropping it on such an error
-    // would quietly send the chat to providers that may keep it.
+    // Never `provider`: it carries a router's data rule (`Profile::data_rule`),
+    // and OpenRouter's errors say "Provider returned error". Dropping it on such
+    // an error would quietly send the chat to providers that may keep it.
 ];
 
 pub fn build(ep: &Endpoint, req: &Request) -> Result<HttpRequest, String> {
@@ -78,16 +78,30 @@ pub fn build(ep: &Endpoint, req: &Request) -> Result<HttpRequest, String> {
             }
         }
     }
-    if p.takes_data_rule() && !ep.allow_data_collection {
+    if let (Some(rule), false) = (p.data_rule(), ep.allow_data_collection) {
         // A router has many upstream providers, and some may keep or train on
-        // what they get; this asks it to use only those that don't.
-        body.insert("provider".into(), json!({"data_collection": "deny"}));
+        // what they get; this has it use only those that don't.
+        body.insert("provider".into(), rule);
     }
     let mut headers = app_header(p);
     if let Some(key) = ep.key.as_ref().filter(|k| !k.is_empty()) {
         headers.push(("authorization", secret_header(&format!("Bearer {}", key.as_str()))?));
     }
     Ok(HttpRequest { url: format!("{}/chat/completions", ep.base), headers, body: Value::Object(body) })
+}
+
+/// TrustedRouter's refusal of a model that no provider serves under the data
+/// rule names only "provider filters", which the user never set. Said here in
+/// the words of the switch that causes it. `sent` is the refused request.
+pub fn explain_data_rule(sent: Option<&Value>, mut e: ProviderError) -> ProviderError {
+    let ruled = sent.is_some_and(|b| b["provider"]["min_privacy"].is_string());
+    if ruled && e.status == Some(400) && e.message.contains("match the requested provider filters") {
+        e.message = format!(
+            "no provider with zero data retention serves this model, so the chat wasn't passed on. Pick another model, or allow providers that may store or train on data in the provider's settings. TrustedRouter's answer: {}",
+            e.message
+        );
+    }
+    e
 }
 
 /// TrustedRouter lists requests by the app they come from.
@@ -511,7 +525,8 @@ mod tests {
         let r = build(&e, &req).unwrap();
         assert_eq!(r.body["reasoning_effort"], "high");
         assert_eq!(r.body["stream_options"], json!({"include_usage": true}));
-        assert_eq!(r.body["provider"], json!({"data_collection": "deny"}));
+        // The floor, not the preference: OpenRouter's rule doesn't bind here.
+        assert_eq!(r.body["provider"], json!({"min_privacy": "zdr"}));
         assert_eq!(title(&r.headers).unwrap(), "Submarine");
         assert_eq!(title(&models_headers(&e).unwrap()).unwrap(), "Submarine");
         e.allow_data_collection = true;
@@ -521,6 +536,30 @@ mod tests {
             assert!(title(&build(&ep(p), &req).unwrap().headers).is_none(), "{p:?}");
             assert!(title(&models_headers(&ep(p)).unwrap()).is_none(), "{p:?}");
         }
+    }
+
+    #[test]
+    fn a_model_the_data_rule_leaves_without_a_provider_says_so() {
+        let dropped = HashSet::new();
+        let s = st(None);
+        let req = Request { system: "s", tools: None, history: vec![], settings: &s, caps: None, dropped: &dropped };
+        let refused = || super::super::parse_error(400, r#"{"error":{"message":"No route candidates match the requested provider filters","type":"model_not_supported"}}"#, None, None);
+        let mut e = ep(Profile::TrustedRouter);
+        let body = build(&e, &req).unwrap().body;
+        let told = explain_data_rule(Some(&body), refused());
+        let shown = told.to_user();
+        assert!(shown.contains("zero data retention") && shown.contains("in the provider's settings"), "{shown}");
+        assert!(shown.ends_with("No route candidates match the requested provider filters"), "cut short: {shown}");
+        // Final: nothing is left out of the request, and it isn't sent again.
+        assert_eq!(told.droppable_field(DROPPABLE), None);
+        assert!(!told.retryable());
+        // Another refusal stays as it came, and so does this one without the rule.
+        let other = || super::super::parse_error(400, r#"{"error":{"message":"Unknown model"}}"#, None, None);
+        assert_eq!(explain_data_rule(Some(&body), other()).message, "Unknown model");
+        e.allow_data_collection = true;
+        let open = build(&e, &req).unwrap().body;
+        assert_eq!(explain_data_rule(Some(&open), refused()).message, refused().message);
+        assert_eq!(explain_data_rule(None, refused()).message, refused().message);
     }
 
     #[test]

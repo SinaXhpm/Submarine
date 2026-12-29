@@ -403,11 +403,11 @@ export const consentNote = (p: ProviderView): string | null => {
   if (p.profile === "trusted_router") {
     return p.allow_data_collection
       ? "TrustedRouter passes requests on to other providers, and this provider is set to allow ones that may keep or train on data."
-      : "TrustedRouter passes requests on to other providers. Submarine asks it to use only providers that don't keep or train on data; this can be changed in the provider's settings.";
+      : "TrustedRouter passes requests on to other providers. Submarine allows only ones with zero data retention, which don't keep or train on data; a model without one gives an error instead. This can be changed in the provider's settings.";
   }
   // Only a router's own preset asks it to keep away from such providers.
   if (at("openrouter.ai")) return "OpenRouter passes requests on to other providers, and some may keep or train on data. Add it with the OpenRouter preset to have Submarine ask for providers that don't.";
-  if (at("trustedrouter.com")) return "TrustedRouter passes requests on to other providers, and some may keep or train on data. Add it with the TrustedRouter preset to have Submarine ask for providers that don't.";
+  if (at("trustedrouter.com")) return "TrustedRouter passes requests on to other providers, and some may keep or train on data. Add it with the TrustedRouter preset to have Submarine allow only providers that don't.";
   return null;
 };
 

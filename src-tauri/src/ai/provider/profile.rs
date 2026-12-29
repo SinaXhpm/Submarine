@@ -7,6 +7,7 @@
 //! still Ollama).
 
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -87,11 +88,16 @@ impl Profile {
         !matches!(self, Profile::Ollama)
     }
 
-    /// Passes requests on to other providers, and takes `provider:
-    /// {data_collection: "deny"}` to keep away from those that may keep or
-    /// train on what they get.
-    pub fn takes_data_rule(&self) -> bool {
-        matches!(self, Profile::OpenRouter | Profile::TrustedRouter)
+    /// A router passes requests on to other providers. This is what its
+    /// `provider` field takes to keep away from those that may keep or train
+    /// on what they get. On TrustedRouter `data_collection: "deny"` is only a
+    /// preference; `min_privacy` refuses a model it can't serve that way.
+    pub fn data_rule(&self) -> Option<Value> {
+        match self {
+            Profile::OpenRouter => Some(json!({"data_collection": "deny"})),
+            Profile::TrustedRouter => Some(json!({"min_privacy": "zdr"})),
+            _ => None,
+        }
     }
 
     /// Fields of an assistant message, besides `role`, `content` and

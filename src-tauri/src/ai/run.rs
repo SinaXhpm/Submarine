@@ -240,11 +240,12 @@ async fn send(client: &reqwest::Client, method: reqwest::Method, url: &str, head
         let e = ProviderError { status: Some(status.as_u16()), kind: "redirect".into(), message: format!("the provider answered with a redirect to {to}, which isn't followed; check the address"), request_id, retry_after: None };
         return Err(e.without_key(headers));
     }
-    let body = read_capped(resp, MAX_ERROR_BODY).await.unwrap_or_default();
+    let answer = read_capped(resp, MAX_ERROR_BODY).await.unwrap_or_default();
     // The key goes from the whole body first: `parse_error` cuts a body of no
     // shape it knows to its start, which could keep the start of a key.
-    let body = provider::hide_keys(&String::from_utf8_lossy(&body), headers);
-    Err(provider::parse_error(status.as_u16(), &body, request_id, retry_after).without_key(headers))
+    let answer = provider::hide_keys(&String::from_utf8_lossy(&answer), headers);
+    let e = provider::parse_error(status.as_u16(), &answer, request_id, retry_after).without_key(headers);
+    Err(provider::compat::explain_data_rule(body, e))
 }
 
 /// What the user is told when a provider doesn't start its answer in time.
