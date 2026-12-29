@@ -103,7 +103,11 @@ type ImportedSnippet = { name: string; script: string };
 const importKind = (h: ImportedHost) =>
   h.protocol === "telnet" ? "Telnet" : h.protocol === "ftp" ? "FTP" : h.protocol ? "FTPS" : "SSH";
 
-type ImportSource = "ssh" | "filezilla" | "termius" | "paste";
+type ImportSource = "ssh" | "filezilla" | "winscp" | "mtputty" | "termius" | "paste";
+// The sources that are read whole from another program's files on this computer.
+const IMPORT_READS: Partial<Record<ImportSource, string>> = {
+  ssh: "parse_ssh_config", filezilla: "read_filezilla_sites", winscp: "read_winscp_sites", mtputty: "read_mtputty_servers",
+};
 
 // What `import_ssh_key_file` hands back after putting a key file in the vault.
 type ImportedSshKey = {
@@ -311,12 +315,8 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
     setImportSelected(new Set());
     if (next === "termius") {
       await loadImport(readTermius);
-    } else if (next === "ssh" || next === "filezilla") {
-      await loadImport(async () => ({
-        hosts: next === "ssh"
-          ? await invoke<ImportedHost[]>("parse_ssh_config", { path: null })
-          : await invoke<ImportedHost[]>("read_filezilla_sites"),
-      }));
+    } else if (IMPORT_READS[next]) {
+      await loadImport(async () => ({ hosts: await invoke<ImportedHost[]>(IMPORT_READS[next]!, next === "ssh" ? { path: null } : undefined) }));
     } else {
       // The paste tab reads nothing until asked: a read still going is dropped.
       importRead.current++;
@@ -1823,8 +1823,11 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
             {/* Source selector — the ways to feed hosts in:
                     ssh       → parse the local OpenSSH config (desktop only)
                     filezilla → FileZilla's site list on this computer
+                    winscp    → WinSCP's sites on this computer (Windows)
+                    mtputty   → MTPuTTY's servers on this computer (Windows)
                     termius   → Termius's own data on this computer
                     paste     → drop text from PuTTY, MobaXterm, FileZilla,
+                                WinSCP, MTPuTTY,
                                 a Termius CSV or a JSON export; Rust
                                 auto-detects the format so the user doesn't
                                 need to say which client it came from.
@@ -1852,6 +1855,33 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                   }`}
                 >
                   {t("From FileZilla")}
+                </button>
+              )}
+              {/* Both are Windows programs; their files can be pasted anywhere. */}
+              {IS_WINDOWS && (
+                <button
+                  onClick={() => switchImportSource("winscp")}
+                  disabled={importBusy}
+                  className={`h-7 px-3 rounded-lg text-[11.5px] font-semibold whitespace-nowrap transition-all ${
+                    importSource === "winscp"
+                      ? "bg-primary/10 text-primary border border-primary/30"
+                      : "text-zinc-400 border border-white/5 hover:text-white hover:bg-white/[0.04]"
+                  }`}
+                >
+                  {t("From WinSCP")}
+                </button>
+              )}
+              {IS_WINDOWS && (
+                <button
+                  onClick={() => switchImportSource("mtputty")}
+                  disabled={importBusy}
+                  className={`h-7 px-3 rounded-lg text-[11.5px] font-semibold whitespace-nowrap transition-all ${
+                    importSource === "mtputty"
+                      ? "bg-primary/10 text-primary border border-primary/30"
+                      : "text-zinc-400 border border-white/5 hover:text-white hover:bg-white/[0.04]"
+                  }`}
+                >
+                  {t("From MTPuTTY")}
                 </button>
               )}
               {!IS_MOBILE && (
@@ -1899,6 +1929,12 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                         filezilla: <b className="text-zinc-300">FileZilla</b>,
                         file: <code className="text-zinc-300">sitemanager.xml</code>,
                       })}</li>
+                      {[["WinSCP", "WinSCP.ini"], ["MTPuTTY", "mtputty.xml"]].map(([program, file]) => (
+                        <li key={program}>{tx("{program} — open its {file}, paste its contents.", {
+                          program: <b className="text-zinc-300">{program}</b>,
+                          file: <code className="text-zinc-300">{file}</code>,
+                        })}</li>
+                      ))}
                       <li>{tx("{termius} — a CSV with the columns of Termius's import template ({columns}), as the Termius export tools write it.", {
                         termius: <b className="text-zinc-300">Termius</b>,
                         columns: <code className="text-zinc-300">Groups, Label, Hostname/IP, Port, Username, Password</code>,
@@ -1935,9 +1971,11 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                     ? t("Reading ~/.ssh/config…")
                     : importSource === "filezilla"
                       ? t("Reading FileZilla's site list…")
-                      : importSource === "termius"
-                        ? t("Reading Termius…")
-                        : t("Parsing pasted text…")}
+                      : importSource === "winscp" || importSource === "mtputty"
+                        ? t("Reading {program}…", { program: importSource === "winscp" ? "WinSCP" : "MTPuTTY" })
+                        : importSource === "termius"
+                          ? t("Reading Termius…")
+                          : t("Parsing pasted text…")}
                   {/* Another app's keychain item: macOS asks the user first. */}
                   {importSource === "termius" && IS_MAC && (
                     <div className="mt-1.5 text-[11px] text-zinc-500">
