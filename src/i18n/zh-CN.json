@@ -639,6 +639,7 @@
   "Copy failed: {error}": "复制失败：{error}",
   "Copy it here": "复制到本机",
   "Copy JSON": "复制 JSON",
+  "Copy log": "复制日志",
   "Copy name": "复制名称",
   "Copy now": "立即复制",
   "Copy path": "复制路径",

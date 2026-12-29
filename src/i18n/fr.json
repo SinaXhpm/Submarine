@@ -639,6 +639,7 @@
   "Copy failed: {error}": "Échec de la copie : {error}",
   "Copy it here": "Le copier ici",
   "Copy JSON": "Copier le JSON",
+  "Copy log": "Copier le journal",
   "Copy name": "Copier le nom",
   "Copy now": "Copier maintenant",
   "Copy path": "Copier le chemin",
