@@ -32,7 +32,8 @@ import { SHOW_RECENT_KEY, forgetAllRecent, readPinned, readRecent, readShowRecen
 import { setFolderLooksProfile } from "./util/commandFolderLooks";
 import { SHOW_THIS_PC_KEY, listLocalShells, localShellLabel, readShowThisPc, type LocalShell } from "./util/localShells";
 import { useIsNarrow } from "./hooks/useViewport";
-import { appLocked, closeAskedWhileLocked } from "./util/appLock";
+import { appLocked, closeAskedWhileLocked, useAppLocked } from "./util/appLock";
+import { serversCalled } from "./util/openRequest";
 import { IS_IOS, IS_MOBILE } from "./util/platform";
 import { FONT_FAMILY_KEY, FONT_SIZE_KEY, FONT_SIZE_REQUEST, readFontFamily, readFontSize, requestedFontSize } from "./util/terminalFont";
 import { UI_FONT_FAMILY_KEY, applyFonts, readUiFontFamily } from "./util/uiFont";
@@ -1316,11 +1317,16 @@ function DesktopApp() {
     }
   };
 
+  // The servers set to open at startup are open: one asked for by name
+  // (below) comes after them, so its tab is the one shown.
+  const [startupDone, setStartupDone] = useState(false);
+
   // ProfileSelectPage handles the entire profile pick + password + create
   // flow on a single screen. By the time it fires `onUnlocked`, the
   // backend has both selected the profile AND decrypted the DB — we just
   // flip the UI and refresh data.
   const handleProfileUnlocked = async (name: string) => {
+    setStartupDone(false);
     setActiveProfile(name);
     setIsUnlocked(true);
     addLog(t('Profile "{name}" unlocked.', { name }), "success");
@@ -1372,6 +1378,8 @@ function DesktopApp() {
       if (opened > 0) addLog(tn(opened, "Opened {count} tab without connecting.", "Opened {count} tabs without connecting."), "info");
     } catch (e) {
       addLog(`AUTOSTART_LOAD_FAILED: ${e}`, "error");
+    } finally {
+      setStartupDone(true);
     }
   };
 
@@ -1604,8 +1612,9 @@ function DesktopApp() {
   };
 
   /** `stay`: the tab opens (and connects) behind the view that asked, as a
-   *  chat with several servers asks for its servers. */
-  const openServer = async (server: any, stay = false) => {
+   *  chat with several servers asks for its servers. `connect`: a tab that is
+   *  there but lost its connection connects again. */
+  const openServer = async (server: any, stay = false, connect = false) => {
     const sessionId = `session-${server.id}`;
     // Its tab is in a window of its own: that window comes to the front (a
     // second tab here would have the same session).
@@ -1640,9 +1649,10 @@ function DesktopApp() {
     }
     if (!existing) {
       setSessions((prev: Session[]) => prev.some((s) => s.id === sessionId) ? prev : [...prev, sessionOf(server)]);
-    } else if (allowedNow || (existing.openOnly && status === "idle")) {
+    } else if (allowedNow || (existing.openOnly && status === "idle") || (connect && (status === "failed" || status === "disconnected"))) {
       // Its tab opened at startup and waits: opening the server connects it,
-      // as Connect in the tab does (hooks/useWaitToConnect).
+      // as Connect in the tab does (hooks/useWaitToConnect). Or it lost its
+      // connection, and was asked for to be connected.
       window.dispatchEvent(new CustomEvent(`session-reconnect-${sessionId}`));
     }
 
@@ -1683,6 +1693,52 @@ function DesktopApp() {
       window.removeEventListener(AI_CONNECT_EVENT, connectForAi);
     };
   }, []);
+
+  // Servers asked for by name, with `submarine --connect "my server"`: this
+  // copy was started so, or another was and told this one (open_request.rs).
+  // They wait there until a profile is open and the lock screen is gone.
+  const openAsked = async () => {
+    try {
+      const names = await invoke<string[]>("take_open_requests");
+      if (names.length === 0) return;
+      const list = await invoke<any[]>("get_servers");
+      // openServer looks here for who moved the servers on the way.
+      setServers(list);
+      serversRef.current = list;
+      for (const name of names) {
+        const found = serversCalled(list, name);
+        if (found.length === 1) {
+          await openServerRef.current(found[0], false, true);
+        } else if (await confirm({
+          title: found.length === 0 ? t('No server called "{name}"', { name }) : t('More than one server called "{name}"', { name }),
+          message: found.length === 0
+            ? t("This profile has no server with this name or address.")
+            : t("Open the one you want from the list, or give each a name of its own."),
+          okLabel: t("Show servers"),
+          cancelLabel: t("Close"),
+        })) {
+          setActiveView("nodes");
+        }
+      }
+    } catch (e) {
+      addLog(`OPEN_REQUEST: ${e}`, "error");
+    }
+  };
+  const openAskedRef = useRef(openAsked);
+  openAskedRef.current = openAsked;
+  const locked = useAppLocked();
+  useEffect(() => {
+    if (IS_MOBILE || !isUnlocked || !startupDone || locked) return;
+    let over = false;
+    const look = () => { if (!over) void openAskedRef.current(); };
+    const listening = listen("open-request", look);
+    // Only then the first look: a name that comes in between isn't missed.
+    listening.then(look, look);
+    return () => {
+      over = true;
+      listening.then((stop) => stop()).catch(() => {});
+    };
+  }, [isUnlocked, startupDone, locked]);
 
   // The connected SSH or FTP session of each saved server: a server's chat on the AI
   // page acts through it, as in the session's AI tab.
