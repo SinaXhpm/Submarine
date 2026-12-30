@@ -1,7 +1,8 @@
 name: iOS simulator
 
-# Runs the app in Apple's simulators and keeps the pictures. Gets no secret,
-# signs nothing and uploads nothing to Apple.
+# Runs the app in Apple's simulators, the iPhone Duo's too, and keeps the
+# pictures and sizes. Gets no secret, signs nothing for Apple and uploads
+# nothing to them. The driver is in sim-test/.
 on:
   push:
     branches:
@@ -10,23 +11,118 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ios-simulator
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_TERM_COLOR: "never"
+
 jobs:
-  probe:
+  # The app for the simulator, with sim-test/page.js in its page. Kept in the
+  # cache by what it is made of, so a change to the driver alone builds nothing.
+  app:
     runs-on: xcode-27
-    timeout-minutes: 15
+    timeout-minutes: 60
     steps:
-      - name: What this machine has
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - id: kept
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: Submarine.app.tar
+          key: sim-app-${{ hashFiles('src/**', 'public/**', 'index.html', 'package-lock.json', 'src-tauri/**', 'sim-test/page.js', 'sim-test/build.sh') }}
+
+      # As in apple.yml: the newest Xcode 27 that is not a beta.
+      - name: Use Xcode 27
+        if: steps.kept.outputs.cache-hit != 'true'
         shell: bash
         run: |
-          XC="$(ls -d /Applications/Xcode_27*.app | grep -vi beta | sort -V | tail -1)"; sudo xcode-select -s "$XC"
-          xcodebuild -version; sw_vers; sysctl -n hw.ncpu hw.memsize
-          echo "== runtimes"; xcrun simctl list runtimes
-          echo "== phones"; xcrun simctl list devicetypes | grep -i "iphone" | tail -25
-          echo "== devices"; xcrun simctl list devices available | grep -iE "^--|duo|fold|iPhone 1[78]"
-          echo "== simctl commands"; xcrun simctl help 2>&1 | head -90
-          echo "== simctl ui"; xcrun simctl help ui 2>&1 | head -60
-          echo "== fold in the test headers"
-          grep -rniE "fold|hinge|posture" "$XC/Contents/Developer/Platforms/iPhoneSimulator.platform/Developer/Library/Frameworks" --include=*.h --include=*.swiftinterface | cut -c1-260 | head -40
-          echo "== fold in the device profile"
-          find /Library/Developer "$XC/Contents/Developer/Platforms/iPhoneOS.platform" -iname "*duo*" -maxdepth 9 2>/dev/null | head -20
-          for d in $(find /Library/Developer "$XC/Contents/Developer/Platforms" -iname "*Duo*.simdevicetype" 2>/dev/null | tr ' ' '?' | head -2); do find $d -type f | head -30; plutil -p $d/Contents/Resources/profile.plist | head -80; done
+          XC="$(ls -d /Applications/Xcode_27*.app | grep -vi beta | sort -V | tail -1)"
+          sudo xcode-select -s "$XC"; xcodebuild -version
+          echo "XCODE_NAME=$(basename "$XC" .app)" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        if: steps.kept.outputs.cache-hit != 'true'
+        with:
+          node-version: 20
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # the stable branch, as of 2026-10-20
+        if: steps.kept.outputs.cache-hit != 'true'
+        with:
+          toolchain: stable
+          targets: aarch64-apple-ios-sim
+          components: llvm-tools
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.kept.outputs.cache-hit != 'true'
+        with:
+          workspaces: src-tauri
+          key: ios-sim-${{ env.XCODE_NAME }}
+          cache-on-failure: true
+
+      - name: Build
+        if: steps.kept.outputs.cache-hit != 'true'
+        shell: bash
+        run: bash sim-test/build.sh
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: sim-app
+          path: Submarine.app.tar
+          if-no-files-found: error
+
+  try:
+    needs: app
+    runs-on: xcode-27
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: duo
+            phone: duo
+            runtime: "27.2"
+            type: iPhone Duo
+          # The same app without what the fix added to Info.plist, to see that it does something.
+          - name: duo-old-plist
+            phone: duo
+            runtime: "27.2"
+            type: iPhone Duo
+            strip: "yes"
+          - name: iphone
+            phone: phone
+            runtime: "27.2"
+            type: iPhone 18 Pro
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: skarol/duoctl
+          ref: c6ff3e961a9858fb061907448e702d7d1617dc4a
+          path: duoctl
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: sim-app
+      - name: Run
+        shell: bash
+        env:
+          NAME: ${{ matrix.name }}
+          PHONE: ${{ matrix.phone }}
+          RUNTIME: ${{ matrix.runtime }}
+          TYPE: ${{ matrix.type }}
+          STRIP: ${{ matrix.strip }}
+        run: bash sim-test/try.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: out-${{ matrix.name }}
+          path: out
