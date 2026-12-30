@@ -1,0 +1,32 @@
+name: iOS simulator
+
+# Runs the app in Apple's simulators and keeps the pictures. Gets no secret,
+# signs nothing and uploads nothing to Apple.
+on:
+  push:
+    branches:
+      - test/ios-simulator
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: xcode-27
+    timeout-minutes: 15
+    steps:
+      - name: What this machine has
+        shell: bash
+        run: |
+          XC="$(ls -d /Applications/Xcode_27*.app | grep -vi beta | sort -V | tail -1)"; sudo xcode-select -s "$XC"
+          xcodebuild -version; sw_vers; sysctl -n hw.ncpu hw.memsize
+          echo "== runtimes"; xcrun simctl list runtimes
+          echo "== phones"; xcrun simctl list devicetypes | grep -i "iphone" | tail -25
+          echo "== devices"; xcrun simctl list devices available | grep -iE "^--|duo|fold|iPhone 1[78]"
+          echo "== simctl commands"; xcrun simctl help 2>&1 | head -90
+          echo "== simctl ui"; xcrun simctl help ui 2>&1 | head -60
+          echo "== fold in the test headers"
+          grep -rniE "fold|hinge|posture" "$XC/Contents/Developer/Platforms/iPhoneSimulator.platform/Developer/Library/Frameworks" --include=*.h --include=*.swiftinterface | cut -c1-260 | head -40
+          echo "== fold in the device profile"
+          find /Library/Developer "$XC/Contents/Developer/Platforms/iPhoneOS.platform" -iname "*duo*" -maxdepth 9 2>/dev/null | head -20
+          for d in $(find /Library/Developer "$XC/Contents/Developer/Platforms" -iname "*Duo*.simdevicetype" 2>/dev/null | tr ' ' '?' | head -2); do find $d -type f | head -30; plutil -p $d/Contents/Resources/profile.plist | head -80; done

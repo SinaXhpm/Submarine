@@ -1740,7 +1740,7 @@ const Said = ({ text }: { text: string }) => (
   <div className="group flex flex-col items-end gap-1">
     <div className="max-w-[85%] rounded-2xl rounded-br-md bg-primary/10 border border-primary/20 px-3 py-2 text-[13.5px] text-zinc-100 whitespace-pre-wrap break-words" dir="auto">{text}</div>
     {text && (
-      <div className="select-none text-zinc-600 sm:opacity-0 sm:group-hover:opacity-100 sm:focus-within:opacity-100 transition-opacity">
+      <div className="select-none text-zinc-600 sm:opacity-0 sm:group-hover:opacity-100 sm:focus-within:opacity-100 [@media(hover:none)]:!opacity-100 transition-opacity">
         <CopyButton text={() => text} label="Copy this message" className={msgIcon} />
       </div>
     )}

@@ -72,7 +72,7 @@ const Card = memo(function Card({ command, scope, lifted, onGrab, onEdit, onDele
           {command.is_secret && <Lock size={13} className="text-amber-400 shrink-0" />}
           <span className="truncate">{command.title}</span>
         </h3>
-        <div className="flex items-center gap-2 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:group-has-[:focus-visible]:opacity-100 transition-opacity">
+        <div className="flex items-center gap-2 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:group-has-[:focus-visible]:opacity-100 [@media(hover:none)]:!opacity-100 transition-opacity">
           {onGrab && (
             <span onPointerDown={(e) => onGrab(e, command)} title={t("Drag onto a folder")} data-command-grip className="text-zinc-500 hover:text-white transition-colors cursor-grab touch-none">
               <GripVertical size={14} />
@@ -225,10 +225,17 @@ export function LibraryCommands({ commands, search, folder, onFolder, unfolded, 
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") { e.preventDefault(); setMenu(null); menu.from.focus(); }
     };
+    // Its place was picked for the window as it was: a phone turned or folded
+    // since could have it off the screen. By the width, as the keyboard going
+    // away changes the height alone.
+    const width = window.innerWidth;
+    const resized = () => { if (window.innerWidth !== width) setMenu(null); };
+    window.addEventListener("resize", resized);
     window.addEventListener("pointerdown", away, true);
     window.addEventListener("wheel", away, true);
     window.addEventListener("keydown", onKey);
     return () => {
+      window.removeEventListener("resize", resized);
       window.removeEventListener("pointerdown", away, true);
       window.removeEventListener("wheel", away, true);
       window.removeEventListener("keydown", onKey);
@@ -400,7 +407,7 @@ export function LibraryCommands({ commands, search, folder, onFolder, unfolded, 
               aria-label={t("Actions for {name}", { name: f.path })}
               aria-haspopup="menu"
               onClick={(e) => openMenu(e, f)}
-              className="w-7 h-full shrink-0 flex items-center justify-center text-zinc-500 hover:text-white sm:opacity-0 sm:group-hover/folder:opacity-100 focus-visible:opacity-100"
+              className="w-7 h-full shrink-0 flex items-center justify-center text-zinc-500 hover:text-white sm:opacity-0 sm:group-hover/folder:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:!opacity-100"
             >
               <MoreVertical size={13} />
             </button>

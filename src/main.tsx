@@ -110,6 +110,13 @@ function syncVvHeight() {
   const vv = window.visualViewport;
   const h = vv ? vv.height : window.innerHeight;
   root.style.height = `${h}px`;
+  // iOS leaves the page its height when the keyboard opens and scrolls it to
+  // bring the cursor up instead. #root has just been made shorter, so the prompt
+  // is above the keyboard already: the scroll would only push the session's bar
+  // off the top and leave a gap over the keyboard. Only for the terminal: a
+  // field in a panel over the page (position: fixed) needs iOS's scroll. Not
+  // while the page is zoomed in, where the scroll is the user's own.
+  if (IS_IOS && vv && vv.scale < 1.01 && vv.pageTop > 0 && document.activeElement?.closest(".xterm")) window.scrollTo(0, 0);
 }
 syncVvHeight();
 if (window.visualViewport) {
