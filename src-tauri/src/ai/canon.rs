@@ -69,6 +69,10 @@ impl Turn {
 pub enum Target {
     Anthropic,
     OpenAi,
+    /// OpenAI on a ChatGPT plan: its calls name the tools' namespace, which
+    /// a request with an API key doesn't have, and its encrypted reasoning
+    /// belongs to the account.
+    ChatGpt,
     Compat(Profile),
 }
 
@@ -77,6 +81,7 @@ impl Target {
         match self {
             Target::Anthropic => "anthropic".into(),
             Target::OpenAi => "openai".into(),
+            Target::ChatGpt => "chatgpt".into(),
             Target::Compat(p) => format!("compat:{}", p.as_str()),
         }
     }
@@ -100,7 +105,8 @@ pub fn anthropic_id(id: &str) -> String {
 pub fn render(turn: &Turn, target: Target) -> Vec<Value> {
     match target {
         Target::Anthropic => render_anthropic(turn),
-        Target::OpenAi => render_openai(turn),
+        Target::OpenAi => render_openai(turn, None),
+        Target::ChatGpt => render_openai(turn, Some(super::provider::openai::NAMESPACE)),
         Target::Compat(profile) => render_compat(turn, profile),
     }
 }
@@ -152,7 +158,7 @@ fn render_anthropic(turn: &Turn) -> Vec<Value> {
     vec![json!({"role": role, "content": content})]
 }
 
-fn render_openai(turn: &Turn) -> Vec<Value> {
+fn render_openai(turn: &Turn, namespace: Option<&str>) -> Vec<Value> {
     let mut items = Vec::new();
     match turn.role {
         Role::User => {
@@ -180,7 +186,11 @@ fn render_openai(turn: &Turn) -> Vec<Value> {
             }
             for b in &turn.blocks {
                 if let Block::ToolCall { id, name, input } = b {
-                    items.push(json!({"type": "function_call", "call_id": id, "name": name, "arguments": args_string(input)}));
+                    let mut call = json!({"type": "function_call", "call_id": id, "name": name, "arguments": args_string(input)});
+                    if let Some(ns) = namespace {
+                        call["namespace"] = json!(ns);
+                    }
+                    items.push(call);
                 }
             }
         }
@@ -295,6 +305,12 @@ mod tests {
         assert_eq!(items[1]["type"], "function_call");
         assert_eq!(items[1]["call_id"], "call.9/x");
         assert_eq!(items[1]["arguments"], "{\"path\":\"/etc/hosts\"}");
+        assert!(items[1].get("namespace").is_none());
+        // On a ChatGPT plan the same, with the tools' namespace on the call.
+        let mut plan = render(&a, Target::ChatGpt);
+        assert_eq!(plan[1]["namespace"], crate::ai::provider::openai::NAMESPACE);
+        plan[1].as_object_mut().unwrap().remove("namespace");
+        assert_eq!(plan, items);
         let items = render(&r, Target::OpenAi);
         assert_eq!(items[0]["type"], "function_call_output");
         assert_eq!(items[1]["content"][0]["type"], "input_text");

@@ -12,6 +12,7 @@
 
 use super::act::Undo;
 use super::canon::{Role, Turn};
+use super::chatgpt;
 use super::exec::Facts;
 use super::files::Stamp;
 use super::gate::Level;
@@ -145,6 +146,9 @@ CREATE TABLE IF NOT EXISTS chat_servers (chat_id INTEGER NOT NULL REFERENCES cha
   server_uuid TEXT NOT NULL, handle TEXT NOT NULL, label TEXT NOT NULL, facts TEXT,
   ftp INTEGER NOT NULL DEFAULT 0, pos INTEGER NOT NULL, removed INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (chat_id, server_uuid));
+CREATE TABLE IF NOT EXISTS chatgpt_accounts (provider_id INTEGER PRIMARY KEY REFERENCES providers(id) ON DELETE CASCADE,
+  client_id TEXT NOT NULL, subject TEXT NOT NULL, email TEXT, scopes TEXT NOT NULL, id_token TEXT, access_token TEXT,
+  refresh_token TEXT, expires_at INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL);
 INSERT OR IGNORE INTO meta(key, value) VALUES ('schema', '1');
 "#;
 
@@ -241,9 +245,14 @@ impl Store {
 
     #[cfg(test)]
     pub fn for_tests() -> Store {
+        Store::for_tests_at(1)
+    }
+
+    #[cfg(test)]
+    pub fn for_tests_at(generation: u64) -> Store {
         let dir = std::env::temp_dir().join(format!("submarine-ai-test-{}-{}", std::process::id(), rand_suffix()));
         fs::create_dir_all(&dir).unwrap();
-        Store::open(&dir.join("p.submarine"), &[7u8; 32], &[1u8; 16], 1).unwrap().0
+        Store::open(&dir.join("p.submarine"), &[7u8; 32], &[1u8; 16], generation).unwrap().0
     }
 
     /// Writes the store to its file: sealed, then tmp, fsync, rename.
@@ -332,13 +341,19 @@ impl Store {
         if name.is_empty() || name.chars().count() > 80 {
             return Err("[AI] BAD_PROVIDER: give the provider a name (up to 80 characters)".into());
         }
-        // The model may wait: "Load models" saves the provider first, to ask it
+        // The model may wait: its list of models saves the provider first, to ask it
         // which models it has. A chat needs one.
         let model = input.model.trim();
         if model.len() > 200 || model.chars().any(char::is_control) {
             return Err("[AI] BAD_PROVIDER: that model name isn't valid".into());
         }
-        let base = net::normalize_base(&input.base_url)?;
+        // A ChatGPT plan has one address, and no key: its account comes from
+        // the sign-in, which adds the provider too (`add_chatgpt`).
+        let plan = input.kind == Kind::ChatGpt;
+        if plan && (input.id.is_none() || matches!(input.key, KeyChange::Set { .. })) {
+            return Err("[AI] BAD_PROVIDER: this provider is added by signing in with ChatGPT".into());
+        }
+        let base = if plan { chatgpt::API.to_string() } else { net::normalize_base(&input.base_url)? };
         let stored = match input.id {
             Some(id) => self
                 .conn
@@ -350,10 +365,7 @@ impl Store {
         };
         let route = net::normalize_route(&route_from_page(&input.route, stored.as_ref())?)?;
         net::check_route(&base, &route)?;
-        let profile = match input.kind {
-            Kind::Compat => input.profile.unwrap_or(Profile::Custom),
-            _ => Profile::Custom,
-        };
+        let (kind, profile) = kind_cols(input.kind, input.profile);
         let defaults = serde_json::to_string(&input.defaults).map_err(|e| e.to_string())?;
         let proxy = serde_json::to_string(&route).map_err(|e| e.to_string())?;
         let t = now();
@@ -369,6 +381,9 @@ impl Store {
                     .optional()
                     .map_err(db_err)?;
                 let (old_base, old_kind, old_profile, old_allow, old_proxy, has_key) = old.ok_or("[AI] NO_PROVIDER: that provider no longer exists")?;
+                if (old_profile == PLAN_PROFILE) != plan {
+                    return Err("[AI] BAD_PROVIDER: a provider can't change between a ChatGPT sign-in and an API key; add another one".into());
+                }
                 let host_changed = net::host_of(&old_base) != net::host_of(&base);
                 let old_route: Route = serde_json::from_str(&old_proxy).unwrap_or_default();
                 // A key was entered for one address and the way to it. It
@@ -383,8 +398,8 @@ impl Store {
                 // provider and how the data gets there: a change to any of
                 // that is asked about again.
                 let ask_again = host_changed
-                    || old_kind != input.kind.as_str()
-                    || old_profile != profile.as_str()
+                    || old_kind != kind
+                    || old_profile != profile
                     || (input.allow_data_collection && !old_allow)
                     || net::plain_http(&old_base) != net::plain_http(&base)
                     || (net::plain_http(&base) && old_route != route);
@@ -392,7 +407,7 @@ impl Store {
                     "UPDATE providers SET name=?2, kind=?3, profile=?4, base_url=?5, model=?6, defaults=?7, context_tokens=?8,
                        allow_data_collection=?9, proxy=?10, updated_at=?11, consent_at = CASE WHEN ?12 THEN NULL ELSE consent_at END
                      WHERE id=?1",
-                    params![id, name, input.kind.as_str(), profile.as_str(), base, model, defaults, input.context_tokens, input.allow_data_collection, proxy, t, ask_again],
+                    params![id, name, kind, profile, base, model, defaults, input.context_tokens, input.allow_data_collection, proxy, t, ask_again],
                 )
                 .map_err(db_err)?;
                 id
@@ -401,7 +416,7 @@ impl Store {
                 tx.execute(
                     "INSERT INTO providers (name, kind, profile, base_url, model, defaults, context_tokens, allow_data_collection, proxy, created_at, updated_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
-                    params![name, input.kind.as_str(), profile.as_str(), base, model, defaults, input.context_tokens, input.allow_data_collection, proxy, t],
+                    params![name, kind, profile, base, model, defaults, input.context_tokens, input.allow_data_collection, proxy, t],
                 )
                 .map_err(db_err)?;
                 tx.last_insert_rowid()
@@ -426,6 +441,78 @@ impl Store {
         }
         tx.commit().map_err(db_err)?;
         Ok(id)
+    }
+
+    // --- ChatGPT accounts ---------------------------------------------------
+
+    /// This installation's id at OpenAI, made on first use.
+    pub fn chatgpt_host_id(&mut self) -> Result<String, String> {
+        if let Some(id) = self.meta("chatgpt_host_id")? {
+            return Ok(id);
+        }
+        let id = chatgpt::new_host_id();
+        self.set_meta("chatgpt_host_id", &id)?;
+        Ok(id)
+    }
+
+    /// The account a provider is signed in with, or was.
+    pub fn chatgpt_account(&self, provider: i64) -> Result<Option<ChatGptAccount>, String> {
+        let secret = |v: Option<String>| v.filter(|t| !t.is_empty()).map(Zeroizing::new);
+        self.conn
+            .query_row(
+                "SELECT client_id, subject, email, scopes, id_token, access_token, refresh_token, expires_at FROM chatgpt_accounts WHERE provider_id = ?1",
+                [provider],
+                |r| {
+                    Ok(ChatGptAccount {
+                        client_id: r.get(0)?,
+                        subject: r.get(1)?,
+                        email: r.get(2)?,
+                        scopes: r.get(3)?,
+                        id_token: secret(r.get(4)?),
+                        access_token: secret(r.get(5)?),
+                        refresh_token: secret(r.get(6)?),
+                        expires_at: r.get(7)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(db_err)
+    }
+
+    /// Keeps a provider's account as it is now, tokens and all.
+    pub fn set_chatgpt_account(&mut self, provider: i64, a: &ChatGptAccount) -> Result<(), String> {
+        put_account(&self.conn, provider, a)
+    }
+
+    /// A provider for an account that just signed in. The model comes next.
+    pub fn add_chatgpt(&mut self, a: &ChatGptAccount, route: &Route) -> Result<i64, String> {
+        let (kind, profile) = kind_cols(Kind::ChatGpt, None);
+        let (defaults, proxy, t) = (json_string(&ProviderDefaults::default())?, json_string(route)?, now());
+        let tx = self.conn.transaction().map_err(db_err)?;
+        // A second account gets a name of its own.
+        let taken = |name: &str| tx.query_row("SELECT COUNT(*) FROM providers WHERE name = ?1 COLLATE NOCASE", [name], |r| r.get::<_, i64>(0)).map_err(db_err);
+        let mut name = "ChatGPT".to_string();
+        let mut n = 1;
+        while taken(&name)? > 0 {
+            n += 1;
+            name = format!("ChatGPT {n}");
+        }
+        let first: bool = tx.query_row("SELECT COUNT(*) = 0 FROM providers WHERE is_default = 1", [], |r| r.get(0)).map_err(db_err)?;
+        tx.execute(
+            "INSERT INTO providers (name, kind, profile, base_url, model, defaults, proxy, is_default, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, '', ?5, ?6, ?7, ?8, ?8)",
+            params![name, kind, profile, chatgpt::API, defaults, proxy, first, t],
+        )
+        .map_err(db_err)?;
+        let id = tx.last_insert_rowid();
+        put_account(&tx, id, a)?;
+        tx.commit().map_err(db_err)?;
+        Ok(id)
+    }
+
+    pub fn set_provider_model(&mut self, id: i64, model: &str) -> Result<(), String> {
+        self.conn.execute("UPDATE providers SET model = ?2, updated_at = ?3 WHERE id = ?1", params![id, model, now()]).map_err(db_err)?;
+        Ok(())
     }
 
     /// The chats that used the provider are left without one: they ask for a
@@ -1287,19 +1374,62 @@ pub fn clean_title(t: &str) -> String {
     }
 }
 
-const PROVIDER_COLS: &str = "id, name, kind, profile, base_url, api_key, model, defaults, context_tokens, allow_data_collection, proxy, consent_at, is_default";
+/// How a provider that uses a ChatGPT plan is kept: as an OpenAI one with
+/// this profile. The table takes no other kind, and a Submarine from before
+/// there were any sees an OpenAI provider without a key.
+const PLAN_PROFILE: &str = "chatgpt";
+
+/// What the `kind` and `profile` columns hold for a provider.
+fn kind_cols(kind: Kind, profile: Option<Profile>) -> (&'static str, &'static str) {
+    match kind {
+        Kind::ChatGpt => (Kind::OpenAi.as_str(), PLAN_PROFILE),
+        Kind::Compat => (kind.as_str(), profile.unwrap_or(Profile::Custom).as_str()),
+        _ => (kind.as_str(), Profile::Custom.as_str()),
+    }
+}
+
+fn put_account(conn: &Connection, provider: i64, a: &ChatGptAccount) -> Result<(), String> {
+    let text = |t: &Option<Zeroizing<String>>| t.as_ref().map(|t| t.as_str().to_owned());
+    conn.execute(
+        "INSERT OR REPLACE INTO chatgpt_accounts (provider_id, client_id, subject, email, scopes, id_token, access_token, refresh_token, expires_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![provider, a.client_id, a.subject, a.email, a.scopes, text(&a.id_token), text(&a.access_token), text(&a.refresh_token), a.expires_at, now()],
+    )
+    .map_err(db_err)?;
+    Ok(())
+}
+
+const PROVIDER_COLS: &str = "id, name, kind, profile, base_url, api_key, model, defaults, context_tokens, allow_data_collection, proxy, consent_at, is_default, \
+    (SELECT client_id FROM chatgpt_accounts a WHERE a.provider_id = providers.id AND a.refresh_token IS NOT NULL), \
+    (SELECT email FROM chatgpt_accounts a WHERE a.provider_id = providers.id), \
+    (SELECT scopes FROM chatgpt_accounts a WHERE a.provider_id = providers.id)";
 
 fn provider_row(r: &rusqlite::Row) -> rusqlite::Result<ProviderRow> {
     let base: String = r.get(4)?;
     let key: Option<String> = r.get(5)?;
-    let profile = Profile::parse(&r.get::<_, String>(3)?).unwrap_or(Profile::Custom);
-    let kind = Kind::parse(&r.get::<_, String>(2)?).unwrap_or(Kind::Compat);
+    let stored_profile: String = r.get(3)?;
+    let profile = Profile::parse(&stored_profile).unwrap_or(Profile::Custom);
+    let kind = match Kind::parse(&r.get::<_, String>(2)?).unwrap_or(Kind::Compat) {
+        Kind::OpenAi if stored_profile == PLAN_PROFILE => Kind::ChatGpt,
+        k => k,
+    };
+    let client: Option<String> = r.get(13)?;
+    let account = if kind == Kind::ChatGpt {
+        let plan = r.get::<_, Option<String>>(15)?.is_some_and(|s| chatgpt::plan_in(&s));
+        Some(AccountView { email: r.get(14)?, signed_in: client.is_some(), plan })
+    } else {
+        None
+    };
     let view = ProviderView {
         id: r.get(0)?,
         name: r.get(1)?,
         kind,
         profile,
-        has_key: key.as_deref().is_some_and(|k| !k.is_empty()),
+        has_key: match &account {
+            Some(a) => a.signed_in && a.plan,
+            None => key.as_deref().is_some_and(|k| !k.is_empty()),
+        },
+        account,
         model: r.get(6)?,
         defaults: serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_default(),
         context_tokens: r.get(8)?,
@@ -1312,7 +1442,7 @@ fn provider_row(r: &rusqlite::Row) -> rusqlite::Result<ProviderRow> {
         local: kind == Kind::Compat && profile.local(),
         base_url: base,
     };
-    Ok(ProviderRow { view, key: key.map(Zeroizing::new) })
+    Ok(ProviderRow { view, key: key.map(Zeroizing::new), client })
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1337,7 +1467,34 @@ fn yes() -> bool {
     true
 }
 
+/// A ChatGPT account a provider signed in with (`chatgpt.rs`). Signed out,
+/// it keeps who it is, to sign in again as the same one.
+#[derive(Clone)]
+pub struct ChatGptAccount {
+    /// What OpenAI knows this user's Submarine by.
+    pub client_id: String,
+    pub subject: String,
+    pub email: Option<String>,
+    /// What the user allowed, separated by spaces.
+    pub scopes: String,
+    pub id_token: Option<Zeroizing<String>>,
+    pub access_token: Option<Zeroizing<String>>,
+    pub refresh_token: Option<Zeroizing<String>>,
+    /// When the access token ends, in Unix seconds.
+    pub expires_at: i64,
+}
+
+/// A ChatGPT account as the page sees it.
+#[derive(Clone, Debug, Serialize)]
+pub struct AccountView {
+    pub email: Option<String>,
+    pub signed_in: bool,
+    /// The user let Submarine use their plan.
+    pub plan: bool,
+}
+
 /// A provider as the page sees it: never the key, only whether one is set.
+/// For a ChatGPT plan, that is whether it is signed in and may be used.
 #[derive(Clone, Debug, Serialize)]
 pub struct ProviderView {
     pub id: i64,
@@ -1346,6 +1503,8 @@ pub struct ProviderView {
     pub profile: Profile,
     pub base_url: String,
     pub has_key: bool,
+    /// The account of a provider that uses a ChatGPT plan.
+    pub account: Option<AccountView>,
     pub model: String,
     pub defaults: ProviderDefaults,
     pub context_tokens: Option<u32>,
@@ -1361,6 +1520,8 @@ pub struct ProviderView {
 pub struct ProviderRow {
     pub view: ProviderView,
     pub key: Option<Zeroizing<String>>,
+    /// The client id of the ChatGPT account it is signed in with.
+    pub client: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

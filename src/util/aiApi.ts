@@ -5,7 +5,8 @@
 import { invoke, Channel } from "@tauri-apps/api/core";
 import { segments } from "./hiddenChars";
 
-export type Kind = "anthropic" | "openai" | "compat";
+/** `chatgpt`: OpenAI on the user's ChatGPT plan, signed in to instead of given a key. */
+export type Kind = "anthropic" | "openai" | "chatgpt" | "compat";
 export type Profile = "open_router" | "deep_seek" | "groq" | "gemini" | "ollama" | "lm_studio" | "open_ai_chat" | "custom";
 
 /** How a provider's traffic leaves this device. */
@@ -23,13 +24,23 @@ export interface ProviderDefaults {
   fallback: boolean;
 }
 
+/** The ChatGPT account a provider of kind `chatgpt` is signed in to. */
+export interface AccountView {
+  email: string | null;
+  signed_in: boolean;
+  /** The user lets Submarine use their plan. */
+  plan: boolean;
+}
+
 export interface ProviderView {
   id: number;
   name: string;
   kind: Kind;
   profile: Profile;
   base_url: string;
+  /** For a ChatGPT plan: signed in, and allowed to use the plan. */
   has_key: boolean;
+  account?: AccountView | null;
   model: string;
   defaults: ProviderDefaults;
   context_tokens: number | null;
@@ -58,6 +69,30 @@ export interface ProviderInput {
   route: Route;
   is_default: boolean;
 }
+
+/** A saved provider as an edit that changes nothing: its key stays. */
+export const inputFrom = (p: ProviderView): ProviderInput => ({
+  id: p.id, name: p.name, kind: p.kind, profile: p.kind === "compat" ? p.profile : null, base_url: p.base_url,
+  key: { action: "keep" }, model: p.model, defaults: { ...p.defaults }, context_tokens: p.context_tokens,
+  allow_data_collection: p.allow_data_collection, route: p.route, is_default: p.is_default,
+});
+
+/** The effort levels a provider's defaults can pick (a chat asks the backend,
+ *  which knows each model's own list). */
+export const effortChoices = (kind: Kind, profile: Profile | null): string[] => {
+  if (kind === "anthropic") return ["low", "medium", "high", "xhigh", "max"];
+  if (kind === "openai" || kind === "chatgpt") return ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+  switch (profile) {
+    case "deep_seek": return ["none", "high"];
+    case "open_router": case "groq": case "gemini": case "ollama": case "lm_studio": return ["low", "medium", "high"];
+    default: return [];
+  }
+};
+
+const EFFORT_LABEL: Record<string, string> = { none: "None", minimal: "Minimal", low: "Low", medium: "Medium", high: "High", xhigh: "Extra high", max: "Max" };
+
+export const effortLabel = (kind: Kind, profile: Profile | null, e: string) =>
+  kind === "compat" && profile === "deep_seek" ? (e === "none" ? "Thinking off" : "Thinking on") : EFFORT_LABEL[e] ?? e;
 
 export interface ChatSettings {
   provider_id: number | null;
@@ -210,8 +245,10 @@ export interface ChatItem {
   text?: string;
   /** An assistant turn's tool calls. */
   calls?: CallRecord[];
-  /** A user turn that only carries tool results: not shown as a message. */
+  /** A user turn that carries tool results: not shown as a message. */
   results?: boolean;
+  /** What the user wrote during that step, which went along with its results. */
+  said?: string[];
   thinking?: string;
   model?: string | null;
   usage?: Usage;
@@ -295,7 +332,10 @@ export interface ModelInfo {
 }
 
 export type AiEvent =
-  | { type: "run_started"; run_id: number; chat_id: number; model: string }
+  /** `user_seq`: the turn it answers. What the chat has after it is this run's. */
+  | { type: "run_started"; run_id: number; chat_id: number; model: string; user_seq: number }
+  /** The run took on a message written while it answered (`ai.queue`). */
+  | { type: "user_message"; id: number; text: string }
   | { type: "model"; model: string }
   | { type: "text_delta"; text: string }
   | { type: "thinking_delta"; text: string }
@@ -336,15 +376,17 @@ export interface Preset {
   base: string;
   model: string;
   context?: number;
+  /** The page where the provider gives out its keys. */
+  keys?: string;
 }
 
 export const PRESETS: Preset[] = [
-  { label: "Anthropic", kind: "anthropic", profile: null, base: "https://api.anthropic.com", model: "claude-opus-5-5" },
-  { label: "OpenAI", kind: "openai", profile: null, base: "https://api.openai.com/v1", model: "" },
-  { label: "OpenRouter", kind: "compat", profile: "open_router", base: "https://openrouter.ai/api/v1", model: "" },
-  { label: "DeepSeek", kind: "compat", profile: "deep_seek", base: "https://api.deepseek.com", model: "deepseek-v4-pro" },
-  { label: "Groq", kind: "compat", profile: "groq", base: "https://api.groq.com/openai/v1", model: "" },
-  { label: "Gemini", kind: "compat", profile: "gemini", base: "https://generativelanguage.googleapis.com/v1beta/openai", model: "" },
+  { label: "Anthropic", kind: "anthropic", profile: null, base: "https://api.anthropic.com", model: "claude-opus-5-5", keys: "https://platform.claude.com/settings/keys" },
+  { label: "OpenAI", kind: "openai", profile: null, base: "https://api.openai.com/v1", model: "", keys: "https://platform.openai.com/api-keys" },
+  { label: "OpenRouter", kind: "compat", profile: "open_router", base: "https://openrouter.ai/api/v1", model: "", keys: "https://openrouter.ai/settings/keys" },
+  { label: "DeepSeek", kind: "compat", profile: "deep_seek", base: "https://api.deepseek.com", model: "deepseek-v4-pro", keys: "https://platform.deepseek.com/api_keys" },
+  { label: "Groq", kind: "compat", profile: "groq", base: "https://api.groq.com/openai/v1", model: "", keys: "https://console.groq.com/keys" },
+  { label: "Gemini", kind: "compat", profile: "gemini", base: "https://generativelanguage.googleapis.com/v1beta/openai", model: "", keys: "https://aistudio.google.com/apikey" },
   { label: "Ollama", kind: "compat", profile: "ollama", base: "http://localhost:11434/v1", model: "", context: 4096 },
   { label: "LM Studio", kind: "compat", profile: "lm_studio", base: "http://localhost:1234/v1", model: "", context: 4096 },
   { label: "Other (OpenAI-compatible)", kind: "compat", profile: "custom", base: "", model: "" },
@@ -426,6 +468,14 @@ export const consentNeeded = (e: unknown): number | null => {
   return m ? Number(m[1]) : null;
 };
 
+/** Where a user sees what is left of their ChatGPT plan, and sets a limit for Submarine. */
+export const CHATGPT_USAGE_URL = "https://chatgpt.com/settings/usage";
+
+/** The code of an error about the ChatGPT sign-in or plan (`CHATGPT_LIMIT`,
+ *  say), or null. Only the backend's own tag, at the start: other errors can
+ *  quote a provider's text. */
+export const chatGptError = (e: unknown): string | null => /^\[AI\] (CHATGPT_[A-Z_]+):/.exec(String(e).trim())?.[1] ?? null;
+
 /** What Undo asks when the file changed since the assistant wrote it. The
  *  path shows hidden characters as escapes, as the cards do. */
 /** `byAgent`: an outside agent made the change (the agent gateway), not the assistant. */
@@ -443,6 +493,15 @@ export const ai = {
   saveProvider: (input: ProviderInput) => invoke<ProviderView>("ai_provider_save", { input }),
   deleteProvider: (id: number) => invoke<void>("ai_provider_delete", { id }),
   testProvider: (id: number) => invoke<string>("ai_provider_test", { id }),
+  /** "Continue with ChatGPT": opens the browser and waits for the user to
+   *  finish there. `id` signs that provider in again; null adds one, which
+   *  goes out over `route`. `welcome` is true the first time the plan is used. */
+  chatgptSignIn: (id: number | null, route: Route | null = null) => invoke<{ provider: ProviderView; welcome: boolean }>("ai_chatgpt_sign_in", { id, route }),
+  /** Opens the browser again for the sign-in under way. */
+  chatgptReopen: () => invoke<void>("ai_chatgpt_reopen"),
+  chatgptCancel: () => invoke<void>("ai_chatgpt_cancel"),
+  /** False when OpenAI didn't confirm that the session there ended. */
+  chatgptSignOut: (id: number) => invoke<boolean>("ai_chatgpt_sign_out", { id }),
   models: (id: number) => invoke<ModelInfo[]>("ai_models", { id }),
   effortLevels: (providerId: number, model: string) => invoke<string[]>("ai_effort_levels", { providerId, model }),
   /** The yes to the consent dialog, for the host it named: refused when the
@@ -498,6 +557,10 @@ export const ai = {
     channel.onmessage = onEvent;
     return invoke<number>("ai_retry", { chatId, sessionId, sessions, onEvent: channel });
   },
+  /** The messages written while a run answers, the whole list each time it
+   *  changes; `rev` and the ids go up. The run's next step takes them, each
+   *  with a `user_message` event. Ones it never takes are the page's to send. */
+  queue: (runId: number, rev: number, messages: { id: number; text: string }[]) => invoke<void>("ai_queue", { runId, rev, messages }),
   stop: (runId: number) => invoke<void>("ai_stop", { runId }),
   /** Stops every run that acts through this session, from the AI tab or the AI page: the AI terminal's Ctrl+C. */
   stopSession: (sessionId: string) => invoke<void>("ai_stop_session", { sessionId }),

@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useReducer, useRef, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useReducer, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { AlertTriangle, X } from "lucide-react";
 import { useT } from "../i18n";
@@ -93,6 +93,8 @@ export interface ConfirmOptions {
   okAgainLabel?: string;
   /** There is nothing to decide, only something to read: one button. */
   justTell?: boolean;
+  /** Shown before the title instead of the warning sign, for good news. */
+  icon?: ReactNode;
 }
 
 type Resolver = (value: boolean) => void;
@@ -529,7 +531,7 @@ export const ConfirmProvider = ({ children }: { children: React.ReactNode }) => 
                className="w-full max-w-[380px] bg-shade-121214 border border-white/10 rounded-xl shadow-2xl p-4 font-mono text-[12px] animate-in zoom-in-95 fade-in duration-150">
             <div className="flex items-start justify-between gap-3 mb-3">
               <div className="flex items-center gap-2">
-                <AlertTriangle size={14} className={state.opts.destructive ? "text-rose-400" : "text-amber-400"} />
+                {state.opts.icon ?? <AlertTriangle size={14} className={state.opts.destructive ? "text-rose-400" : "text-amber-400"} />}
                 <span id="confirm-modal-title" className="text-[12px] font-semibold text-zinc-200">
                   {state.opts.title || (state.opts.destructive ? t("Confirm action") : t("Are you sure?"))}
                 </span>

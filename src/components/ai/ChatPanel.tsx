@@ -1,17 +1,19 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Send, Square, RotateCcw, Flag, ChevronDown, ChevronUp, MoreHorizontal, Pencil, Trash2, Loader2, ArrowLeft, Paperclip, SlidersHorizontal, MessageSquarePlus, Copy, Check, ArrowDown, ServerCog, ListPlus, X } from "lucide-react";
+import { Send, Square, RotateCcw, Flag, ChevronDown, MoreHorizontal, Pencil, Trash2, Loader2, ArrowLeft, Paperclip, SlidersHorizontal, MessageSquarePlus, Copy, Check, ArrowDown, ServerCog, ListPlus, X } from "lucide-react";
 import { useConfirm, useTextPrompt } from "../../ui/confirm";
 import { openFeedback } from "../Feedback";
 import { Markdown } from "./Markdown";
 import { ToolCard, fromRecord, LIVE_CAP, type LiveCall } from "./ToolCard";
-import { effortChoices, effortLabel } from "./AiSettings";
+import { openUsage, PlanNote, useChatGptSignIn, WaitingForBrowser } from "./ChatGpt";
 import { FullAccessBanner } from "./LevelPicker";
+import { forgetModels, ModelPicker, smallLabel, useModels } from "./ModelMenu";
+import { Popover } from "./Popover";
 import { ServerBar, ServerPicker, CONVERT_NOTE, type ChatServer } from "./ServerBar";
 import {
-  ai, consentNeeded, consentNote, errText, undoChangedQuestion, CONTEXT_WARN, AI_CHAT_CHANGED_EVENT, AI_CHATS_DELETED_EVENT, AI_LEVEL_EVENT,
+  ai, chatGptError, consentNeeded, consentNote, effortChoices, effortLabel, errText, inputFrom, undoChangedQuestion, CONTEXT_WARN, AI_CHAT_CHANGED_EVENT, AI_CHATS_DELETED_EVENT, AI_LEVEL_EVENT,
   type AiChatChangedDetail, type AiChatsDeletedDetail, type AiEvent, type AiLevelDetail, type Answer, type CallRecord, type ChatItem, type ChatSettings, type ChatView, type ContextUse, type Level, type LevelInfo,
-  type Limits, type ModelInfo, type ProviderView, type Usage,
+  type Limits, type ProviderView, type Usage,
 } from "../../util/aiApi";
 import { feedOf, type AiFeed } from "../../util/aiEvents";
 import { useAiServers, sessionsOf, connectServer } from "../../util/aiServers";
@@ -26,10 +28,12 @@ import { t } from "../../i18n";
 // reply can call tools: each call shows as a card, in order, with the text
 // around it.
 
-type Seg = { kind: "text" | "thinking"; text: string } | { kind: "call"; key: string };
+type Seg = { kind: "text" | "thinking" | "user"; text: string } | { kind: "call"; key: string };
 
 interface Live {
   runId: number | null;
+  /** The turn the run answers: what the chat has after it shows from `segs`. */
+  userSeq: number | null;
   segs: Seg[];
   /** Each call's card, by its key: its place in `segs`. */
   calls: Record<string, LiveCall>;
@@ -42,7 +46,7 @@ interface Live {
   context: ContextUse | null;
 }
 
-const fresh = (model: string): Live => ({ runId: null, segs: [], calls: {}, cards: {}, model, notices: [], usage: null, context: null });
+const fresh = (model: string): Live => ({ runId: null, userSeq: null, segs: [], calls: {}, cards: {}, model, notices: [], usage: null, context: null });
 
 const fmt = (n: number) => (n >= 10000 ? `${Math.round(n / 1000)}k` : n.toLocaleString());
 
@@ -78,8 +82,9 @@ const REPORT_QUOTE_MAX = 3000;
  *  is still under it. */
 const STOP_GRACE_MS = 400;
 
-/** A message written while the assistant answers. It is sent by itself once
- *  the answers before it end, however they end. */
+/** A message written while the assistant answers. The run's next step takes it
+ *  along with its results; when there is none (the answer ends first), it is
+ *  sent by itself once the answers before it end, however they end. */
 interface Queued {
   id: number;
   text: string;
@@ -113,7 +118,7 @@ interface Props {
   tabServer?: string | null;
   attach?: Attach;
   /** The AI tab's own controls: what takes the title's place (its chat
-   *  picker), what ends the bar, what the options drawer adds, and the notes
+   *  picker), what ends the bar, what the chat's settings add, and the notes
    *  shown under the bar. */
   titleSlot?: ReactNode;
   barEnd?: ReactNode;
@@ -135,32 +140,72 @@ interface Props {
   onBusy?: (busy: boolean) => void;
   /** The backend says this chat is answering, in a view that isn't this one. */
   elsewhere?: boolean;
+  /** A provider changed from here (signed in again, or saved for new chats): read them again. */
+  onProviders?: () => void;
+  /** Opens the providers' settings: keys, sign-ins, addresses. */
+  onOpenSettings?: () => void;
 }
 
-/** Whether the options drawer is open, kept per device. Closed by default:
+/** Whether the chat's settings are open, kept per device. Closed by default:
  *  the chat gets the room. */
 const DRAWER_KEY = "submarine-ai-options-open";
 const readDrawer = () => {
   try { return localStorage.getItem(DRAWER_KEY) === "1"; } catch { return false; }
 };
 
-/** Each provider's models, as it last named them, for as long as the app
- *  runs. Reading them is a call to the provider, so the Model picker asks
- *  once; its reload button asks again. */
-const modelLists = new Map<number, ModelInfo[]>();
-
-/** A label above a field in the options drawer. */
-const Field = ({ label, children }: { label: string; children: ReactNode }) => (
-  <label className="flex flex-col gap-1 min-w-0">
-    <span className="text-[11px] font-semibold text-zinc-500">{label}</span>
+/** A part of the chat's settings, with its name. */
+export const Section = ({ title, children }: { title: string; children: ReactNode }) => (
+  <section className="px-3 sm:px-4 py-3 space-y-2 border-t border-white/5">
+    <h3 className="text-[12px] font-semibold text-zinc-200">{title}</h3>
     {children}
-  </label>
+  </section>
 );
+
+/** The longest reply, in tokens, typed in place: it counts on Enter, or once
+ *  the field or the settings are left. Escape puts back what it was. */
+const ReplyLimit = ({ value, cap, disabled, onSet }: { value: number | null; cap: number | null; disabled: boolean; onSet: (n: number | null) => void }) => {
+  const [text, setText] = useState(value ? String(value) : "");
+  useEffect(() => { setText(value ? String(value) : ""); }, [value]);
+  const typed = text.trim();
+  const bad = typed !== "" && !/^[1-9]\d{0,6}$/.test(typed);
+  const commit = () => {
+    const n = typed ? Number(typed) : null;
+    if (!bad && n !== value) onSet(n);
+  };
+  const latest = useRef(commit);
+  latest.current = commit;
+  useEffect(() => () => latest.current(), []);
+  return (
+    <label className="block space-y-1">
+      <span className={smallLabel}>Longest reply, in tokens</span>
+      <input
+        aria-label="Longest reply, in tokens"
+        inputMode="numeric"
+        value={text}
+        disabled={disabled}
+        placeholder="Provider's default"
+        aria-invalid={bad || undefined}
+        onChange={(e) => setText(e.target.value)}
+        onBlur={commit}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") { e.preventDefault(); commit(); }
+          if (e.key === "Escape") { e.stopPropagation(); setText(value ? String(value) : ""); }
+        }}
+        className={`block w-full sm:w-56 h-10 sm:h-8 px-2.5 bg-zinc-950 border rounded-lg text-[12px] text-zinc-100 focus:outline-none disabled:opacity-40 ${bad ? "border-rose-500/50" : "border-white/10 focus:border-primary/50"}`}
+      />
+      <span className={`block text-[11px] leading-snug ${bad ? "text-rose-300" : "text-zinc-500"}`}>
+        {bad ? "A whole number from 1, or empty for the provider's default."
+          : cap ? `Empty means the provider's default. This model writes at most ${cap.toLocaleString()} tokens in a reply, whatever is asked for here.`
+          : "Empty means the provider's default."}
+      </span>
+    </label>
+  );
+};
 
 /** An icon button in a chat's bar: as tall on a phone as the bar's other controls. */
 export const barIcon = "h-10 w-9 sm:h-7 sm:w-7 shrink-0 rounded-lg flex items-center justify-center";
 
-/** An on/off switch in the options drawer. */
+/** An on/off switch in the chat's settings. */
 export const Toggle = ({ on, label, onChange, disabled }: { on: boolean; label: string; onChange: (v: boolean) => void; disabled?: boolean }) => (
   <button type="button" role="switch" aria-checked={on} disabled={disabled} onClick={() => onChange(!on)}
     className="min-h-10 sm:min-h-0 flex items-center gap-2 text-[12px] text-zinc-300 disabled:opacity-40">
@@ -170,6 +215,8 @@ export const Toggle = ({ on, label, onChange, disabled }: { on: boolean; label: 
     {label}
   </button>
 );
+
+const planButton = "h-10 sm:h-8 px-3 rounded-lg text-[12px] font-semibold bg-primary/15 border border-primary/30 text-primary hover:bg-primary hover:text-zinc-950 transition-all";
 
 /** Appends to the last segment of that kind, or starts one. */
 const grow = (segs: Seg[], kind: "text" | "thinking", text: string): Seg[] => {
@@ -186,7 +233,8 @@ const addCard = (l: Live, id: string, call: LiveCall): Live => {
 
 const reduce = (l: Live, e: AiEvent): Live => {
   switch (e.type) {
-    case "run_started": return { ...l, runId: e.run_id, model: e.model };
+    case "run_started": return { ...l, runId: e.run_id, userSeq: e.user_seq, model: e.model };
+    case "user_message": return { ...l, segs: [...l.segs, { kind: "user", text: e.text }] };
     case "model": return { ...l, model: e.model };
     case "text_delta": return { ...l, segs: grow(l.segs, "text", e.text) };
     case "thinking_delta": return { ...l, segs: grow(l.segs, "thinking", e.text) };
@@ -292,7 +340,7 @@ const chatMarkdown = (v: ChatView, nameOf: (uuid: string | undefined) => string 
     if (i.kind === "note") {
       if (i.text) out.push(`*${i.text}*`);
     } else if (i.kind === "user") {
-      if (!i.results && i.text) out.push(`**You:**\n\n${i.text}`);
+      for (const said of i.results ? i.said ?? [] : [i.text]) if (said) out.push(`**You:**\n\n${said}`);
     } else {
       if (i.text) out.push(`**Assistant:**\n\n${i.text}`);
       for (const c of i.calls ?? []) out.push(callMarkdown(c, nameOf(c.server) ?? ""));
@@ -304,6 +352,7 @@ const chatMarkdown = (v: ChatView, nameOf: (uuid: string | undefined) => string 
 export const ChatPanel = ({
   chatId, providers, onChanged, onDeleted, onBack, onInsert, sessionId: givenSession = null, level: givenLevel = null, onRunEvent, attach,
   titleSlot, barEnd, drawerExtra, banner, onContinued, onOpenServer, sessions, onContinuing, onBusy, elsewhere = false, tabServer = null,
+  onProviders, onOpenSettings,
 }: Props) => {
   const confirm = useConfirm();
   const prompt = useTextPrompt();
@@ -385,12 +434,23 @@ export const ChatPanel = ({
   // and it isn't saved: it is a figure for the key, not for the chat.
   const [limits, setLimits] = useState<Limits | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // What the ChatGPT plan refused a send with, when nothing of it is stored.
+  const [planError, setPlanError] = useState<string | null>(null);
+  // Signed in again since the last failure.
+  const [signedIn, setSignedIn] = useState(false);
   const [text, setText] = useState("");
-  // Messages written while the assistant answers, sent one at a time.
+  // Messages written while the assistant answers, until its run takes them or
+  // they are sent, one at a time, after it.
   const [queue, setQueue] = useState<Queued[]>([]);
   const queueRef = useRef(queue);
   queueRef.current = queue;
   const queueSeq = useRef(0);
+  const queueRev = useRef(0);
+  const runId = live?.runId ?? null;
+  // A failure here loses nothing: what the run doesn't take is sent after it.
+  useEffect(() => {
+    if (runId !== null) ai.queue(runId, ++queueRev.current, queue).catch(() => {});
+  }, [runId, queue]);
   const [levels, setLevels] = useState<string[]>([]);
   const [menu, setMenu] = useState(false);
   // The menu hangs left from its button, inside the window: on a phone, with
@@ -413,6 +473,13 @@ export const ChatPanel = ({
   }, [menu]);
   const [attachMenu, setAttachMenu] = useState(false);
   const [drawer, setDrawerState] = useState(readDrawer);
+  // The settings show what answers in one line; "Change" opens the choices.
+  const [picking, setPicking] = useState(false);
+  // The model menu's button while the menu is open.
+  const [modelMenu, setModelMenu] = useState<HTMLElement | null>(null);
+  // A provider whose models are shown before the chat goes over to it.
+  const [browse, setBrowse] = useState<number | null>(null);
+  const closeModelMenu = useCallback(() => { setModelMenu(null); setBrowse(null); }, []);
   // "Continue in a new chat" is writing its summary.
   const [continuing, setContinuing] = useState(false);
   const drafted = useRef(false);
@@ -429,6 +496,8 @@ export const ChatPanel = ({
   // would reload the chat list with the search and filter of back then.
   const changedRef = useRef(onChanged);
   changedRef.current = onChanged;
+  const providersRef = useRef(onProviders);
+  providersRef.current = onProviders;
   // On the AI page, the feed of the session a run acts through: its events go
   // to that session's AI terminal too, as the AI tab's do. Taken when the run
   // starts, so a later session with the same id (the next profile's) never
@@ -512,6 +581,19 @@ export const ChatPanel = ({
 
   const settings = view?.settings;
   const provider = providers.find((p) => p.id === settings?.provider_id) ?? null;
+  // The chat's provider now, and the one that answers: an answer goes on with
+  // the provider it started with when another is picked meanwhile.
+  const providerNow = useRef<number | null>(null);
+  providerNow.current = settings?.provider_id ?? null;
+  const runProvider = useRef<number | null>(null);
+  // While a run answers, its own turns show from its events: the chat, read
+  // again meanwhile (a new model, a new name), has the finished ones too.
+  const userSeq = live?.userSeq ?? null;
+  const items = useMemo(() => {
+    const all = view?.items ?? [];
+    const own = userSeq === null ? -1 : all.findIndex((i) => (i.seq ?? 0) > userSeq);
+    return own < 0 ? all : all.slice(0, own);
+  }, [view, userSeq]);
 
   useEffect(() => {
     if (!settings?.provider_id || !settings.model) { setLevels([]); return; }
@@ -522,42 +604,27 @@ export const ChatPanel = ({
     return () => { gone = true; };
   }, [settings?.provider_id, settings?.model, provider]);
 
-  // The provider's models, for the Model picker and the output limit's hint.
-  // Read when the options drawer opens, once per provider for as long as the
-  // app runs; the reload button in the picker reads them again.
-  const [models, setModels] = useState<ModelInfo[] | null>(null);
-  const [modelsBusy, setModelsBusy] = useState(false);
-  const [modelsError, setModelsError] = useState<string | null>(null);
-  const providerId = settings?.provider_id ?? null;
-  const loadModels = useCallback(async (again: boolean) => {
-    if (!providerId) return;
-    const kept = modelLists.get(providerId);
-    if (kept && !again) { setModels(kept); return; }
-    setModelsBusy(true);
-    setModelsError(null);
-    try {
-      const list = await ai.models(providerId);
-      modelLists.set(providerId, list);
-      if (alive.current) setModels(list);
-    } catch (e) {
-      // No list: the picker keeps the model it has and takes a typed one.
-      if (alive.current) { setModels(null); setModelsError(errText(e)); }
-    } finally {
-      if (alive.current) setModelsBusy(false);
-    }
-  }, [providerId]);
-  useEffect(() => {
-    setModelsError(null);
-    setModels(providerId ? modelLists.get(providerId) ?? null : null);
-  }, [providerId]);
-  useEffect(() => {
-    if (drawer && providerId && !modelLists.has(providerId)) void loadModels(false);
-  }, [drawer, providerId, loadModels]);
+  // The provider's models, for the model menu and the reply limit's hint:
+  // read when the menu or the chat's settings first show.
+  const browsed = providers.find((p) => p.id === browse) ?? null;
+  const listed = browsed ?? provider;
+  const models = useModels(listed?.id ?? null, (drawer || modelMenu !== null) && (listed?.kind !== "chatgpt" || listed.has_key));
+  const canPick = !!provider && !!settings?.model;
+  const model = models.models?.find((m) => m.id === settings?.model);
   /** The most the model takes as output, when the provider said so. */
-  const modelCap = models?.find((m) => m.id === settings?.model)?.max_output ?? null;
+  const modelCap = model?.max_output ?? null;
+
+  const signIn = useChatGptSignIn((p) => {
+    forgetModels(p.id);
+    setSignedIn(true);
+    setPlanError(null);
+    providersRef.current?.();
+  });
 
   const setDrawer = (open: boolean) => {
     setDrawerState(open);
+    setPicking(false);
+    setBrowse(null);
     try { localStorage.setItem(DRAWER_KEY, open ? "1" : "0"); } catch { /* not kept */ }
   };
   useEffect(() => {
@@ -569,7 +636,7 @@ export const ChatPanel = ({
     const onDown = (e: MouseEvent) => {
       const t = e.target as Node;
       if (drawerRef.current?.contains(t) || drawerButton.current?.contains(t)) return;
-      // A dialog the drawer opened (turning on Auto, say) isn't outside it.
+      // A dialog the settings opened (turning on Auto, say) isn't outside them.
       if (t instanceof Element && t.closest("[role=dialog]")) return;
       setDrawer(false);
     };
@@ -641,8 +708,11 @@ export const ChatPanel = ({
       runFeed.current?.emit(e, chatId);
     }
     setLive((cur) => reduce(cur ?? fresh(""), e));
-    if (e.type === "limits") setLimits(e.limits);
+    if (e.type === "user_message") setQueue((q) => q.filter((x) => x.id !== e.id));
+    if (e.type === "limits" && runProvider.current === providerNow.current) setLimits(e.limits);
     if (e.type === "run_finished") {
+      // The plan's refusal can be a sign-in that ended: the provider says so.
+      if (chatGptError(e.error)) providersRef.current?.();
       // A failed run marks its message ("No answer: …"), which the reload
       // shows; the error isn't repeated in a box of its own.
       void load().then(() => setLive(null));
@@ -683,6 +753,10 @@ export const ChatPanel = ({
   // own provider; a consent tag that names another one means this view is
   // behind (the chat's provider changed meanwhile), so the chat is read again.
   const failText = (e: unknown): string => {
+    if (chatGptError(e)) {
+      setPlanError(chatGptError(e));
+      onProviders?.();
+    }
     if (consentNeeded(e) === null) return errText(e);
     void load();
     return "This chat's provider changed meanwhile. Check it, then try again.";
@@ -701,6 +775,8 @@ export const ChatPanel = ({
 
   const start = async (kind: "send" | "retry", body?: string) => {
     setError(null);
+    setPlanError(null);
+    setSignedIn(false);
     startedAt.current = performance.now();
     stick.current = true;
     callServer.current.clear();
@@ -719,6 +795,7 @@ export const ChatPanel = ({
       runFeed.current = onPage && sessionId ? feedOf(sessionId) : undefined;
     }
     setLive(fresh(settings?.model ?? ""));
+    runProvider.current = settings?.provider_id ?? null;
     const runSessions = multi ? memberSessions : null;
     const go = () => (kind === "send" ? ai.send(chatId, body ?? "", onEvent, sessionId, runSessions) : ai.retry(chatId, onEvent, sessionId, runSessions));
     try {
@@ -760,8 +837,8 @@ export const ChatPanel = ({
     void start("send", body);
   };
 
-  // The next queued message goes once the answer before it ends, however it
-  // ends: Stop stops one answer, and the queue goes on (Remove all empties it).
+  // A queued message no step took goes once the answer before it ends, however
+  // it ends: Stop stops one answer, and the queue goes on (Remove all empties it).
   const drain = useRef<() => void>(() => {});
   drain.current = () => {
     if (live || continuing || !view || queue.length === 0) return;
@@ -858,24 +935,44 @@ export const ChatPanel = ({
     }
   };
 
+  // The settings on their way to being saved: a second change made meanwhile
+  // (the effort right after the model) builds on them, not on the ones before.
+  const saving = useRef<ChatSettings | null>(null);
   const change = async (patch: Partial<ChatSettings>) => {
     if (!settings) return;
+    const next = { ...(saving.current ?? settings), ...patch };
+    saving.current = next;
+    // What was picked shows at once; the chat read again shows what was saved.
+    setView((v) => (v ? { ...v, settings: next } : v));
     try {
-      await ai.setChatSettings(chatId, { ...settings, ...patch });
-      await load();
+      await ai.setChatSettings(chatId, next);
       onChanged();
     } catch (e) {
       setError(errText(e));
     }
+    if (saving.current !== next) return;
+    saving.current = null;
+    await load();
   };
 
+  const takeProvider = (p: ProviderView, model: string) => {
+    setBrowse(null);
+    // The limits on screen are the old provider's.
+    setLimits(null);
+    const { effort, max_tokens, show_reasoning, fallback } = p.defaults;
+    void change({ provider_id: p.id, model, effort, max_tokens, show_reasoning, fallback });
+  };
   const pickProvider = (id: number) => {
     const p = providers.find((x) => x.id === id);
     if (!p) return;
-    // The limits on screen are the old provider's.
-    setLimits(null);
-    // A provider saved without a model keeps the chat's: it can be changed next.
-    void change({ provider_id: id, model: p.model || settings?.model || "", effort: p.defaults.effort, max_tokens: p.defaults.max_tokens, show_reasoning: p.defaults.show_reasoning, fallback: p.defaults.fallback });
+    if (id === settings?.provider_id) setBrowse(null);
+    // One saved without a model answers once one of its models is picked.
+    else if (!p.model) setBrowse(id);
+    else takeProvider(p, p.model);
+  };
+  const pickModel = (id: string) => {
+    if (browsed) takeProvider(browsed, id);
+    else void change({ model: id });
   };
 
   const rename = async () => {
@@ -911,31 +1008,23 @@ export const ChatPanel = ({
     try { await ai.deleteChat(chatId, clear); } catch (e) { setError(errText(e)); }
   };
 
-  const setMaxTokens = async () => {
-    setMenu(false);
-    const t = await prompt({
-      title: "Max output tokens",
-      message: modelCap
-        ? `Empty means the provider's default. This model writes at most ${modelCap.toLocaleString()} tokens in a reply, whatever is asked for here.`
-        : "Empty means the provider's default.",
-      initialValue: settings?.max_tokens ? String(settings.max_tokens) : "",
-      validate: (v) => (v.trim() === "" || /^[1-9]\d{0,6}$/.test(v.trim()) ? null : "A whole number from 1"),
-    });
-    if (t == null) return;
-    void change({ max_tokens: t.trim() ? Number(t.trim()) : null });
-  };
-
-  /** A model id that the provider's list doesn't have. */
-  const typeModel = async () => {
-    const m = await prompt({
-      title: "Model id",
-      message: "The id the provider knows this model by.",
-      initialValue: settings?.model ?? "",
-      validate: (v) => (v.trim() ? null : "An id, as the provider writes it"),
-    });
-    if (m == null) return;
-    const id = m.trim();
-    if (id && id !== settings?.model) void change({ model: id });
+  /** Whether a new chat starts as this one is set now. */
+  const forNew = !!provider && !!settings && provider.is_default && provider.model === settings.model && provider.defaults.effort === settings.effort
+    && provider.defaults.max_tokens === settings.max_tokens && provider.defaults.show_reasoning === settings.show_reasoning && provider.defaults.fallback === settings.fallback;
+  /** New chats start with this chat's provider, model and settings. */
+  const useForNew = async () => {
+    if (!settings?.provider_id) return;
+    setError(null);
+    try {
+      // As it is saved now: this view's list can be behind.
+      const p = (await ai.providers()).find((x) => x.id === settings.provider_id);
+      if (!p) return;
+      const { model, effort, max_tokens, show_reasoning, fallback } = settings;
+      await ai.saveProvider({ ...inputFrom(p), model, defaults: { effort, max_tokens, show_reasoning, fallback }, is_default: true });
+      onProviders?.();
+    } catch (e) {
+      setError(errText(e));
+    }
   };
 
   // As a terminal's links ask. The host gets a line of its own: an address
@@ -1018,6 +1107,7 @@ export const ChatPanel = ({
   const continueNew = async () => {
     if (!onContinued) return;
     setError(null);
+    setPlanError(null);
     startedAt.current = performance.now();
     setContinuing(true);
     onContinuing?.(true);
@@ -1056,14 +1146,15 @@ export const ChatPanel = ({
     return { input, output, cached, cost: hasCost ? cost : null };
   }, [view]);
 
-  const lastUserFailed = (() => {
+  const lastFailure = (() => {
     const items = view?.items ?? [];
     for (let i = items.length - 1; i >= 0; i--) {
       if (items[i].kind === "note") continue;
-      return items[i].kind === "user" && !!items[i].failed;
+      return items[i].kind === "user" ? items[i].failed ?? null : null;
     }
-    return false;
+    return null;
   })();
+  const lastUserFailed = !!lastFailure;
 
   if (!view) {
     return (
@@ -1076,6 +1167,43 @@ export const ChatPanel = ({
   const kind = provider?.kind ?? "compat";
   const profile = provider && provider.kind === "compat" ? provider.profile : null;
   const running = !!live || continuing;
+  // What keeps a ChatGPT plan from answering: the sign-in as it is now, or
+  // what the last send was refused with. An earlier refusal says nothing
+  // about a sign-in made since.
+  const refused = planError ?? (signedIn ? null : chatGptError(lastFailure?.error ?? ""));
+  const planStop = kind !== "chatgpt" || running ? null
+    : !provider?.account?.signed_in ? "CHATGPT_SIGN_IN"
+    : !provider.account.plan ? "CHATGPT_NO_PLAN"
+    : refused;
+  const modelName = model?.name || settings?.model || "";
+  const modelNote = browsed ? `Pick a model to go on with ${browsed.name}.`
+    : live ? "This answer goes on as it started. A change counts from the next one."
+    : view.items.length > 0 ? "After a switch the whole chat is read again without the provider's cache, so the next message uses more."
+    : null;
+  const picker = (place: "menu" | "panel") => settings && (
+    <ModelPicker
+      providers={providers}
+      provider={listed}
+      settings={browsed ? { ...settings, model: "" } : settings}
+      levels={browsed ? [] : levels}
+      models={models}
+      disabled={continuing}
+      onProvider={pickProvider}
+      onModel={pickModel}
+      onEffort={(e) => void change({ effort: e })}
+      onOpenSettings={onOpenSettings && (() => { closeModelMenu(); setDrawer(false); onOpenSettings(); })}
+      note={modelNote}
+      height={place === "menu" ? "h-52" : "max-h-52"}
+      autoFocus={place === "menu" && !IS_MOBILE}
+    />
+  );
+  // With tools, a run has steps: what is written meanwhile goes along with the
+  // next one, which a card that waits for the user holds up.
+  const hasSteps = members.length > 0 || !!view.workspace;
+  const cardWaits = !!live && Object.values(live.calls).some((c) => c.needs !== "none" && !c.how && !c.record);
+  const queueNote = hasSteps
+    ? cardWaits ? "The assistant reads this once you answer the card above" : "The assistant reads this at its next step, or right after this answer"
+    : queue.length === 1 ? "Queued: sent when this answer ends" : `Queued: ${queue.length} messages, sent one at a time as each answer ends`;
   // The context meter: the last request's input against the model's limit.
   const context = live?.context ?? view.context;
   const share = context?.limit ? context.used / context.limit : null;
@@ -1097,9 +1225,10 @@ export const ChatPanel = ({
 
   return (
     <div className="flex-1 flex flex-col min-h-0 min-w-0">
-      {/* One bar: the title (or the tab's chat picker), Options, the menu. Stop
-          is in the message box, in the Send button's place.
-          The chat's settings are in the drawer under it, closed by default. */}
+      {/* One bar: the title (or the tab's chat picker), the chat's settings,
+          the menu. Stop is in the message box, in the Send button's place, and
+          the model is picked under it.
+          The settings are in the drawer under the bar, closed by default. */}
       <div className="relative shrink-0 z-20">
         <div className="h-11 px-1 sm:px-2 flex items-center gap-1 sm:gap-1.5 border-b border-white/5 bg-white/[0.02]">
           {onBack && (
@@ -1111,14 +1240,13 @@ export const ChatPanel = ({
           <button
             ref={drawerButton}
             type="button"
-            aria-label="Chat options"
+            aria-label="Chat settings"
             aria-expanded={drawer}
-            title={`Provider, model and effort: ${provider?.name ?? "none"} · ${settings?.model ?? ""}`}
+            title="Chat settings"
             onClick={() => setDrawer(!drawer)}
-            className={`h-10 sm:h-8 min-w-9 sm:min-w-0 px-2 rounded-lg flex items-center justify-center gap-1.5 text-[11.5px] border transition-colors ${drawer ? "border-primary/40 text-primary bg-primary/10" : "border-white/10 text-zinc-300 hover:bg-white/5"}`}
+            className={`${barIcon} ${drawer ? "text-primary bg-primary/10" : "text-zinc-400 hover:text-zinc-100 hover:bg-white/5"}`}
           >
-            <SlidersHorizontal size={13} className="shrink-0" />
-            {!titleSlot && <span className="hidden sm:inline truncate max-w-[12rem] font-mono" dir="ltr">{settings?.model}</span>}
+            <SlidersHorizontal size={14} />
           </button>
           <div className="relative">
             <button type="button" aria-label="Chat menu" onClick={() => setMenu((m) => !m)} className={`${barIcon} text-zinc-400 hover:text-zinc-100 hover:bg-white/5`}>
@@ -1130,13 +1258,13 @@ export const ChatPanel = ({
                   <Pencil size={12} /> Rename
                 </button>
                 <button type="button" disabled={running} className="w-full text-left px-3 py-3 sm:py-2 rounded-lg hover:bg-white/5 text-zinc-200 flex items-center gap-2 disabled:opacity-40"
-                  title="Let the assistant work on more servers in this chat" onClick={() => { setMenu(false); setAdding(true); }}>
+                  title={running ? "The servers can change once this answer ends" : "Let the assistant work on more servers in this chat"} onClick={() => { setMenu(false); setAdding(true); }}>
                   <ServerCog size={12} /> Add servers
                 </button>
                 <CopyChatItem text={() => chatMarkdown(view, nameOf)} onDone={() => setMenu(false)} />
                 {canContinue && (
                   <button type="button" disabled={running} className="w-full text-left px-3 py-3 sm:py-2 rounded-lg hover:bg-white/5 text-zinc-200 flex items-center gap-2 disabled:opacity-40"
-                    title="A new chat that starts from a summary of this one" onClick={() => { setMenu(false); void continueNew(); }}>
+                    title={running ? "Once this answer ends" : "A new chat that starts from a summary of this one"} onClick={() => { setMenu(false); void continueNew(); }}>
                     <MessageSquarePlus size={12} /> Continue in a new chat
                   </button>
                 )}
@@ -1150,105 +1278,100 @@ export const ChatPanel = ({
         </div>
 
         {drawer && (
-          <div ref={drawerRef} className="absolute left-0 right-0 top-full max-h-[calc(100vh-17rem)] sm:max-h-[70vh] overflow-y-auto border-b border-white/10 bg-shade-141417 shadow-2xl shadow-black/60">
-            <div className="p-3 space-y-3">
-              <div className="grid grid-cols-1 sm:grid-cols-[minmax(0,1fr)_minmax(0,1.3fr)] gap-2">
-                <Field label="Provider">
-                  <select
-                    aria-label="Provider"
-                    disabled={running}
-                    className="h-10 sm:h-8 px-2 bg-zinc-950 border border-white/10 rounded-lg text-[12px] text-zinc-200"
-                    value={settings?.provider_id ?? ""}
-                    onChange={(e) => pickProvider(Number(e.target.value))}
-                  >
-                    {!provider && <option value="">Pick a provider</option>}
-                    {providers.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
-                  </select>
-                </Field>
-                <Field label="Model">
-                  <ModelPicker
-                    value={settings?.model ?? ""}
-                    models={models}
-                    busy={modelsBusy}
-                    error={modelsError}
-                    disabled={running}
-                    onPick={(m) => void change({ model: m })}
-                    onType={() => void typeModel()}
-                    onReload={() => void loadModels(true)}
-                  />
-                </Field>
-              </div>
-              <div className="flex flex-wrap items-end gap-x-4 gap-y-2">
-                {levels.length > 0 && (
-                  <Field label="Effort">
-                    <select
-                      aria-label="Effort"
-                      disabled={running}
-                      className="h-10 sm:h-8 px-2 bg-zinc-950 border border-white/10 rounded-lg text-[12px] text-zinc-200"
-                      value={settings?.effort ?? ""}
-                      onChange={(e) => void change({ effort: e.target.value || null })}
-                    >
-                      <option value="">Default</option>
-                      {levels.map((l) => <option key={l} value={l}>{effortLabel(kind, profile, l)}</option>)}
-                    </select>
-                  </Field>
-                )}
-                <Field label="Max output">
-                  <button type="button" disabled={running} onClick={() => void setMaxTokens()}
-                    title={modelCap && settings?.max_tokens && settings.max_tokens > modelCap ? `${settings.max_tokens.toLocaleString()} asked for, but this model writes at most ${modelCap.toLocaleString()} tokens in a reply.` : undefined}
-                    className="h-10 sm:h-8 px-2 rounded-lg border border-white/10 bg-zinc-950 text-[12px] text-zinc-200 text-left hover:bg-white/5">
-                    {!settings?.max_tokens ? "Provider's default"
-                      : modelCap && settings.max_tokens > modelCap ? `${modelCap.toLocaleString()} tokens (model's most)`
-                      : `${settings.max_tokens.toLocaleString()} tokens`}
-                  </button>
-                </Field>
-                {kind === "anthropic" && (
-                  <div className="flex flex-col gap-1.5 pb-1">
-                    <Toggle on={!!settings?.show_reasoning} disabled={running} label="Reasoning summaries" onChange={(v) => void change({ show_reasoning: v })} />
-                    <Toggle on={!!settings?.fallback} disabled={running} label="Retry on another model when declined" onChange={(v) => void change({ fallback: v })} />
-                  </div>
-                )}
-              </div>
-              {/* A folder on this computer for the chat: desktop only. */}
-              {!IS_MOBILE && (
-                <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5 pt-1 border-t border-white/5">
-                  <span className="text-[11px] font-semibold text-zinc-500">Workspace folder</span>
-                  {view.workspace ? (
-                    <>
-                      <span className="flex-1 min-w-[8rem] truncate font-mono text-[11.5px] text-zinc-300" dir="ltr" title={view.workspace}>{view.workspace}</span>
-                      <button type="button" disabled={running} onClick={() => void setWorkspace(true)} className="h-10 sm:h-7 px-2 rounded-lg text-[11.5px] border border-white/10 text-zinc-300 hover:bg-white/5 disabled:opacity-40">Change</button>
-                      <button type="button" disabled={running} onClick={() => void setWorkspace(false)} className="h-10 sm:h-7 px-2 rounded-lg text-[11.5px] border border-white/10 text-zinc-300 hover:bg-white/5 disabled:opacity-40">Remove</button>
-                    </>
-                  ) : (
-                    <button type="button" disabled={running} onClick={() => void setWorkspace(true)} className="h-10 sm:h-7 px-2 rounded-lg text-[11.5px] border border-white/10 text-zinc-300 hover:bg-white/5 disabled:opacity-40">Choose a folder</button>
-                  )}
-                  <p className="basis-full text-[10.5px] text-zinc-500 leading-snug">
-                    A folder on this computer the assistant can list, read and write; in a chat with servers it can also copy files between the folder and a server. There, writes and copies follow the server's permission level; in a chat without a server, every write asks first. The provider gets the folder's name and the files the assistant reads, nothing else from this computer.
-                  </p>
-                </div>
-              )}
-              {drawerExtra}
-              <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 pt-1 border-t border-white/5">
-                <p className="flex-1 min-w-[12rem] text-[10.5px] text-zinc-500 leading-snug">A new model or provider re-reads the whole chat without the provider's cache, so the next message costs more.</p>
-                {context && (
-                  <span className="text-[11px] text-zinc-500 shrink-0 flex items-center gap-1.5" title="How much of the model's context the last request filled">
-                    context {fmt(context.used)}{context.limit ? ` of ${fmt(context.limit)}` : ""}
-                    {share !== null && (
-                      <span className="w-12 h-1.5 rounded-full bg-white/10 overflow-hidden" aria-label={`${Math.round(share * 100)}% of the context`}>
-                        <span className={`block h-full ${share >= CONTEXT_WARN ? "bg-amber-400" : "bg-primary/70"}`} style={{ width: `${Math.min(100, Math.round(share * 100))}%` }} />
-                      </span>
-                    )}
-                  </span>
-                )}
-                <span className="text-[11px] text-zinc-500 shrink-0" title="Tokens used by this chat">
-                  {totals.input + totals.output > 0 && <>in {fmt(totals.input)}{totals.cached > 0 && ` (${fmt(totals.cached)} cached)`} · out {fmt(totals.output)}</>}
-                  {totals.cost !== null && <> · ${totals.cost.toFixed(4)}</>}
-                </span>
-                {limits && <LimitsNote limits={limits} />}
-                <button type="button" aria-label="Close options" onClick={() => setDrawer(false)} className="h-10 sm:h-7 px-2 rounded-lg text-[11px] text-zinc-400 border border-white/10 hover:bg-white/5 flex items-center gap-1 shrink-0">
-                  <ChevronUp size={12} /> Close
+          <div ref={drawerRef} data-chat-settings="" className="absolute left-0 right-0 top-full max-h-[calc(100vh-17rem)] sm:max-h-[70vh] overflow-y-auto custom-scrollbar border-b border-white/10 bg-shade-141417 shadow-2xl shadow-black/60">
+            <div className="max-w-3xl mx-auto">
+              <div className="sticky top-0 z-10 h-11 sm:h-10 pl-3 sm:pl-4 pr-1 sm:pr-2 flex items-center bg-shade-141417">
+                <h2 className="flex-1 text-[13px] font-semibold text-zinc-100">Chat settings</h2>
+                <button type="button" aria-label="Close chat settings" title="Close" onClick={() => setDrawer(false)} className={`${barIcon} text-zinc-400 hover:text-zinc-100 hover:bg-white/5`}>
+                  <X size={15} />
                 </button>
               </div>
+              <Section title="What answers">
+                {canPick && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex-1 min-w-[10rem]">
+                      <div className="text-[12.5px] text-zinc-200 truncate" dir="auto">{modelName}</div>
+                      <div className="text-[11px] text-zinc-500 truncate">{provider.name}{levels.length > 0 && ` · ${settings.effort ? effortLabel(kind, profile, settings.effort) : "Default"} effort`}</div>
+                    </div>
+                    {forNew ? (
+                      <span className="flex items-center gap-1.5 text-[11px] text-zinc-500"><Check size={12} className="text-emerald-400" /> New chats start with this</span>
+                    ) : (
+                      <button type="button" disabled={continuing} onClick={() => void useForNew()} title="New chats start with this provider, model, effort and the settings under Advanced"
+                        className="h-10 sm:h-8 px-3 rounded-lg text-[11.5px] border border-white/10 text-zinc-300 hover:bg-white/5 disabled:opacity-40">
+                        Use for new chats
+                      </button>
+                    )}
+                    <button type="button" aria-expanded={picking} disabled={continuing} onClick={() => setPicking((p) => !p)}
+                      className="h-10 sm:h-8 px-3 rounded-lg text-[11.5px] border border-white/10 text-zinc-300 hover:bg-white/5 disabled:opacity-40">
+                      {picking ? "Done" : "Change model"}
+                    </button>
+                  </div>
+                )}
+                {(picking || !canPick) && <div className={canPick ? "pt-1" : ""}>{picker("panel")}</div>}
+              </Section>
+              {drawerExtra}
+              {/* A folder on this computer for the chat: desktop only. */}
+              {!IS_MOBILE && (
+                <Section title="Workspace folder">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {view.workspace ? (
+                      <>
+                        <span className="flex-1 min-w-[8rem] truncate font-mono text-[11.5px] text-zinc-300" dir="ltr" title={view.workspace}>{view.workspace}</span>
+                        <button type="button" disabled={running} onClick={() => void setWorkspace(true)} className="h-10 sm:h-8 px-3 rounded-lg text-[11.5px] border border-white/10 text-zinc-300 hover:bg-white/5 disabled:opacity-40">Change</button>
+                        <button type="button" disabled={running} onClick={() => void setWorkspace(false)} className="h-10 sm:h-8 px-3 rounded-lg text-[11.5px] border border-white/10 text-zinc-300 hover:bg-white/5 disabled:opacity-40">Remove</button>
+                      </>
+                    ) : (
+                      <button type="button" disabled={running} onClick={() => void setWorkspace(true)} className="h-10 sm:h-8 px-3 rounded-lg text-[11.5px] border border-white/10 text-zinc-300 hover:bg-white/5 disabled:opacity-40">Choose a folder</button>
+                    )}
+                    {live && <span className="text-[11px] text-zinc-500">It can change once this answer ends.</span>}
+                  </div>
+                  <p className="text-[11px] text-zinc-500 leading-snug">
+                    {members.length > 0
+                      ? "The assistant can list, read and write this folder on your computer, and copy files between it and a server. Writes and copies follow the server's permission level."
+                      : "The assistant can list, read and write this folder on your computer. In a chat without a server, every write asks first."}
+                    {" "}The provider gets the folder's name and the files the assistant reads, nothing else from this computer.
+                  </p>
+                </Section>
+              )}
+              {kind !== "chatgpt" && settings && (
+                <details className="group/adv border-t border-white/5">
+                  <summary className="cursor-pointer select-none list-none px-3 sm:px-4 min-h-11 sm:min-h-10 flex items-center gap-1.5 text-[12px] font-semibold text-zinc-200">
+                    <ChevronDown size={13} className="text-zinc-500 transition-transform group-open/adv:rotate-0 -rotate-90" /> Advanced
+                  </summary>
+                  <div className="px-3 sm:px-4 pb-3 space-y-3">
+                    <ReplyLimit value={settings.max_tokens} cap={modelCap} disabled={continuing} onSet={(n) => void change({ max_tokens: n })} />
+                    {kind === "anthropic" && (
+                      <div className="flex flex-col gap-2">
+                        <Toggle on={settings.show_reasoning} disabled={continuing} label="Reasoning summaries" onChange={(v) => void change({ show_reasoning: v })} />
+                        <Toggle on={settings.fallback} disabled={continuing} label="Retry on another model when declined" onChange={(v) => void change({ fallback: v })} />
+                      </div>
+                    )}
+                  </div>
+                </details>
+              )}
+              {(context || totals.input + totals.output > 0 || totals.cost !== null || limits) && (
+                <Section title="Used so far">
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
+                    {context && (
+                      <span className="text-[11px] text-zinc-500 flex items-center gap-1.5" title="How much of the model's context the last request filled">
+                        context {fmt(context.used)}{context.limit ? ` of ${fmt(context.limit)}` : ""}
+                        {share !== null && (
+                          <span className="w-16 h-1.5 rounded-full bg-white/10 overflow-hidden" aria-label={`${Math.round(share * 100)}% of the context`}>
+                            <span className={`block h-full ${share >= CONTEXT_WARN ? "bg-amber-400" : "bg-primary/70"}`} style={{ width: `${Math.min(100, Math.round(share * 100))}%` }} />
+                          </span>
+                        )}
+                      </span>
+                    )}
+                    {(totals.input + totals.output > 0 || totals.cost !== null) && (
+                      <span className="text-[11px] text-zinc-500" title="Tokens used by this chat">
+                        {totals.input + totals.output > 0 && <>in {fmt(totals.input)}{totals.cached > 0 && ` (${fmt(totals.cached)} cached)`} · out {fmt(totals.output)}</>}
+                        {totals.cost !== null && <> · ${totals.cost.toFixed(4)}</>}
+                      </span>
+                    )}
+                    {limits && <LimitsNote limits={limits} />}
+                  </div>
+                </Section>
+              )}
             </div>
           </div>
         )}
@@ -1341,7 +1464,7 @@ export const ChatPanel = ({
             </div>
           )
         )}
-        {view.items.map((item, i) => (
+        {items.map((item, i) => (
           <Item key={`${item.kind}-${item.seq ?? `n${i}`}`} item={item} onOpenLink={itemLink} onInsert={itemInsert} onReport={itemReport} undoFor={undoFor} nameOf={multi ? nameOf : undefined} undone={view.undone} />
         ))}
         {live && (
@@ -1352,6 +1475,8 @@ export const ChatPanel = ({
                   <ToolCard key={s.key} call={live.calls[s.key]} live canAlways={canAlwaysOn(live.calls[s.key].server)} onDecide={(a) => decide(live.calls[s.key].id, a)} onStop={stop}
                     onUndo={undoFor(live.calls[s.key].server)} serverName={multi ? nameOf(live.calls[s.key].server) : null} />
                 )
+              ) : s.kind === "user" ? (
+                <Said key={i} text={s.text} />
               ) : s.kind === "thinking" ? (
                 <Thinking key={i} text={s.text} open={i === live.segs.length - 1} />
               ) : (
@@ -1360,7 +1485,7 @@ export const ChatPanel = ({
                 </div>
               ),
             )}
-            {(live.segs.length === 0 || live.segs[live.segs.length - 1].kind === "call") && !Object.values(live.calls).some((c) => !c.record) && (
+            {(live.segs.length === 0 || ["call", "user"].includes(live.segs[live.segs.length - 1].kind)) && !Object.values(live.calls).some((c) => !c.record) && (
               <div className="flex items-center gap-2 text-[12px] text-zinc-500"><Loader2 size={12} className="animate-spin" /> {live.model || "Waiting"}…</div>
             )}
             {live.notices.map((n, i) => (
@@ -1394,6 +1519,24 @@ export const ChatPanel = ({
           </div>
         )}
         {error && <div className="text-[12px] text-rose-300 bg-rose-500/10 border border-rose-500/20 rounded-lg px-3 py-2" dir="auto">{error}</div>}
+        {planStop && (signIn.waiting !== null || ["CHATGPT_LIMIT", "CHATGPT_SIGN_IN", "CHATGPT_NO_PLAN"].includes(planStop)) && (
+          <div data-plan-stop={planStop} className="rounded-xl border border-white/10 bg-white/[0.03] px-3 py-3 space-y-2 select-none">
+            {signIn.waiting !== null ? <WaitingForBrowser again /> : planStop === "CHATGPT_LIMIT" ? (
+              <>
+                <p className="text-[13px] font-semibold text-zinc-100">Usage limit reached</p>
+                <p className="text-[12px] text-zinc-400 leading-snug">It is your ChatGPT plan's limit, or the one set for Submarine. ChatGPT's settings show which one, and when it starts again. Another provider or model can go on with this chat.</p>
+                <button type="button" onClick={openUsage} className={planButton}>Manage usage</button>
+              </>
+            ) : (
+              <>
+                <p className="text-[13px] font-semibold text-zinc-100">{planStop === "CHATGPT_SIGN_IN" ? "You're signed out of ChatGPT" : "Submarine can't use your ChatGPT plan yet"}</p>
+                <p className="text-[12px] text-zinc-400 leading-snug">{planStop === "CHATGPT_SIGN_IN" ? "This chat answers with your ChatGPT plan. Sign in again to go on, or pick another provider under the message box." : "You're signed in, but didn't allow it. Allow it to go on, or pick another provider under the message box."}</p>
+                <button type="button" onClick={() => void signIn.start(provider!.id)} className={planButton}>{planStop === "CHATGPT_SIGN_IN" ? "Sign in again" : "Allow plan use"}</button>
+              </>
+            )}
+            {signIn.error && <p role="alert" className="text-[12px] text-rose-300" dir="auto">{signIn.error}</p>}
+          </div>
+        )}
         {lastUserFailed && !live && (
           <button type="button" onClick={() => void start("retry")} className="h-10 sm:h-8 px-3 rounded-lg text-[12px] font-semibold border border-white/10 text-zinc-300 hover:bg-white/5 flex items-center gap-1.5">
             <RotateCcw size={12} /> Try again
@@ -1414,7 +1557,7 @@ export const ChatPanel = ({
           <div className="px-2 pt-2 space-y-1">
             <div className="flex items-center gap-2 px-1">
               <span className="flex-1 min-w-0 text-[11px] text-zinc-500">
-                {queue.length === 1 ? "Queued: sent when this answer ends" : `Queued: ${queue.length} messages, sent one at a time as each answer ends`}
+                {queueNote}
               </span>
               {queue.length > 1 && (
                 <button type="button" onClick={() => setQueue([])}
@@ -1462,7 +1605,7 @@ export const ChatPanel = ({
             dir="auto"
             ref={composer}
             rows={2}
-            placeholder={continuing ? "Answering…" : live ? "Queue a message for after this answer" : "Message the assistant"}
+            placeholder={continuing ? "Answering…" : live ? (hasSteps ? "Write while the assistant works" : "Queue a message for after this answer") : "Message the assistant"}
             onChange={(e) => setText(e.target.value)}
             onKeyDown={(e) => {
               // A phone's keyboard has no Shift+Enter: Enter makes a new line
@@ -1494,7 +1637,7 @@ export const ChatPanel = ({
             <button
               type="button"
               aria-label={live ? "Add to queue" : "Send"}
-              title={live ? "Send after this answer" : undefined}
+              title={live ? (hasSteps ? "Send while the assistant works" : "Send after this answer") : undefined}
               disabled={!text.trim()}
               onClick={() => {
                 const queueing = !!live;
@@ -1508,60 +1651,30 @@ export const ChatPanel = ({
             </button>
           )}
         </div>
+        {/* What answers, in sight and one click from a change. */}
+        <div className="px-2 pb-1 sm:pb-1.5 -mt-1 flex items-center justify-between gap-3">
+          <button
+            type="button"
+            aria-label="Model and effort"
+            aria-haspopup="dialog"
+            aria-expanded={modelMenu !== null}
+            title={provider ? `${provider.name}: ${settings?.model || "no model picked"}` : "Pick what answers"}
+            disabled={continuing}
+            onClick={(e) => { const el = e.currentTarget; setBrowse(null); setModelMenu((m) => (m ? null : el)); }}
+            className={`h-10 sm:h-7 min-w-0 px-2 rounded-lg inline-flex items-center gap-1.5 text-[12px] disabled:opacity-40 ${modelMenu ? "bg-white/10 text-zinc-100" : provider && modelName ? "text-zinc-300 hover:bg-white/5 hover:text-zinc-100" : "text-amber-300 hover:bg-white/5"}`}
+          >
+            <span className="truncate" dir="auto">{provider && modelName ? modelName : "Pick a model"}</span>
+            {provider && settings?.effort && levels.length > 0 && <span className="shrink-0 text-zinc-500">{effortLabel(kind, profile, settings.effort)}</span>}
+            <ChevronDown size={12} className="shrink-0 text-zinc-500" />
+          </button>
+          {kind === "chatgpt" && <PlanNote className="min-w-0" />}
+        </div>
+        {modelMenu && (
+          <Popover anchor={modelMenu} onClose={closeModelMenu} width={340} label="Model and effort">
+            <div className="p-3">{picker("menu")}</div>
+          </Popover>
+        )}
       </div>
-    </div>
-  );
-};
-
-/** The value of the option that asks for an id instead of picking one. An id
- *  no provider would answer with, so it can't collide with a model. */
-const TYPE_MODEL = "\u0000type";
-
-/** The chat's model, picked from the ones its provider lists. A model that
- *  isn't listed — one too new for the list, or a name an OpenAI-compatible
- *  server takes without listing — is kept as it is, and can be typed. */
-const ModelPicker = ({ value, models, busy, error, disabled, onPick, onType, onReload }: {
-  value: string;
-  models: ModelInfo[] | null;
-  busy: boolean;
-  error: string | null;
-  disabled: boolean;
-  onPick: (m: string) => void;
-  onType: () => void;
-  onReload: () => void;
-}) => {
-  const listed = !!value && !!models?.some((m) => m.id === value);
-  return (
-    <div className="flex items-center gap-1 min-w-0">
-      <select
-        aria-label="Model"
-        dir="ltr"
-        disabled={disabled}
-        className="h-10 sm:h-8 flex-1 min-w-0 px-2 bg-zinc-950 border border-white/10 rounded-lg text-[12px] text-zinc-200"
-        value={value}
-        onChange={(e) => {
-          const m = e.target.value;
-          if (m === TYPE_MODEL) onType();
-          else if (m && m !== value) onPick(m);
-        }}
-      >
-        {!value && <option value="">{busy ? "Reading the models…" : "Pick a model"}</option>}
-        {!listed && value && <option value={value}>{value}</option>}
-        {models?.map((m) => (
-          <option key={m.id} value={m.id}>{m.name && m.name !== m.id ? `${m.name} (${m.id})` : m.id}</option>
-        ))}
-        <option value={TYPE_MODEL}>Type an id…</option>
-      </select>
-      <button
-        type="button"
-        disabled={disabled || busy}
-        onClick={onReload}
-        aria-label="Read the models again"
-        title={error ? `Couldn't read the models: ${error}` : "Read the models again"}
-        className={`${barIcon} border border-white/10 ${error ? "text-amber-400" : "text-zinc-400"} hover:bg-white/5 disabled:opacity-40`}
-      >
-        {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RotateCcw className="h-3.5 w-3.5" />}
-      </button>
     </div>
   );
 };
@@ -1622,6 +1735,18 @@ const AnswerDetails = ({ item }: { item: ChatItem }) => {
   );
 };
 
+/** The user's own words, as a bubble with a Copy button. */
+const Said = ({ text }: { text: string }) => (
+  <div className="group flex flex-col items-end gap-1">
+    <div className="max-w-[85%] rounded-2xl rounded-br-md bg-primary/10 border border-primary/20 px-3 py-2 text-[13.5px] text-zinc-100 whitespace-pre-wrap break-words" dir="auto">{text}</div>
+    {text && (
+      <div className="select-none text-zinc-600 sm:opacity-0 sm:group-hover:opacity-100 sm:focus-within:opacity-100 transition-opacity">
+        <CopyButton text={() => text} label="Copy this message" className={msgIcon} />
+      </div>
+    )}
+  </div>
+);
+
 /** One finished message, drawn again only when something it shows changed: the
  *  chat gives it functions that stay the same from one render to the next. */
 const Item = memo(function Item({ item, onOpenLink, onInsert, onReport, undoFor, nameOf, undone }: {
@@ -1640,17 +1765,14 @@ const Item = memo(function Item({ item, onOpenLink, onInsert, onReport, undoFor,
     return <div className={`text-center text-[11px] ${warn ? "text-amber-400/90" : "text-zinc-500"}`} dir="auto">{item.text}</div>;
   }
   if (item.kind === "user") {
-    // A turn of tool results isn't a message: only what happened after it shows.
-    if (item.results) return item.failed ? <div className="flex flex-col items-end"><Failed failed={item.failed} /></div> : null;
+    // A turn of tool results isn't a message: only what the user wrote during
+    // that step shows, and what happened after it.
+    const said = item.results ? item.said ?? [] : [item.text ?? ""];
+    if (!said.length && !item.failed) return null;
     return (
-      <div className="group flex flex-col items-end gap-1">
-        <div className="max-w-[85%] rounded-2xl rounded-br-md bg-primary/10 border border-primary/20 px-3 py-2 text-[13.5px] text-zinc-100 whitespace-pre-wrap break-words" dir="auto">{item.text}</div>
-        {item.text && (
-          <div className="select-none text-zinc-600 sm:opacity-0 sm:group-hover:opacity-100 sm:focus-within:opacity-100 transition-opacity">
-            <CopyButton text={() => item.text ?? ""} label="Copy this message" className={msgIcon} />
-          </div>
-        )}
-        {item.failed && <Failed failed={item.failed} />}
+      <div className="space-y-1">
+        {said.map((text, j) => <Said key={j} text={text} />)}
+        {item.failed && <div className="flex flex-col items-end"><Failed failed={item.failed} /></div>}
       </div>
     );
   }

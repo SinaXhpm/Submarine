@@ -11,7 +11,7 @@ use super::canon::{self, Role, Target, Turn};
 use super::net::{self, Route, Via};
 use super::provider::{self, Endpoint, Ev, Kind, ModelCaps, ModelInfo, Parser, ProviderError, Reply, Request, Settings, Stop};
 use super::store::{ProviderRow, TurnRow};
-use super::{act, exec, prompt, route, shape, shared, sse, with_store_at, AiEvent};
+use super::{act, chatgpt, exec, prompt, route, shape, shared, sse, with_store_at, AiEvent};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -36,8 +36,8 @@ const MAX_RETRIES: u32 = 2;
 /// can come one at a time: `include`, the summary, the other reasoning
 /// settings, the output limit.
 const MAX_DROPS: u32 = 4;
-/// A provider saved without a model ("Load models" saves first).
-pub const NO_MODEL: &str = "[AI] NO_MODEL: enter a model name for this provider, or pick one after Load models";
+/// A provider saved without a model (its list of models saves it first).
+pub const NO_MODEL: &str = "[AI] NO_MODEL: this provider has no model yet; pick one in its settings, under Settings → AI assistant";
 const MAX_ERROR_BODY: usize = 64 * 1024;
 const MAX_JSON_BODY: usize = 4 * 1024 * 1024;
 
@@ -81,7 +81,12 @@ pub fn session_for_server(db: &crate::DbState, server_uuid: &str) -> Result<Stri
 
 /// How this provider's traffic leaves, for a chat about `chat_server` (or none).
 pub async fn via(app: &tauri::AppHandle, db: &crate::DbState, row: &ProviderRow, chat_server: Option<&str>) -> Result<Via, String> {
-    Ok(match &row.view.route {
+    via_route(app, db, &row.view.route, chat_server).await
+}
+
+/// The same for a route on its own: a sign-in has no provider yet.
+pub async fn via_route(app: &tauri::AppHandle, db: &crate::DbState, route: &Route, chat_server: Option<&str>) -> Result<Via, String> {
+    Ok(match route {
         Route::System => Via::System,
         Route::Direct => Via::Direct,
         Route::Manual { url } => Via::Proxy(url.clone()),
@@ -97,7 +102,19 @@ pub async fn via(app: &tauri::AppHandle, db: &crate::DbState, row: &ProviderRow,
     })
 }
 
-async fn read_capped(mut resp: reqwest::Response, cap: usize) -> Result<Vec<u8>, ProviderError> {
+/// The endpoint for a question that isn't a chat's reply, ready to be asked:
+/// with a ChatGPT plan's token, when that is what it is.
+async fn signed_endpoint(app: &tauri::AppHandle, db: &crate::DbState, row: &ProviderRow) -> Result<Endpoint, String> {
+    let mut ep = endpoint(row);
+    if ep.kind == Kind::ChatGpt {
+        let generation = super::open_generation(db).ok_or("[STATE] DB_NOT_OPEN")?;
+        let auth = chatgpt::Auth::new(&via(app, db, row, None).await?)?;
+        ep.key = Some(chatgpt::access_token(&auth, generation, row.view.id, None).await?);
+    }
+    Ok(ep)
+}
+
+pub(super) async fn read_capped(mut resp: reqwest::Response, cap: usize) -> Result<Vec<u8>, ProviderError> {
     let mut out = Vec::new();
     loop {
         match tokio::time::timeout(IDLE, resp.chunk()).await {
@@ -207,7 +224,7 @@ fn limits_from(kind: Kind, get: impl Fn(&str) -> Option<String>) -> Option<Limit
         }
         // OpenAI's names, which the gateways and local servers that send
         // any use too.
-        Kind::OpenAi | Kind::Compat => {
+        Kind::OpenAi | Kind::ChatGpt | Kind::Compat => {
             l.requests = num("x-ratelimit-remaining-requests");
             l.requests_limit = num("x-ratelimit-limit-requests");
             l.tokens = num("x-ratelimit-remaining-tokens");
@@ -292,7 +309,7 @@ fn urlencode(s: &str) -> String {
 }
 
 pub async fn list_models(app: &tauri::AppHandle, db: &crate::DbState, row: ProviderRow) -> Result<Vec<ModelInfo>, String> {
-    let ep = endpoint(&row);
+    let ep = signed_endpoint(app, db, &row).await?;
     let client = net::client(&ep.base, &via(app, db, &row, None).await?)?;
     let mut out = Vec::new();
     match ep.kind {
@@ -320,6 +337,16 @@ pub async fn list_models(app: &tauri::AppHandle, db: &crate::DbState, row: Provi
             let page = get_json(&client, &format!("{}/models", ep.base), &provider::openai::models_headers(&ep)?).await?;
             out.extend(page["data"].as_array().into_iter().flatten().filter_map(provider::openai::model_info));
         }
+        Kind::ChatGpt => {
+            let page = get_json(&client, &format!("{}/models", ep.base), &provider::openai::models_headers(&ep)?).await.map_err(|e| chatgpt::told(ep.kind, e))?;
+            out.extend(page["models"].as_array().into_iter().flatten().filter_map(provider::openai::plan_model_info));
+            for m in &out {
+                let caps = ModelCaps { efforts: (!m.efforts.is_empty()).then(|| m.efforts.clone()), max_input: m.context, ..ModelCaps::default() };
+                shared().remember_caps(row.view.id, &m.id, caps);
+            }
+            // In OpenAI's own order: the ones it recommends come first.
+            return Ok(out);
+        }
         Kind::Compat => {
             let page = get_json(&client, &provider::compat::models_url(&ep), &provider::compat::models_headers(&ep)?).await?;
             out.extend(page["data"].as_array().into_iter().flatten().filter_map(provider::compat::model_info));
@@ -334,14 +361,14 @@ pub async fn test_provider(app: &tauri::AppHandle, db: &crate::DbState, row: Pro
     if row.view.model.is_empty() {
         return Err(NO_MODEL.into());
     }
-    let ep = endpoint(&row);
+    let ep = signed_endpoint(app, db, &row).await?;
     let client = net::client(&ep.base, &via(app, db, &row, None).await?)?;
     let settings = Settings { model: row.view.model.clone(), effort: None, max_tokens: Some(1024), show_reasoning: false, fallback: false };
     let caps = if ep.kind == Kind::Anthropic { caps(app, db, &row, &settings.model, None).await.ok() } else { None };
     let http = test_request(&ep, &settings, caps.as_ref(), shared().dropped_for(row.view.id))?;
     // A server on this machine or network may load the model first.
     let wait = if ep.profile.local() || net::plain_http(&ep.base) { FIRST_ANSWER } else { QUICK_ANSWER };
-    let resp = send_within(wait, &client, reqwest::Method::POST, &http.url, &http.headers, Some(&http.body)).await?;
+    let resp = send_within(wait, &client, reqwest::Method::POST, &http.url, &http.headers, Some(&http.body)).await.map_err(|e| chatgpt::told(ep.kind, e))?;
     // The sender stays alive to the end: a dropped one reads as Stop.
     let (_keep, never) = tokio::sync::watch::channel(false);
     let mut quiet = |_: AiEvent| {};
@@ -364,7 +391,7 @@ pub async fn test_provider(app: &tauri::AppHandle, db: &crate::DbState, row: Pro
 /// OpenAI's encrypted reasoning too: a model that doesn't reason refuses it,
 /// and the test isn't sent again without it.
 fn test_request(ep: &Endpoint, settings: &Settings, caps: Option<&ModelCaps>, mut dropped: HashSet<String>) -> Result<provider::HttpRequest, String> {
-    if ep.kind == Kind::OpenAi {
+    if matches!(ep.kind, Kind::OpenAi | Kind::ChatGpt) {
         dropped.insert(provider::openai::include_key(&settings.model));
     }
     let history = canon::render(&Turn::user_text(prompt::TEST_USER), ep.target());
@@ -534,15 +561,15 @@ pub async fn run(input: RunInput) {
     if let Ok(mut w) = shared().waiters.lock() {
         w.retain(|(r, _), _| *r != run_id);
     }
-    if let Ok(mut runs) = shared().runs.lock() {
-        runs.remove(&run_id);
-    }
+    shared().run_over(run_id);
     send_ev(AiEvent::RunFinished { stop, error });
 }
 
 /// What one request needs, the same for every step of a run.
 struct Ask<'a> {
     client: &'a reqwest::Client,
+    /// For a ChatGPT plan: where each request's token comes from.
+    auth: Option<&'a chatgpt::Auth>,
     ep: &'a Endpoint,
     row: &'a ProviderRow,
     system: &'a str,
@@ -566,9 +593,16 @@ fn provider_changed(was: &ProviderRow, now: Option<&ProviderRow>) -> Option<&'st
     match now {
         None => Some("the chat's provider was deleted"),
         Some(p) if p.view.consent_at.is_none() => Some("consent for the chat's provider was withdrawn"),
+        Some(p) if p.client.is_none() && was.client.is_some() => Some("the ChatGPT sign-in ended"),
+        Some(p) if p.client != was.client => Some("the provider's account changed"),
         Some(p) if endpoint(p) != endpoint(was) || p.view.route != was.view.route => Some("the provider's settings changed"),
         Some(_) => None,
     }
+}
+
+#[cfg(test)]
+pub(super) fn provider_changed_for_tests(was: &ProviderRow, now: Option<&ProviderRow>) -> Option<&'static str> {
+    provider_changed(was, now)
 }
 
 /// Read again before every request of a run, so nothing more goes out on a
@@ -610,6 +644,8 @@ async fn taken_back(mut edits: tokio::sync::watch::Receiver<u64>, generation: u6
 async fn request(a: &Ask<'_>, history: &mut Vec<Value>, stripped: &mut bool, stop: &tokio::sync::watch::Receiver<bool>, send_ev: &(dyn Fn(AiEvent) + Send + Sync)) -> Result<Got, Failure> {
     let mut retries = 0;
     let mut drops = 0;
+    // A ChatGPT plan's token that OpenAI refused: it is renewed once.
+    let mut refused: Option<zeroize::Zeroizing<String>> = None;
     loop {
         if *stop.borrow() {
             return Ok(Got::Stopped(String::new()));
@@ -618,12 +654,22 @@ async fn request(a: &Ask<'_>, history: &mut Vec<Value>, stripped: &mut bool, sto
         let taken_back = taken_back(shared().provider_edits(), a.generation, a.row);
         tokio::pin!(taken_back);
         still_current(a.generation, a.row).await?;
+        let mut st = stop.clone();
+        // Its token lasts an hour, and a run can take longer: each request
+        // asks for the one of now.
+        let signed = match a.auth {
+            None => None,
+            Some(auth) => tokio::select! {
+                key = chatgpt::access_token(auth, a.generation, a.row.view.id, refused.as_ref()) => Some(Endpoint { key: Some(key?), ..a.ep.clone() }),
+                _ = st.changed() => return Ok(Got::Stopped(String::new())),
+            },
+        };
+        let ep = signed.as_ref().unwrap_or(a.ep);
         let dropped = shared().dropped_for(a.row.view.id);
         let req = Request { system: a.system, tools: a.tools, history: history.clone(), settings: a.settings, caps: a.caps, dropped: &dropped };
-        let http = provider::build(a.ep, &req)?;
+        let http = provider::build(ep, &req)?;
         // Stop works while the provider hasn't answered yet, and a provider
         // that never does gives up in the end.
-        let mut st = stop.clone();
         let sent = tokio::select! {
             r = tokio::time::timeout(FIRST_ANSWER, send(a.client, reqwest::Method::POST, &http.url, &http.headers, Some(&http.body))) => r,
             _ = st.changed() => return Ok(Got::Stopped(String::new())),
@@ -650,6 +696,10 @@ async fn request(a: &Ask<'_>, history: &mut Vec<Value>, stripped: &mut bool, sto
             }
             Err(e) => e,
         };
+        if failure.status == Some(401) && signed.is_some() && refused.is_none() {
+            refused = ep.key.clone();
+            continue;
+        }
         if let Some(field) = failure.droppable_field(provider::droppable(a.ep.kind)) {
             let field = provider::drop_key(field, &a.settings.model);
             if drops < MAX_DROPS && !dropped.contains(&field) {
@@ -677,7 +727,7 @@ async fn request(a: &Ask<'_>, history: &mut Vec<Value>, stripped: &mut bool, sto
             }
             continue;
         }
-        return Err(failure.to_user().into());
+        return Err(chatgpt::told(a.ep.kind, failure.to_user()).into());
     }
 }
 
@@ -688,7 +738,7 @@ pub(super) async fn ask_once(generation: u64, row: &ProviderRow, send_ev: &(dyn 
     let ep = endpoint(row);
     let client = net::client(&ep.base, &Via::Direct).unwrap();
     let settings = Settings { model: "m".into(), effort: None, max_tokens: None, show_reasoning: false, fallback: false };
-    let ask = Ask { client: &client, ep: &ep, row, system: "s", tools: None, settings: &settings, caps: None, chat_id: 1, generation };
+    let ask = Ask { client: &client, auth: None, ep: &ep, row, system: "s", tools: None, settings: &settings, caps: None, chat_id: 1, generation };
     let mut history = canon::render(&Turn::user_text("hi"), ep.target());
     let (_keep, never) = tokio::sync::watch::channel(false);
     request(&ask, &mut history, &mut false, &never, send_ev).await.err().map(|f| (f.error, f.partial))
@@ -751,7 +801,7 @@ async fn answer(
     if strip && target == Target::Anthropic {
         strip_thinking(&mut history);
     }
-    send_ev(AiEvent::RunStarted { run_id, chat_id, model: settings.model.clone() });
+    send_ev(AiEvent::RunStarted { run_id, chat_id, model: settings.model.clone(), user_seq: *last_user });
     // The server side, for a chat with tools: they act only through the
     // session given, and are refused when there is none. A chat with several
     // servers has one per server it has now, each through its own session.
@@ -795,7 +845,9 @@ async fn answer(
 
     let db = app.state::<crate::DbState>();
     let ep = endpoint(&row);
-    let client = net::client(&ep.base, &via(app, &db, &row, route_server.as_deref()).await?)?;
+    let via = via(app, &db, &row, route_server.as_deref()).await?;
+    let client = net::client(&ep.base, &via)?;
+    let auth = if ep.kind == Kind::ChatGpt { Some(chatgpt::Auth::new(&via)?) } else { None };
     let caps = if ep.kind == Kind::Anthropic {
         // Stop works while the model's limits are asked for, too.
         let mut st = stop.clone();
@@ -806,6 +858,9 @@ async fn answer(
                 return Ok("stopped".into());
             }
         }
+    } else if ep.kind == Kind::ChatGpt {
+        // Known once its models were listed; not asked for here.
+        shared().caps_for(row.view.id, &settings.model)
     } else {
         None
     };
@@ -820,10 +875,10 @@ async fn answer(
         }
     }
 
-    let ask = Ask { client: &client, ep: &ep, row: &row, system: &system, tools: (!tools.is_null() && !no_members).then_some(&tools), settings: &settings, caps: caps.as_ref(), chat_id, generation };
+    let ask = Ask { client: &client, auth: auth.as_ref(), ep: &ep, row: &row, system: &system, tools: (!tools.is_null() && !no_members).then_some(&tools), settings: &settings, caps: caps.as_ref(), chat_id, generation };
     let key = target.key();
     let mut stripped = strip;
-    for _ in 0..MAX_STEPS {
+    for n in 1..=MAX_STEPS {
         let reply = match request(&ask, &mut history, &mut stripped, &stop, send_ev).await? {
             Got::Reply(r) => r,
             Got::Stopped(partial) => {
@@ -930,9 +985,12 @@ async fn answer(
         };
         debug_assert_eq!(reply.turn.role, Role::Assistant);
         let (turn, wire, model, k, ui2) = (reply.turn.clone(), reply.wire.clone(), reply.model.clone(), key.clone(), ui.clone());
+        let asked = (row.view.id, settings.model.clone());
         let assistant_seq = with_store_at(generation, move |s| {
             let seq = s.append_turn(chat_id, &turn, Some((&k, &Value::Array(wire))), model.as_deref(), &ui2)?;
-            if let Some(c) = &context {
+            // Not once the chat is set to another model: this measured the old one.
+            let now = s.chat(chat_id)?.settings;
+            if let Some(c) = context.as_ref().filter(|_| now.provider_id == Some(asked.0) && now.settings.model == asked.1) {
                 s.set_meta(&format!("context:{chat_id}"), c)?;
             }
             if let Some((tag, text)) = &cut_note {
@@ -963,7 +1021,11 @@ async fn answer(
         let mut turn = canon::Turn { role: Role::User, blocks: act::results(&records) };
         let records: Vec<Value> = records.into_iter().map(|r| serde_json::to_value(act::trimmed(r)).unwrap_or(Value::Null)).collect();
         let (uuid, sid, k, multi, ss) = (server_uuid.clone(), session_id.clone(), key.clone(), members.is_some(), sessions.clone());
-        let (seq, entries) = with_store_at(generation, move |s| {
+        // Only when another request follows: a message taken on now and never
+        // sent would get no answer.
+        let goes_on = stop_name == "end" && n < MAX_STEPS;
+        let stopping = stop.clone();
+        let (seq, entries, said) = with_store_at(generation, move |s| {
             ui["calls"] = Value::Array(records);
             s.set_turn_ui(chat_id, assistant_seq, &ui)?;
             // After the results: providers want those first in the turn.
@@ -979,14 +1041,27 @@ async fn answer(
             if let Some(note) = super::workspace_note_due(s, chat_id)? {
                 turn.blocks.push(canon::Block::Text { text: note });
             }
+            // What the user wrote meanwhile goes last, after the results and
+            // any note, each message a piece of text of its own.
+            let said = if goes_on && !*stopping.borrow() { shared().take_queued(run_id) } else { Vec::new() };
+            let ui = with_said(&mut turn, &said);
+            for m in said.iter().filter(|m| m.hidden > 0) {
+                s.add_note(chat_id, "hidden", &super::hidden_note(m.hidden))?;
+            }
             let entries = canon::render(&turn, target);
-            let seq = s.append_turn(chat_id, &turn, None, None, &json!({"results": true}))?;
+            let seq = s.append_turn(chat_id, &turn, None, None, &ui)?;
             s.set_render(chat_id, seq, &k, &Value::Array(entries.clone()))?;
             s.save()?;
-            Ok((seq, entries))
+            Ok((seq, entries, said))
         })
         .await?;
         history.extend(entries);
+        for m in said {
+            if m.hidden > 0 {
+                send_ev(AiEvent::Notice { kind: "hidden".into(), text: super::hidden_note(m.hidden) });
+            }
+            send_ev(AiEvent::UserMessage { id: m.id, text: m.text });
+        }
         *last_user = seq;
         // Cut off by the output limit, or by a full context: the calls of such
         // a turn were not run, and asking again would end the same way.
@@ -1008,6 +1083,18 @@ async fn answer(
     Ok("end".into())
 }
 
+/// Adds what the user wrote during a step to the turn with its results, and
+/// gives the turn's copy for the page: results aren't shown as a message,
+/// the user's words are (`said`).
+fn with_said(turn: &mut Turn, said: &[super::Said]) -> Value {
+    let mut ui = json!({"results": true});
+    if !said.is_empty() {
+        ui["said"] = said.iter().map(|m| Value::String(m.text.clone())).collect();
+        turn.blocks.extend(said.iter().map(|m| canon::Block::Text { text: m.text.clone() }));
+    }
+    ui
+}
+
 /// Whether a reply says or does anything: some text, or a tool call.
 /// Reasoning alone isn't an answer.
 fn has_answer(turn: &Turn) -> bool {
@@ -1023,7 +1110,7 @@ fn has_answer(turn: &Turn) -> bool {
 fn context_used(kind: Kind, u: &provider::Usage) -> u64 {
     match kind {
         Kind::Anthropic => u.input + u.cache_read + u.cache_write,
-        Kind::OpenAi | Kind::Compat => u.input,
+        Kind::OpenAi | Kind::ChatGpt | Kind::Compat => u.input,
     }
 }
 
@@ -1034,21 +1121,22 @@ Continue in a new chat, which starts from a summary of this one, or pick a model
 
 /// How many tokens the model may write in one reply, as the request says it:
 /// what the chat asks for, capped by what the model takes. Anthropic sends a
-/// default when the chat asks for nothing; the others leave it to the provider.
+/// default when the chat asks for nothing; the others leave it to the provider,
+/// and a ChatGPT plan takes no limit at all.
 fn out_limit(kind: Kind, settings: &provider::Settings, caps: Option<&ModelCaps>) -> String {
-    if kind != Kind::Anthropic && settings.max_tokens.is_none() {
+    if kind == Kind::ChatGpt || (kind != Kind::Anthropic && settings.max_tokens.is_none()) {
         return "the provider's default".to_string();
     }
     format!("{} tokens", provider::anthropic::output_limit(settings, caps))
 }
 
 /// The model's input limit, when it is known: Anthropic says it in its models
-/// list; otherwise the provider's context size set by hand, or a local
+/// list, and so may a ChatGPT plan; otherwise the provider's context size set by hand, or a local
 /// server's default, which is how much it really gives a model. For other
 /// servers a default would be a guess, and the chat would warn on a guess.
 fn context_limit(ep: &Endpoint, row: &ProviderRow, caps: Option<&ModelCaps>) -> Option<u64> {
     match ep.kind {
-        Kind::Anthropic => caps.and_then(|c| c.max_input),
+        Kind::Anthropic | Kind::ChatGpt => caps.and_then(|c| c.max_input),
         _ => known_context(ep, row).map(u64::from),
     }
 }
@@ -1164,7 +1252,9 @@ pub async fn summarize(app: &tauri::AppHandle, chat_id: i64, generation: u64, st
     }
     let db = app.state::<crate::DbState>();
     let ep = endpoint(&row);
-    let client = net::client(&ep.base, &via(app, &db, &row, server_uuid.as_deref()).await?)?;
+    let via = via(app, &db, &row, server_uuid.as_deref()).await?;
+    let client = net::client(&ep.base, &via)?;
+    let auth = if ep.kind == Kind::ChatGpt { Some(chatgpt::Auth::new(&via)?) } else { None };
     let caps = if ep.kind == Kind::Anthropic {
         let mut st = stop.clone();
         tokio::select! {
@@ -1174,7 +1264,7 @@ pub async fn summarize(app: &tauri::AppHandle, chat_id: i64, generation: u64, st
     } else {
         None
     };
-    let ask = Ask { client: &client, ep: &ep, row: &row, system: SUMMARY_SYSTEM, tools: None, settings: &settings, caps: caps.as_ref(), chat_id, generation };
+    let ask = Ask { client: &client, auth: auth.as_ref(), ep: &ep, row: &row, system: SUMMARY_SYSTEM, tools: None, settings: &settings, caps: caps.as_ref(), chat_id, generation };
     // The chat's text can't close its own frame: the frame carries a number made for this request.
     let mark = prompt::new_tag();
     let body = format!("Here is the earlier chat, oldest first, between the two marker lines. Write its summary.\n\n<chat {mark}>\n{text}\n</chat {mark}>");
@@ -1269,6 +1359,42 @@ mod tests {
         assert!(!has_answer(&turn(vec![canon::Block::Reasoning { text: "hmm".into() }])));
         assert!(has_answer(&turn(vec![canon::Block::Text { text: "Done.".into() }])));
         assert!(has_answer(&turn(vec![canon::Block::ToolCall { id: "a".into(), name: "read_file".into(), input: json!({}) }])));
+    }
+
+    #[test]
+    fn what_the_user_wrote_during_a_step_goes_after_its_results() {
+        let step = || Turn {
+            role: Role::User,
+            blocks: vec![
+                canon::Block::ToolResult { id: "a".into(), text: "ok".into(), is_error: false },
+                canon::Block::Text { text: "[Submarine 1a2b: a note]".into() },
+            ],
+        };
+        let said = |id: u64, text: &str| super::super::Said { id, text: text.into(), hidden: 0 };
+
+        // Nothing written: the turn, and what the page gets of it, as ever.
+        let mut turn = step();
+        assert_eq!(with_said(&mut turn, &[]), json!({"results": true}));
+        assert_eq!(turn, step());
+
+        assert_eq!(with_said(&mut turn, &[said(1, "not that file"), said(2, "use /srv")]), json!({"results": true, "said": ["not that file", "use /srv"]}));
+        // Anthropic: one message, its result first, each text on its own.
+        let a = canon::render(&turn, Target::Anthropic);
+        assert_eq!(a.len(), 1);
+        let parts: Vec<_> = a[0]["content"].as_array().unwrap().iter().map(|b| b["text"].as_str().unwrap_or("result")).collect();
+        assert_eq!(parts, ["result", "[Submarine 1a2b: a note]", "not that file", "use /srv"]);
+        // OpenAI: the result's own item, then one message from the user.
+        let o = canon::render(&turn, Target::OpenAi);
+        assert_eq!((o.len(), &o[0]["type"], &o[1]["role"]), (2, &json!("function_call_output"), &json!("user")));
+        assert_eq!(o[1]["content"].as_array().unwrap().len(), 3);
+        // Chat Completions: never two user messages in a row, which some
+        // models' templates refuse.
+        let c = canon::render(&turn, Target::Compat(provider::profile::Profile::Custom));
+        assert_eq!(c.iter().map(|m| m["role"].as_str().unwrap()).collect::<Vec<_>>(), ["tool", "user"]);
+        assert_eq!(c[1]["content"], "[Submarine 1a2b: a note]\n\nnot that file\n\nuse /srv");
+        // A summary of the chat knows them as the user's words, and the note as none.
+        let rows = [TurnRow { seq: 1, turn, renders: serde_json::Map::new() }];
+        assert_eq!(transcript(&rows, Some("1a2b")), "Result: | ok\n\nUser: not that file\n\nUser: use /srv\n\n");
     }
 
     #[test]

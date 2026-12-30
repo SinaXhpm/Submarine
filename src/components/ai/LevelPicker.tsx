@@ -5,7 +5,7 @@ import { useConfirm } from "../../ui/confirm";
 import { ai, errText, LEVELS, levelNote, type Level, type LevelInfo } from "../../util/aiApi";
 
 // A server's permission level: the chip in the AI tab's bar, the list in its
-// options drawer, the banner while Full access is on, and the menu of a
+// chat's settings, the banner while Full access is on, and the menu of a
 // server card. Only Auto and Full access ask first, and what they ask is
 // written once, in useLevelChange.
 
@@ -118,7 +118,7 @@ const whyNot = (id: Level, info: LevelInfo, sessionId: string | null): string | 
 
 /**
  * False once the component is gone. A dialog can outlive the control that
- * opened it: the options drawer closes on a click in the dialog. The change
+ * opened it: the chat's settings close on a click in the dialog. The change
  * still goes through, and the AI_LEVEL_EVENT that ai.setLevel sends tells
  * the parent. Only what this component shows is skipped.
  */
@@ -140,7 +140,7 @@ interface LevelPickerProps {
   info: LevelInfo | null;
   /** Fresh info, read again after a change went through. */
   onChanged: (info: LevelInfo) => void;
-  /** "chip": a select for a bar. "list": a button per level, for the options drawer. */
+  /** "chip": a select for a bar. "list": a button per level, for the chat's settings. */
   variant: "chip" | "list";
   disabled?: boolean;
 }

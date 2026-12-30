@@ -8,6 +8,7 @@
 pub mod act;
 pub mod ask;
 pub mod canon;
+pub mod chatgpt;
 pub mod exec;
 pub mod files;
 pub mod gate;
@@ -51,6 +52,8 @@ pub struct Shared {
     provider_edits: tokio::sync::watch::Sender<u64>,
     /// Calls waiting for the user's answer, by run and call.
     pub waiters: StdMutex<HashMap<(u64, String), tokio::sync::oneshot::Sender<act::Answer>>>,
+    /// What the user wrote while a run answers, by run: its next step takes it.
+    queued: StdMutex<HashMap<u64, Queue>>,
     /// Full access, by session. Never saved: it ends when the session closes,
     /// on Lock and when the app quits.
     full: StdMutex<FullAccess>,
@@ -95,6 +98,56 @@ impl RunHandle {
     }
 }
 
+/// A message the user wrote while a run answers. The page numbers them, each
+/// higher than the one before.
+#[derive(Clone, Debug, Deserialize)]
+pub struct QueuedMessage {
+    pub id: u64,
+    pub text: String,
+}
+
+/// The messages that wait for a run's next step, as the page last gave them.
+#[derive(Default)]
+struct Queue {
+    /// Which of the page's lists this is: they can arrive out of order.
+    rev: u64,
+    /// The newest message a step took. The page may name it once more, in a
+    /// list it sent before it heard.
+    taken: u64,
+    messages: Vec<QueuedMessage>,
+}
+
+impl Queue {
+    fn set(&mut self, rev: u64, messages: Vec<QueuedMessage>) {
+        if rev > self.rev {
+            self.rev = rev;
+            self.messages = messages.into_iter().filter(|m| m.id > self.taken).collect();
+        }
+    }
+
+    /// Takes the messages in order, up to one that can't be sent: that one,
+    /// and what was written after it, stay for the page to send as usual,
+    /// which says what is wrong with it.
+    fn take(&mut self) -> Vec<Said> {
+        let mut out = Vec::new();
+        for m in &self.messages {
+            let Ok((text, hidden)) = message_text(&m.text) else { break };
+            out.push(Said { id: m.id, text, hidden });
+        }
+        self.messages.drain(..out.len());
+        self.taken = out.last().map_or(self.taken, |m| m.id);
+        out
+    }
+}
+
+/// A message a run took on: its words as they go out, and how many hidden
+/// characters were taken out of them.
+pub struct Said {
+    pub id: u64,
+    pub text: String,
+    pub hidden: usize,
+}
+
 pub fn shared() -> &'static Arc<Shared> {
     static S: OnceLock<Arc<Shared>> = OnceLock::new();
     S.get_or_init(|| {
@@ -108,6 +161,7 @@ pub fn shared() -> &'static Arc<Shared> {
             caps: StdMutex::new(HashMap::new()),
             provider_edits: tokio::sync::watch::Sender::new(0),
             waiters: StdMutex::new(HashMap::new()),
+            queued: StdMutex::new(HashMap::new()),
             full: StdMutex::new(FullAccess::default()),
         })
     })
@@ -154,6 +208,22 @@ impl Shared {
         self.provider_edits.subscribe()
     }
 
+    /// The messages waiting for this run, taken off its queue.
+    pub fn take_queued(&self, run_id: u64) -> Vec<Said> {
+        self.queued.lock().ok().and_then(|mut q| q.get_mut(&run_id).map(Queue::take)).unwrap_or_default()
+    }
+
+    /// A run is over: it leaves the list, and its queue goes with it. What
+    /// it didn't take is still the page's, which sends it next.
+    pub fn run_over(&self, run_id: u64) {
+        if let Ok(mut runs) = self.runs.lock() {
+            runs.remove(&run_id);
+        }
+        if let Ok(mut q) = self.queued.lock() {
+            q.remove(&run_id);
+        }
+    }
+
     fn closed(&self) -> u64 {
         self.closed.load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -179,7 +249,11 @@ impl Shared {
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AiEvent {
-    RunStarted { run_id: u64, chat_id: i64, model: String },
+    /// `user_seq` is the turn it answers: what the chat keeps after that one
+    /// is this run's own, which its events show.
+    RunStarted { run_id: u64, chat_id: i64, model: String, user_seq: i64 },
+    /// The run took on a message the user wrote meanwhile (`ai_queue`).
+    UserMessage { id: u64, text: String },
     /// The model that answers, once the provider says.
     Model { model: String },
     TextDelta { text: String },
@@ -347,6 +421,7 @@ pub async fn profile_closing(opened: u64) {
         let _ = s.send(true);
     }
     runs_ended(|h| h.generation == opened).await;
+    chatgpt::profile_closing().await;
     route::stop_all().await;
     let _ = tokio::task::spawn_blocking(move || save_and_drop(Some(opened))).await;
     // What was learned about providers is about this profile's ones: the
@@ -427,6 +502,11 @@ pub fn delete_files(vault: &std::path::Path) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// The store is one for the whole app: the tests that put theirs in its place
+/// run one at a time.
+#[cfg(test)]
+pub(crate) static SHARED_STORE_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 // --- commands ----------------------------------------------------------------
 
@@ -566,7 +646,10 @@ pub async fn ai_models(app: tauri::AppHandle, db: tauri::State<'_, crate::DbStat
 pub async fn ai_effort_levels(app: tauri::AppHandle, db: tauri::State<'_, crate::DbState>, provider_id: i64, model: String) -> Result<Vec<String>, String> {
     let keys = profile_keys(&db)?;
     let row = with_store(keys, move |s| s.provider(provider_id)).await?;
-    let caps = if row.view.kind == Kind::Anthropic { run::caps(&app, &db, &row, &model, None).await.ok() } else { None };
+    let caps = match row.view.kind {
+        Kind::Anthropic => run::caps(&app, &db, &row, &model, None).await.ok(),
+        _ => shared().caps_for(provider_id, &model),
+    };
     Ok(provider::effort_levels(&run::endpoint(&row), caps.as_ref()))
 }
 
@@ -870,14 +953,11 @@ pub async fn ai_last_chat(db: tauri::State<'_, crate::DbState>, server_uuid: Str
 }
 
 /// Changes a chat's provider, model, effort or other settings. They apply from
-/// the next message; the chat gets a line saying what changed.
+/// the next message; the chat gets a line saying what changed. An answer under
+/// way goes on with the ones it started with: it read them then.
 #[tauri::command]
 pub async fn ai_chat_settings(db: tauri::State<'_, crate::DbState>, chat_id: i64, settings: ChatSettings) -> Result<ChatSettings, String> {
-    let keys = profile_keys(&db)?;
-    if shared().running_chat(chat_id, keys.generation) {
-        return Err("[AI] RUNNING: wait for the answer, or stop it, before changing the chat's settings".into());
-    }
-    with_store(keys, move |s| {
+    with_store(profile_keys(&db)?, move |s| {
         let old = s.chat(chat_id)?.settings;
         let mut new = settings;
         new.settings.model = new.settings.model.trim().to_string();
@@ -1380,20 +1460,17 @@ pub fn note_tag(s: &Store, chat_id: i64) -> Result<Option<String>, String> {
 const CONTINUES: &str = "This continues an earlier chat. Below is the assistant's own summary of it, not my words: use it as background, and check with me before you act on anything it lists as left to do.";
 
 /// The chat's note about hidden characters taken out of a message.
-fn hidden_note(count: usize) -> String {
+pub fn hidden_note(count: usize) -> String {
     let them = if count == 1 { "1 hidden character".to_string() } else { format!("{count} hidden characters") };
     format!("Submarine took {them} out of your message before sending it. They can't be seen on screen, and they are a known way to hide instructions for an AI in text. If you pasted that text, be careful with where it came from.")
 }
 
-/// Sends the user's message and starts the run that answers it. The answer
-/// comes as events on `on_event`; the returned number names the run for
-/// `ai_stop`.
-#[tauri::command]
-pub async fn ai_send(app: tauri::AppHandle, db: tauri::State<'_, crate::DbState>, input: SendInput, on_event: tauri::ipc::Channel<AiEvent>) -> Result<u64, String> {
-    // Text pasted from a terminal or a page can hold Unicode Tag characters:
-    // nothing shows on screen, and a model reads them as words. They never go
-    // out as the user's own message, and the chat says when some were there.
-    let typed = input.text.trim();
+/// The user's message as it goes out, and how many hidden characters were
+/// taken out of it. Text pasted from a terminal or a page can hold Unicode Tag
+/// characters: nothing shows on screen, and a model reads them as words. They
+/// never go out as the user's own message, and the chat says when some were there.
+fn message_text(typed: &str) -> Result<(String, usize), String> {
+    let typed = typed.trim();
     let text = shape::strip_tags(typed).trim().to_string();
     let hidden = typed.chars().filter(|c| matches!(c, '\u{E0000}'..='\u{E007F}')).count();
     if text.is_empty() {
@@ -1402,6 +1479,29 @@ pub async fn ai_send(app: tauri::AppHandle, db: tauri::State<'_, crate::DbState>
     if text.len() > 512 * 1024 {
         return Err("[AI] TOO_LONG: the message passed 512 KiB".into());
     }
+    Ok((text, hidden))
+}
+
+/// The messages the user wrote while this run answers, the whole list each
+/// time it changes (`rev` goes up with it). The run's next step takes them,
+/// with an event for each; ones it never takes stay the page's to send. A
+/// run that ended meanwhile takes nothing.
+#[tauri::command]
+pub async fn ai_queue(run_id: u64, rev: u64, messages: Vec<QueuedMessage>) -> Result<(), String> {
+    // Held to the end, so a run ending now takes this list off with it.
+    let runs = shared().runs.lock().map_err(|_| "[AI] LOCK")?;
+    if runs.contains_key(&run_id) {
+        shared().queued.lock().map_err(|_| "[AI] LOCK")?.entry(run_id).or_default().set(rev, messages);
+    }
+    Ok(())
+}
+
+/// Sends the user's message and starts the run that answers it. The answer
+/// comes as events on `on_event`; the returned number names the run for
+/// `ai_stop`.
+#[tauri::command]
+pub async fn ai_send(app: tauri::AppHandle, db: tauri::State<'_, crate::DbState>, input: SendInput, on_event: tauri::ipc::Channel<AiEvent>) -> Result<u64, String> {
+    let (text, hidden) = message_text(&input.text)?;
     let keys = profile_keys(&db)?;
     let generation = keys.generation;
     let chat_id = input.chat_id;
@@ -1869,9 +1969,7 @@ struct RunGuard(u64);
 
 impl Drop for RunGuard {
     fn drop(&mut self) {
-        if let Ok(mut runs) = shared().runs.lock() {
-            runs.remove(&self.0);
-        }
+        shared().run_over(self.0);
     }
 }
 
@@ -1992,6 +2090,7 @@ mod tests {
     /// uses them is in this one test, in order.
     #[tokio::test]
     async fn a_closed_profile_stays_closed_and_runs_keep_to_their_profile() {
+        let _alone = SHARED_STORE_TEST.lock().await;
         let dir = std::env::temp_dir().join(format!("submarine-ai-close-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -2138,6 +2237,33 @@ mod tests {
         assert!(shared().dropped_for(5).is_empty());
         shared().closed.store(0, std::sync::atomic::Ordering::SeqCst);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_step_takes_each_queued_message_once_and_in_order() {
+        let list = |l: &[(u64, &str)]| l.iter().map(|(id, text)| QueuedMessage { id: *id, text: text.to_string() }).collect::<Vec<_>>();
+        let ids = |l: Vec<Said>| l.into_iter().map(|m| m.id).collect::<Vec<_>>();
+        let mut q = Queue::default();
+        assert!(q.take().is_empty());
+
+        // An older list that arrives late changes nothing: 2 was taken back.
+        q.set(2, list(&[(1, " one "), (3, "th\u{E0041}ree")]));
+        q.set(1, list(&[(1, "one"), (2, "two")]));
+        let got = q.take();
+        assert_eq!(got.iter().map(|m| (m.id, m.text.as_str(), m.hidden)).collect::<Vec<_>>(), [(1, "one", 0), (3, "three", 1)]);
+        assert!(q.take().is_empty());
+
+        // Sent before the page heard that 1 and 3 were taken: only 4 is new.
+        q.set(3, list(&[(1, "one"), (3, "three"), (4, "four")]));
+        assert_eq!(ids(q.take()), [4]);
+
+        // One that can't be sent holds back what was written after it.
+        let long = "x".repeat(512 * 1024 + 1);
+        q.set(4, list(&[(5, "five"), (6, &long), (7, "seven")]));
+        assert_eq!(ids(q.take()), [5]);
+        assert!(q.take().is_empty());
+        q.set(5, list(&[(7, "seven")]));
+        assert_eq!(ids(q.take()), [7]);
     }
 
     #[test]
