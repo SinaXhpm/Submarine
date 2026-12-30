@@ -31,7 +31,7 @@
 - **Serial consoles** — a USB serial adapter or a console (rollover) cable to a switch or router opens in a terminal tab, with the speed, parity and flow control you set and a Send break button (Windows, macOS, Linux)
 - **In 15 languages** — English, Deutsch, Español, Français, Italiano, Polski, Português (Brasil), Türkçe, Русский, Українська, हिन्दी, 日本語, 한국어, 中文（简体）and 中文（繁體）; it follows the system's language, or pick one in Settings → Language
 - **One window, many tools per server** — terminal, SFTP, tunnels, folder mirror, Docker, live server info and a command library, all around the same session
-- **An AI assistant, if you want one** — chat about a server in its AI tab with your own AI provider (Anthropic, OpenAI, an OpenAI-compatible service or a model on your own machine); it reads and edits files and runs commands at the permission level you pick, and its file changes can be undone
+- **An AI assistant, if you want one** — chat about a server in its AI tab with your own AI provider (your ChatGPT plan, Anthropic, OpenAI, an OpenAI-compatible service or a model on your own machine); it reads and edits files and runs commands at the permission level you pick, and its file changes can be undone
 - **Access for AI agents** — an agent on your computer, such as Claude Code, can work on your servers through Submarine over MCP: you approve each access, and it never gets a password, a key or the server's address
 - **Watch many servers at once** — split view for two sessions, a **Wall** pinboard for any terminals across hosts, and **broadcast input** to several sessions at once
 - **Works with your existing SSH setup** — reads `~/.ssh/config` (Include, Match, ProxyJump, ProxyCommand, IdentityFile, certificates), logs in with keys from **ssh-agent / Pageant / the Windows OpenSSH agent**, trusts your `known_hosts`
@@ -266,7 +266,7 @@ A read-only inspection pane for the active session — no terminal commands need
 
 Off until you set it up in Settings → AI assistant.
 
-- **Your own provider**: Anthropic, OpenAI, another OpenAI-compatible service (OpenRouter, DeepSeek, Groq, Google Gemini and others) or a model on your own machine (Ollama, LM Studio). Keys and chats are kept in the profile, encrypted, and requests go straight from the app to the provider — nothing goes through a service of Submarine's
+- **Your own provider**: Anthropic, OpenAI, another OpenAI-compatible service (OpenRouter, DeepSeek, Groq, Google Gemini and others) or a model on your own machine (Ollama, LM Studio). On a computer, *Continue with ChatGPT* uses your ChatGPT Plus or Pro plan instead of an API key. Keys, sign-ins and chats are kept in the profile, encrypted, and requests go straight from the app to the provider — nothing goes through a service of Submarine's
 - **Where**: an **AI tab** in each SSH and FTP session, and an **AI page** with all chats. A chat can change model or provider midway
 - **What it can do**: read files and folders, write and edit files (the diff is shown first) and, on SSH servers, run commands. The **AI terminal** shows each command and its output as it runs. On an FTP server it works with files only
 - **Permission levels, per server**: Suggest only, Ask for every command, **Ask** (the default: commands it can prove only read run by themselves), Auto, and Full access (never saved; its "I'm sure" button waits 5 seconds before it can be pressed). Every file change is listed in **Activity** and can be undone there
@@ -383,7 +383,7 @@ Built for Android 7.0 (API 24) and newer, on phones, tablets and Android-on-Chro
 
 **The AI assistant and AI agents (optional)**
 
-- The assistant sends a chat to the AI provider you added, and nowhere else: your messages, and what it reads and does on the server in that chat. The app asks before the first message goes out, and removes private keys from what is sent. Providers, keys and chats stay in the profile, encrypted.
+- The assistant sends a chat to the AI provider you added, and nowhere else: your messages, and what it reads and does on the server in that chat. The app asks before the first message goes out, and removes private keys from what is sent. Providers, keys, sign-ins and chats stay in the profile, encrypted.
 - AI agents on your computer reach Submarine through a pipe or socket that only your user account can open, never over the network. Each access needs your approval in Submarine's window, lasts 8 hours at most, and ends when you revoke it, lock the profile or close the app. An agent never receives passwords, keys or the server's address.
 - The details, including what is kept on your device, are in the [privacy policy](PRIVACY.md).
 
@@ -392,7 +392,7 @@ Built for Android 7.0 (API 24) and newer, on phones, tablets and Android-on-Chro
 - No analytics SDK, no crash reporter and no advertising calls.
 - When the profile page opens, Submarine makes **one anonymous request to the GitHub releases API** to see whether a newer version exists (the request carries the app name and version, nothing else). There is a button to run the same check by hand.
 - If you sign in to cloud sync, it talks to the sync server (`submarine.sinaxhpm.com`, or the one you chose).
-- If you add an AI provider and use the assistant, it talks to that provider.
+- If you add an AI provider and use the assistant, it talks to that provider. Signing in with ChatGPT opens OpenAI's page in your browser, and the app talks to OpenAI's sign-in service (`auth.openai.com`).
 
 **Other defences:** a strict Content Security Policy, a minimal Tauri permission ACL, and no shell or filesystem plugin exposed to the UI. The Windows build is not code-signed (see [Install](#install)); the Android APK is signed, and the App Store builds are signed by Apple's process.
 
@@ -426,7 +426,7 @@ Yes, from version 0.5: an FTP server opens in a tab with the same file browser a
 
 ### Does Submarine have an AI assistant?
 
-Yes, from version 0.5, and it's off until you set it up in Settings → AI assistant. It uses your own AI provider — Anthropic, OpenAI, an OpenAI-compatible service, or a local model through Ollama or LM Studio — and works on a server from that session's AI tab, at the permission level you choose. Nothing goes to a provider until you add one and send a message.
+Yes, from version 0.5, and it's off until you set it up in Settings → AI assistant. It uses your own AI provider — your ChatGPT plan, Anthropic, OpenAI, an OpenAI-compatible service, or a local model through Ollama or LM Studio — and works on a server from that session's AI tab, at the permission level you choose. Nothing goes to a provider until you add one and send a message.
 
 ### Can Claude Code or another AI agent use my servers through Submarine?
 

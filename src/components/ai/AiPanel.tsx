@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ChevronDown, History, LayoutList, Loader2, Plus, Settings, Sparkles, TerminalSquare, X } from "lucide-react";
-import { ChatPanel, Toggle, barIcon } from "./ChatPanel";
+import { ChatPanel, Section, Toggle, barIcon } from "./ChatPanel";
 import { useChatMenu } from "./ChatMenu";
 import { useChatActions } from "./useChatActions";
 import { LevelPicker, FullAccessBanner } from "./LevelPicker";
@@ -97,15 +97,19 @@ export const AiPanel = ({ sessionId, serverUuid, serverName, connected, active, 
     ai.notice().then((n) => n && setNotice(n)).catch(() => {});
   }, []);
 
+  const readProviders = useCallback(() => {
+    ai.providers().then(setProviders).catch((e) => setError(errText(e)));
+  }, []);
+
   // Providers can change in Settings while the tab is away: read them again
   // each time it comes back.
   useEffect(() => {
     if (!active) return;
-    ai.providers().then(setProviders).catch((e) => setError(errText(e)));
+    readProviders();
     void refreshLevel();
     void refreshChats();
     readNotice();
-  }, [active, refreshLevel, refreshChats, readNotice]);
+  }, [active, readProviders, refreshLevel, refreshChats, readNotice]);
 
   // A disconnect ends Full access in the backend: the tab shows it.
   useEffect(() => { void refreshLevel(); }, [connected, refreshLevel]);
@@ -320,15 +324,12 @@ export const AiPanel = ({ sessionId, serverUuid, serverName, connected, active, 
     </>
   );
 
-  // What the options drawer adds in the tab: the level, with what each one
+  // What the chat's settings add in the tab: the level, with what each one
   // means, the activity, and the AI terminal.
   const drawerExtra = serverUuid && (
-    <div className="space-y-3 pt-1 border-t border-white/5">
-      <div className="space-y-1.5">
-        <div className="text-[11px] font-semibold text-zinc-500">Permission level on {serverName}</div>
-        <LevelPicker variant="list" serverUuid={serverUuid} serverName={currentName} sessionId={liveSession} info={info} onChanged={setInfo} />
-      </div>
-      <div className="flex flex-wrap items-center gap-3">
+    <Section title={`What it may do on ${serverName}`}>
+      <LevelPicker variant="list" serverUuid={serverUuid} serverName={currentName} sessionId={liveSession} info={info} onChanged={setInfo} />
+      <div className="flex flex-wrap items-center gap-3 pt-1">
         {onShowTerminal && (
           <>
             <button type="button" onClick={onShowTerminal} className="h-10 sm:h-8 px-3 rounded-lg text-[11.5px] border border-white/10 text-zinc-300 hover:bg-white/5 flex items-center gap-1.5">
@@ -344,7 +345,7 @@ export const AiPanel = ({ sessionId, serverUuid, serverName, connected, active, 
           <History size={13} /> Activity and always-run commands
         </button>
       </div>
-    </div>
+    </Section>
   );
 
   // Shown in every state of the tab: it is told only once.
@@ -456,6 +457,8 @@ export const AiPanel = ({ sessionId, serverUuid, serverName, connected, active, 
           drawerExtra={shown ? drawerExtra : undefined}
           banner={shown ? banner : undefined}
           onContinued={(next) => { if (shown) setChatId(next); void refreshChats(); }}
+          onProviders={readProviders}
+          onOpenSettings={() => setSettingsOpen(true)}
           onBusy={(on) => onChatBusy(id, on)}
           elsewhere={!answering.includes(id) && chats.find((c) => c.id === id)?.state === "running"}
         />
@@ -480,7 +483,7 @@ export const AiPanel = ({ sessionId, serverUuid, serverName, connected, active, 
         {bar}
         {noticeBox}
         <div data-ai-setup="" className="flex-1 overflow-y-auto custom-scrollbar p-3 sm:p-4 space-y-3">
-          <div className="text-[12.5px] text-zinc-300">Add a provider to use the assistant on {serverName}.</div>
+          <div className="text-[12.5px] text-zinc-300">Pick what answers, to use the assistant on {serverName}.</div>
           <AiSettings embedded onChanged={setProviders} />
         </div>
       </>

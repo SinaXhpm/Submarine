@@ -190,6 +190,10 @@ webpki-roots = "1"
 # Already in the tree through fontdb.
 roxmltree = "0.20"
 x509-cert = { version = "0.3", default-features = false, features = ["std"] }
+# Checks the signature of OpenAI's ID token when signing in with ChatGPT
+# (ai/chatgpt.rs). Already in the tree through rustls and russh, so this
+# direct dep adds no new crate.
+ring = "0.17"
 
 # ---------------------------------------------------------------------------
 # Desktop-only deps. These crates either don't compile on Android and iOS at
