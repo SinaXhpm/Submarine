@@ -82,15 +82,10 @@ if (!IS_MOBILE) {
 // bottom bars pad for it: the session bar, panels and menus at the top went
 // under the clock. Without it, WKWebView keeps the whole page inside the safe
 // area (fixed panels and menus included) and the insets read 0.
-//
-// An iOS build's page comes without it (vite.config.ts): taken out here, while
-// the page is open, WKWebView could lose the bottom of the safe area at the next
-// fold of an iPhone Duo, and the dock went under the home bar. This is for a
-// page that was built without Tauri saying what for.
 if (IS_IOS) {
   const viewport = document.querySelector('meta[name="viewport"]');
   const content = viewport?.getAttribute("content");
-  if (viewport && content?.includes("viewport-fit=cover")) viewport.setAttribute("content", content.replace(/,\s*viewport-fit=cover/, ""));
+  if (viewport && content) viewport.setAttribute("content", content.replace(/,\s*viewport-fit=cover/, ""));
 }
 
 // ── Android soft-keyboard sizing (visualViewport → #root's height) ──────────
@@ -111,6 +106,12 @@ if (IS_IOS) {
 //   - window.resize           → window resize (desktop)
 //   - window.orientationchange → device rotation (kb usually re-computes)
 const root = document.getElementById("root") as HTMLElement;
+// Never taller than the page's area on iOS. After a fold of an iPhone Duo, or a
+// turn, visualViewport first tells a height without the home bar's space (466 px
+// of 432). WKWebView takes the height of what is on the page for its own, so with
+// #root made that tall the wrong height stayed, the dock under the home bar, or
+// the two went back and forth several times a second.
+if (IS_IOS) root.style.maxHeight = "100%";
 function syncVvHeight() {
   const vv = window.visualViewport;
   const h = vv ? vv.height : window.innerHeight;

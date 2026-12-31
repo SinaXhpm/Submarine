@@ -25,6 +25,3 @@ APP="$(find src-tauri/gen/apple/build ~/Library/Developer/Xcode/DerivedData -nam
 echo "$APP"; file "$APP/Submarine"; plutil -p "$APP/Info.plist"
 codesign -f -s - "$APP"; codesign -dv "$APP" 2>&1 | head -4
 tar -C "$(dirname "$APP")" -cf Submarine.app.tar Submarine.app
-# The page in the app: vite.config.ts takes viewport-fit=cover out for iOS.
-VIEWPORT="$(grep -o '<meta name="viewport"[^>]*>' dist/index.html)"; echo "$VIEWPORT"
-case "$VIEWPORT" in *viewport-fit*) echo "::error::viewport-fit is still in the page for iOS"; exit 1;; esac

@@ -100,7 +100,7 @@ const judge = (p, page, when) => {
 if (PHONE === "duo" && !process.env.EXPERIMENT) await step("sizes over folds", async () => {
   say("  viewport: " + (await js("document.querySelector('meta[name=\"viewport\"]').content")));
   for (const p of ["closed-sideways", "closed-upright", "open-upright", "closed-upright", "open-sideways", "open-upright", "open-sideways", "closed-upright"]) {
-    say("  " + (await pose(p))); await sleep(1500); const page = await js(PAGE); say(`    page ${JSON.stringify(page.inner)} menu ${page.menu}${judge(p, page, "sizes")}`);
+    say("  " + (await pose(p))); await sleep(1500); const n = await js("__sim.sizes.length"); await sleep(1500); const page = await js(PAGE), more = (await js("__sim.sizes.length")) - n; if (more > 2) say("    FLIPPING: " + more + " sizes in 1.5 s"); say(`    page ${JSON.stringify(page.inner)} menu ${page.menu}${judge(p, page, "sizes")}`);
   }
 });
 // EXPERIMENT: the page set up in other ways, one after the other, each in a newly started app.
@@ -153,7 +153,7 @@ const keys = async (tag) => {
 if (PHONE === "duo") {
   await step("terminal over folds", async () => { for (const p of ["open-sideways", "closed-upright", "open-upright", "closed-sideways", "half-open", "closed-upright"]) { say("  " + (await pose(p))); await report(p, p); await shot("term-" + p); } });
   for (const p of ["closed-upright", "closed-sideways", "open-upright", "open-sideways"]) await step("keyboard " + p, async () => { await js("document.activeElement?.blur()"); await sleep(600); say("  " + (await pose(p))); await keys("kbd-" + p); await js("document.activeElement?.blur()"); await sleep(1200); const back = await js(PAGE); say("  keyboard gone: page " + JSON.stringify(back.inner) + " menu " + back.menu + " tabs " + back.tabs + judge(p, back, "after the keyboard")); });
-  await step("fold with the keyboard up", async () => { for (const p of ["closed-upright", "open-sideways"]) { say("  " + (await pose(p))); await report(p); await shot("kbd-fold-" + p); } });
+  await step("fold with the keyboard up", async () => { for (const p of ["closed-upright", "open-sideways", "closed-sideways"]) { await js("document.querySelector('.xterm-helper-textarea')?.focus()"); const n = ssh.seen.sizes.length; say("  " + (await pose(p))); await sleep(1500); await report(p, p); say("    " + (ssh.seen.sizes.length - n) + " sizes sent to the server in this fold"); await shot("kbd-fold-" + p); } });
   // Should the bottom still go missing: what brings it back?
   if (judged.some(([, w]) => w.some((x) => x.startsWith("height")))) await step("what brings the bottom back", async () => {
     await js("document.activeElement?.blur()"); await sleep(800);

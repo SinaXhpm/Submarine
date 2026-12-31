@@ -3,9 +3,6 @@ import react from "@vitejs/plugin-react";
 
 // @ts-expect-error process is a nodejs global
 const host = process.env.TAURI_DEV_HOST;
-// What Tauri builds the page for: "ios", "android", "windows"…
-// @ts-expect-error process is a nodejs global
-const platform = process.env.TAURI_ENV_PLATFORM;
 
 // https://vite.dev/config/
 // The bundled terminal fonts (@fontsource/*) list a `.woff` fallback after each
@@ -29,20 +26,8 @@ const fontsourceWoff2Only = {
   },
 };
 
-// iPhone and iPad get the page without `viewport-fit=cover`, which is there for
-// Android (see "the page stays inside the safe area" in src/main.tsx).
-const iosViewport = {
-  name: "ios-viewport",
-  transformIndexHtml(html: string) {
-    if (platform !== "ios") return html;
-    const without = html.replace(/,\s*viewport-fit=cover/, "");
-    if (without === html) throw new Error("index.html: no viewport-fit=cover to take out for iOS");
-    return without;
-  },
-};
-
 export default defineConfig(async () => ({
-  plugins: [react(), fontsourceWoff2Only, iosViewport],
+  plugins: [react(), fontsourceWoff2Only],
 
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
   //
