@@ -212,6 +212,9 @@ function DetachedWindow() {
     if (s) void emit(TERM_NEW_ASKED, { sessionId: s.sessionId }).catch(() => {});
   }, []);
 
+  // Its shell was left with `exit` and Settings closes it then.
+  const exitedRef = useRef(false);
+
   // It ends here (its Close, or the window closed while it couldn't go
   // back): a server tab disconnected, a terminal closed; the window it came
   // from told, and this window closed.
@@ -233,7 +236,7 @@ function DetachedWindow() {
       const { sessionId, terminalId } = tp.state;
       await invoke("close_terminal", { terminalId }).catch(() => {});
       if (tp.ownLogin) await invoke("disconnect_session", { sessionId: ownConnOf(sessionId, terminalId) }).catch(() => {});
-      const gone: TermEnded = { sessionId, terminalId, label: ME };
+      const gone: TermEnded = { sessionId, terminalId, label: ME, exited: exitedRef.current };
       await emit(TERM_ENDED, gone).catch(() => {});
     }
     await invoke("detach_close", { labels: [ME] }).catch(() => appWindow.destroy());
@@ -543,6 +546,7 @@ function DetachedWindow() {
         quickAuth={term.quickAuth}
         onTitle={onTermTitle}
         onClose={endHere}
+        onExited={() => { exitedRef.current = true; void endHere(); }}
         onNewTerminal={askNewTerminal}
       />
     ) : !session ? null

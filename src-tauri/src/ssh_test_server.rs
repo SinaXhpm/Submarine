@@ -621,6 +621,17 @@ impl server::Handler for TestServer {
         }
         if command == "echo" {
             self.echo.insert(channel);
+        } else if let Some(steps) = command.strip_prefix("end ") {
+            // A shell's end, in the order given.
+            for step in steps.split(' ') {
+                match step {
+                    "status" => session.exit_status_request(channel, 130)?,
+                    "signal" => session.exit_signal_request(channel, russh::Sig::HUP, false, "", "")?,
+                    "eof" => session.eof(channel)?,
+                    "close" => session.close(channel)?,
+                    other => panic!("no such end: {other}"),
+                }
+            }
         } else if let Some(total) = command
             .strip_prefix("flood ")
             .and_then(|n| n.trim().parse::<usize>().ok())

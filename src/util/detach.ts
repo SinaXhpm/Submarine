@@ -364,7 +364,14 @@ export const TERM_ENDED = "detach-term-ended";
 /** A new terminal asked for in a terminal's window: it opens in the tab,
  *  `{ sessionId }`. */
 export const TERM_NEW_ASKED = "detach-term-new";
-export type TermEnded = { sessionId: string; terminalId: string; label: string };
+export type TermEnded = {
+  sessionId: string;
+  terminalId: string;
+  label: string;
+  /** Its shell was left with `exit` and Settings closed it (util/closeOnExit),
+   *  not the user. */
+  exited?: boolean;
+};
 
 /** Window events (`window.dispatchEvent`) every window of the app hears.
  *  Only JSON goes along as the event's `detail`. */

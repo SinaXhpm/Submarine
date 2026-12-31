@@ -925,7 +925,7 @@ fn skipped_note(bytes: u64) -> String {
 /// tab: output → coalesced `terminal-output-{id}` events, keystrokes /
 /// resizes → the channel, then `terminal-closed-{id}`, whose `shell_ended` says
 /// the server ended it (`exit`), as against a closed terminal or a lost
-/// connection. See `pty_pump`. `log` is the terminal's session log, if it
+/// connection, and whose `exited` is `left_by_exit`. See `pty_pump`. `log` is the terminal's session log, if it
 /// has one (session_log.rs).
 pub async fn run_pty_pump(
     app: AppHandle,
@@ -936,16 +936,40 @@ pub async fn run_pty_pump(
     resize_rx: tokio::sync::watch::Receiver<PtySize>,
 ) {
     let page = page_start(&terminal_id);
-    let shell_ended = pty_pump(channel, log, rx, resize_rx, Arc::clone(&page), |buf| emit_terminal_batch(&app, &terminal_id, buf)).await;
+    let opened = std::time::Instant::now();
+    let end = pty_pump(channel, log, rx, resize_rx, Arc::clone(&page), |buf| emit_terminal_batch(&app, &terminal_id, buf)).await;
     page_end(&terminal_id, &page);
-    emit_terminal_closed(&app, &terminal_id, serde_json::json!({ "shell_ended": shell_ended }));
+    let exited = left_by_exit(end.with_status, opened.elapsed());
+    emit_terminal_closed(&app, &terminal_id, serde_json::json!({ "shell_ended": end.by_server, "exited": exited }));
+}
+
+/// How a terminal's channel ended.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PtyEnd {
+    /// The server ended it: not this side, nor a lost connection.
+    by_server: bool,
+    /// It said the shell's exit status. A shell that was killed has none (a
+    /// signal's name comes instead), nor has one a server takes down with it.
+    with_status: bool,
+}
+
+/// A shell that ended sooner than this never got to be used.
+const SHELL_USED: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Whether a shell was left (`exit`, Ctrl+D), so that its terminal may close
+/// with it (Settings → Terminal → "Close a terminal when its shell ends"). One
+/// that ended as soon as it opened says why in the terminal (an account that
+/// may not log in, a container without a shell), so that stays to be read.
+/// The status itself doesn't matter: `exit` gives the last command's.
+pub fn left_by_exit(with_status: bool, lasted: std::time::Duration) -> bool {
+    with_status && lasted >= SHELL_USED
 }
 
 /// The pump behind `run_pty_pump`, with the output sink abstracted (`flush`
 /// gets each coalesced batch and must leave the buffer empty, as
 /// `emit_terminal_batch` does) so tests can run it against a real connection.
 /// `page` is what the page has drawn: what it hasn't stays bounded (Outflow).
-/// Returns whether the server ended the channel. `log` gets all the output as
+/// Returns how the channel ended. `log` gets all the output as
 /// it comes, before the filter and the page's limits.
 ///
 /// The channel is SPLIT so its read side is drained continuously, whatever the
@@ -966,7 +990,7 @@ async fn pty_pump<F>(
     mut resize_rx: tokio::sync::watch::Receiver<PtySize>,
     page: Arc<PageDrawn>,
     mut flush: F,
-) -> bool
+) -> PtyEnd
 where
     F: FnMut(&mut Vec<u8>),
 {
@@ -1051,6 +1075,8 @@ where
     // for interactive echo.
     const FLUSH_CAP: usize = 256 * 1024;
     const FLUSH_WINDOW: std::time::Duration = std::time::Duration::from_millis(8);
+    /// How long a shell's exit status may come after the end of its output.
+    const STATUS_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
     let mut out_buf: Vec<u8> = Vec::new();
     // What the page shows is cut down first: numbers in control sequences
     // can freeze the page (term_filter.rs).
@@ -1069,7 +1095,7 @@ where
     // interrupt key ends, or guards a page that draws none (PAGE_STALL). The
     // channel is drained all along.
     let mut flow = Outflow::default();
-    let mut server_ended = false;
+    let mut end = PtyEnd { by_server: false, with_status: false };
     loop {
         tokio::select! {
             msg_opt = read_half.wait() => match msg_opt {
@@ -1092,11 +1118,26 @@ where
                 // Flush whatever's buffered before the terminal goes away so
                 // the last screenful isn't lost. The server ended it, unless
                 // that's its answer to the writer having closed it.
-                Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) => {
+                Some(last @ (ChannelMsg::Eof | ChannelMsg::Close)) => {
                     flow.finish(&mut out_buf, &page, &mut flush);
-                    server_ended = stop_rx.try_recv().is_err();
+                    end.by_server = stop_rx.try_recv().is_err();
+                    // The status may come after the output's end (OpenSSH sends
+                    // them in either order), and is given a moment to.
+                    if end.by_server && !end.with_status && matches!(last, ChannelMsg::Eof) {
+                        let status = async {
+                            loop {
+                                match read_half.wait().await {
+                                    Some(ChannelMsg::ExitStatus { .. }) => return true,
+                                    Some(ChannelMsg::Close) | None => return false,
+                                    Some(_) => {}
+                                }
+                            }
+                        };
+                        end.with_status = tokio::time::timeout(STATUS_WAIT, status).await.unwrap_or(false);
+                    }
                     break;
                 }
+                Some(ChannelMsg::ExitStatus { .. }) => end.with_status = true,
                 // `None` = channel gone (e.g. after disconnect_session).
                 None => {
                     flow.finish(&mut out_buf, &page, &mut flush);
@@ -1135,7 +1176,7 @@ where
     // Reader done: stop the writer too. Dropping its `rx` makes later
     // write_terminal_data calls silent no-ops, as before.
     writer.abort();
-    server_ended
+    end
 }
 
 /// Why a live-edit watcher is told to end (`SshState::live_edits`).
@@ -2574,7 +2615,7 @@ mod tests {
         let ended = tokio::time::timeout(Duration::from_secs(10), pty_pump(channel, None, rx, resize_rx, page, |buf: &mut Vec<u8>| buf.clear()))
             .await
             .expect("the pump ends with the shell");
-        assert!(ended, "the server ended this one");
+        assert!(ended.by_server, "the server ended this one");
 
         // This one is closed from here (the tab went, or a reconnect replaced it).
         let channel = session.channel_open_session().await.unwrap();
@@ -2586,7 +2627,47 @@ mod tests {
         let ended = tokio::time::timeout(Duration::from_secs(10), pty_pump(channel, None, rx, resize_rx, page, |buf: &mut Vec<u8>| buf.clear()))
             .await
             .expect("the pump ends once the terminal is closed");
-        assert!(!ended, "this side closed that one");
+        assert!(!ended.by_server, "this side closed that one");
+    }
+
+    /// A terminal may close with its shell only when the server gave an exit
+    /// status, whichever of it and the output's end comes first.
+    #[tokio::test]
+    async fn pty_pump_tells_a_shell_that_exited_from_one_that_was_killed() {
+        use crate::ssh_test_server::{connect, TestServer};
+        use std::time::Duration;
+
+        let session = connect(TestServer::default(), |_| {}, crate::build_ssh_client_config())
+            .await
+            .expect("in-process SSH connection");
+        for (how, with_status) in [
+            ("end status eof close", true),
+            ("end eof status close", true),
+            ("end status close", true),
+            ("end signal eof close", false),
+            ("end eof signal close", false),
+            ("end eof close", false),
+            ("end close", false),
+            // Never closed: not waited for long.
+            ("end eof", false),
+        ] {
+            let channel = session.channel_open_session().await.unwrap();
+            channel.exec(false, how).await.unwrap();
+            let (_tx, rx) = mpsc::channel::<TerminalCommand>(32);
+            let (_resize_tx, resize_rx) = tokio::sync::watch::channel(PtySize { cols: 80, rows: 24 });
+            let pump = pty_pump(channel, None, rx, resize_rx, Arc::new(PageDrawn::default()), |buf: &mut Vec<u8>| buf.clear());
+            let ended = tokio::time::timeout(Duration::from_secs(10), pump).await.expect("the pump ends with the shell");
+            assert_eq!(ended, PtyEnd { by_server: true, with_status }, "{how}");
+        }
+    }
+
+    /// One that ends as it opens keeps its terminal, to show why.
+    #[test]
+    fn a_shell_that_ends_at_once_was_not_left() {
+        use std::time::Duration;
+        assert!(left_by_exit(true, Duration::from_secs(60)));
+        assert!(!left_by_exit(true, Duration::from_millis(300)));
+        assert!(!left_by_exit(false, Duration::from_secs(60)));
     }
 
     /// A page that stops drawing doesn't stop the channel being drained: what

@@ -45,6 +45,7 @@ import {
 } from "./util/terminalTheme";
 import { USE_LOCAL_SHELL_KEY, readUseLocalShell } from "./util/terminalShell";
 import { SHOW_TERMINAL_TITLES_KEY, readShowTerminalTitles } from "./util/terminalTitle";
+import { CLOSE_ON_EXIT_KEY, readCloseOnExit } from "./util/closeOnExit";
 import { SERVER_COPY_KEY, readServerCopy } from "./util/osc52";
 import { USE_SSH_AGENT_KEY, readUseSshAgent } from "./util/sshAgent";
 import { type LogChoice, forgetServerLogChoice, readServerLogChoice, writeServerLogChoice } from "./util/sessionLog";
@@ -679,6 +680,9 @@ function DesktopApp() {
     // On by default: tabs show the title a program sets after their name. See
     // util/terminalTitle.
     showTerminalTitles: readShowTerminalTitles(),
+    // Off by default: a terminal left with `exit` or Ctrl+D closes. See
+    // util/closeOnExit.
+    closeOnExit: readCloseOnExit(),
     // Off by default: a program on the server may put what it copies on this
     // device's clipboard (OSC 52). See util/osc52.
     serverCopy: readServerCopy(),
@@ -724,6 +728,7 @@ function DesktopApp() {
     localStorage.setItem(MIN_CONTRAST_KEY, appSettings.terminalMinContrast ? 'on' : 'off');
     localStorage.setItem(USE_LOCAL_SHELL_KEY, appSettings.useLocalShell ? 'on' : 'off');
     localStorage.setItem(SHOW_TERMINAL_TITLES_KEY, appSettings.showTerminalTitles === false ? 'off' : 'on');
+    localStorage.setItem(CLOSE_ON_EXIT_KEY, appSettings.closeOnExit ? 'on' : 'off');
     localStorage.setItem(SERVER_COPY_KEY, appSettings.serverCopy ? 'on' : 'off');
     localStorage.setItem(USE_SSH_AGENT_KEY, appSettings.useSshAgent ? 'on' : 'off');
     // Monitoring reads it at each connect, in the background. A phone or
