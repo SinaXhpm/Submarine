@@ -20876,6 +20876,49 @@ async fn detach_session_alive(
     Ok(terminals.iter().any(|id| txs.contains_key(id)))
 }
 
+/// Whether an SSH connection is still up: a tab's, or a terminal's own. Asked
+/// when a shell has ended, before its terminal closes with it (Settings →
+/// Terminal): one that ended because the server went down stays, for the
+/// reconnect.
+#[tauri::command]
+async fn session_link_up(ssh: tauri::State<'_, SshState>, session_id: String) -> Result<bool, String> {
+    let link = ssh.connections.lock().await.get(&session_id).cloned();
+    Ok(match link {
+        Some(link) => !link.read().await.is_closed(),
+        None => false,
+    })
+}
+
+/// Whether something in an SSH tab goes on without a terminal: a port forward,
+/// a mirror, a transfer, a file open in an editor here (its saves are
+/// uploaded). The tab then stays when its last shell ends. What the page runs
+/// itself, such as the rest of a batch, it knows (util/detach's busyWhy).
+#[tauri::command]
+async fn session_has_work(
+    ssh: tauri::State<'_, SshState>,
+    mirrors: tauri::State<'_, MirrorMap>,
+    session_id: String,
+) -> Result<bool, String> {
+    Ok(has_work(&ssh, &mirrors, &session_id).await)
+}
+
+async fn has_work(ssh: &SshState, mirrors: &MirrorMap, session_id: &str) -> bool {
+    let live_edits = ssh_manager::live_edit_key(session_id, "");
+    if ssh.live_edits.lock().await.iter().any(|(key, watcher)| key.starts_with(&live_edits) && !watcher.is_closed()) {
+        return true;
+    }
+    let transfers = format!("{session_id}~");
+    if ssh.transfer_cancels.lock().await.keys().any(|id| id.starts_with(&transfers)) {
+        return true;
+    }
+    if !mirror::list(mirrors, Some(session_id)).await.is_empty() {
+        return true;
+    }
+    // One that failed or was stopped forwards nothing.
+    let forwards = tunnel::list_tunnels(&ssh.tunnels, Some(session_id)).await;
+    forwards.iter().any(|t| matches!(t.state.as_str(), "starting" | "listening"))
+}
+
 /// A VNC or built-in RDP tab is moving to another window (detach.rs): its
 /// frames wait for the page there (`screen_reattach`), and the page here may go.
 #[tauri::command]
@@ -26843,6 +26886,52 @@ mod transfer_cancel_tests {
         cancel_session_transfers(&state, "session-1").await;
         assert!(flag.load(Ordering::Relaxed));
     }
+
+    /// What keeps a tab open when its last shell ends, and only its own work.
+    #[tokio::test]
+    async fn a_tab_with_work_of_its_own_is_told_from_an_idle_one() {
+        let mirrors = MirrorMap::default();
+        let forward = |session_id: &str, state: &str| {
+            let spec = tunnel::TunnelSpec { kind: "D".into(), local: "1080".into(), remote: String::new(), name: None, stopped: false };
+            let status = tunnel::TunnelStatus {
+                id: "t".into(),
+                session_id: session_id.into(),
+                kind: "D".into(),
+                listen_addr: String::new(),
+                target: String::new(),
+                state: state.into(),
+                error: None,
+                conns_total: 0,
+                conns_active: 0,
+                bytes_in: 0,
+                bytes_out: 0,
+                spec: spec.clone(),
+            };
+            tunnel::ActiveTunnel { status: Arc::new(tokio::sync::Mutex::new(status)), stop_tx: None, join: None, spec }
+        };
+
+        let state = SshState::new();
+        assert!(!has_work(&state, &mirrors, "session-1").await, "nothing goes on");
+        for (at, works) in [("listening", true), ("starting", true), ("error", false), ("closed", false)] {
+            state.tunnels.lock().await.insert("t".into(), forward("session-1", at));
+            assert_eq!(has_work(&state, &mirrors, "session-1").await, works, "a forward that is {at}");
+        }
+        state.tunnels.lock().await.insert("t".into(), forward("session-10", "listening"));
+        assert!(!has_work(&state, &mirrors, "session-1").await, "another tab's forward");
+
+        let id = session_transfer_id("session-1");
+        state.transfer_cancels.lock().await.insert(id.clone(), Arc::new(AtomicBool::new(false)));
+        assert!(has_work(&state, &mirrors, "session-1").await, "a transfer");
+        assert!(!has_work(&state, &mirrors, "session-2").await, "not this one's");
+        state.transfer_cancels.lock().await.remove(&id);
+
+        let (tx, watcher) = tokio::sync::oneshot::channel();
+        state.live_edits.lock().await.insert(ssh_manager::live_edit_key("session-1", "/etc/hosts"), tx);
+        assert!(has_work(&state, &mirrors, "session-1").await, "a file open in an editor");
+        assert!(!has_work(&state, &mirrors, "session-2").await, "not this one's");
+        drop(watcher);
+        assert!(!has_work(&state, &mirrors, "session-1").await, "its watcher ended");
+    }
 }
 
 /// Remove this run's temp root (live-edit / drag staging), and any left by a
@@ -30830,7 +30919,7 @@ pub fn run() {
             initiate_rdp, rdp_open_again, rdp_builtin_open, rdp_builtin_input, rdp_builtin_paste, rdp_builtin_paste_key, rdp_builtin_paste_files, rdp_builtin_fetch_files, rdp_builtin_stop_files, rdp_builtin_files_mark,
             rdp_builtin_files_to_clipboard, rdp_builtin_resize, rdp_builtin_shown, rdp_builtin_close, rdp_share_drives,
             telnet_connect, telnet_open_terminal, local_shells, local_open_terminal, local_wsl_home, serial_ports, serial_connect, serial_send_break, ftp_connect, vnc_open, vnc_input, vnc_resize, vnc_paste, vnc_shown, screen_ack,
-            screen_park, screen_reattach, detach_session_alive,
+            screen_park, screen_reattach, detach_session_alive, session_link_up, session_has_work,
             detach::detach_open, detach::detach_take, detach::detach_give, detach::detach_return, detach::detach_take_back,
             detach::detach_backs, detach::detach_focus, detach::detach_close, detach::detach_pointer_over,
             detach::terminal_hold, detach::terminal_release,

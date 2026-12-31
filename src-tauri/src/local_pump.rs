@@ -1,11 +1,11 @@
 //! A terminal on this computer for its life (#442), like a telnet or SSH terminal's pump: the pseudo console's
 //! output → coalesced `terminal-output-{id}` events, paced by what the page has drawn (ssh_manager::Outflow); keys
 //! and resizes → the console; then `terminal-closed-{id}`, with `shell_ended` when the shell ended rather than the
-//! tab. The console's pipes block, so a thread reads and a thread writes; a third one notices the shell's end and
+//! tab, and `exited` when its terminal may close with it (ssh_manager::left_by_exit). The console's pipes block, so a thread reads and a thread writes; a third one notices the shell's end and
 //! closes the console, which is what ends its output.
 
 use crate::local_term::Pty;
-use crate::ssh_manager::{emit_terminal_batch, emit_terminal_closed, page_end, Outflow, PageDrawn, PtySize, TerminalCommand};
+use crate::ssh_manager::{emit_terminal_batch, emit_terminal_closed, left_by_exit, page_end, Outflow, PageDrawn, PtySize, TerminalCommand};
 use std::io::{Read, Write};
 use std::sync::Arc;
 use tauri::AppHandle;
@@ -23,6 +23,7 @@ pub async fn run_pump(
     mut rx: mpsc::Receiver<TerminalCommand>,
     mut resize_rx: watch::Receiver<PtySize>,
 ) {
+    let opened = std::time::Instant::now();
     let pty = Arc::new(pty);
     let (Some(mut reader), Some(mut writer)) = (pty.take_reader(), pty.take_writer()) else {
         emit_terminal_closed(&app, &terminal_id, serde_json::json!({ "shell_ended": true }));
@@ -160,6 +161,7 @@ pub async fn run_pump(
         return;
     }
     if shell_ended {
+        let lasted = opened.elapsed();
         let code = match exit_code {
             Some(code) => Some(code),
             None => tokio::task::spawn_blocking({
@@ -170,7 +172,7 @@ pub async fn run_pump(
             .ok()
             .flatten(),
         };
-        emit_terminal_closed(&app, &terminal_id, serde_json::json!({ "shell_ended": true, "exit_code": code }));
+        emit_terminal_closed(&app, &terminal_id, serde_json::json!({ "shell_ended": true, "exit_code": code, "exited": left_by_exit(code.is_some(), lasted) }));
     } else {
         emit_terminal_closed(&app, &terminal_id, serde_json::json!({}));
     }
