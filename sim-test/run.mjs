@@ -42,7 +42,7 @@ const duo = async (...a) => { try { return (await sh(DUOCTL, ["-d", UDID, ...a.m
 const simctl = async (...a) => { try { return (await sh("xcrun", ["simctl", ...a], { timeout: 60000 })).stdout; } catch (e) { return "FAILED " + (e.stderr || e.message).trim().slice(0, 300); } };
 const state = async () => { const s = await duo("state"); try { return JSON.parse(s); } catch { return { raw: s }; } };
 const shot = async (name) => { const f = join(OUT, `${VARIANT}-${name}.png`); const r = PHONE === "duo" ? await duo("screenshot", f) : await simctl("io", UDID, "screenshot", f); if (r.startsWith("FAILED")) say(`  picture ${name}: ${r}`); };
-const PAGE = `(() => { const p = document.createElement('div'); p.style.cssText = 'position:fixed;visibility:hidden;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)'; document.body.append(p); const c = getComputedStyle(p); const insets = [c.paddingTop, c.paddingRight, c.paddingBottom, c.paddingLeft].map(parseFloat); p.remove(); const v = visualViewport, r = document.getElementById('root').getBoundingClientRect(); return { inner: [innerWidth, innerHeight], visible: [Math.round(v.width), Math.round(v.height)], pageTop: Math.round(v.pageTop), scale: v.scale, root: [Math.round(r.top), Math.round(r.height)], insets, screen: [screen.width, screen.height], dock: !!document.querySelector('aside'), focus: document.activeElement?.className?.toString().slice(0, 30) || document.activeElement?.tagName }; })()`;
+const PAGE = `(() => { const p = document.createElement('div'); p.style.cssText = 'position:fixed;visibility:hidden;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)'; document.body.append(p); const c = getComputedStyle(p); const insets = [c.paddingTop, c.paddingRight, c.paddingBottom, c.paddingLeft].map(parseFloat); p.remove(); const v = visualViewport, r = document.getElementById('root').getBoundingClientRect(); return { inner: [innerWidth, innerHeight], visible: [Math.round(v.width), Math.round(v.height)], pageTop: Math.round(v.pageTop), scale: v.scale, root: [Math.round(r.top), Math.round(r.height)], insets, screen: [screen.width, screen.height], menu: (() => { const a = document.querySelector('aside')?.getBoundingClientRect(); return !a ? 'none' : a.height > a.width ? 'side' : 'bottom'; })(), tabs: (() => { const b = [...document.querySelectorAll('button')].find(b => (b.title || '').startsWith('SFTP')); return b ? b.getBoundingClientRect().height > 0 : null; })(), focus: document.activeElement?.className?.toString().slice(0, 30) || document.activeElement?.tagName }; })()`;
 const TERM = `(() => { const s = document.querySelector('.xterm-screen'); if (!s) return null; const rows = [...document.querySelectorAll('.xterm-rows > div')], box = document.querySelector('.xterm').parentElement.getBoundingClientRect(), v = visualViewport; const seen = rows.filter(r => { const b = r.getBoundingClientRect(); return b.top >= box.top - 2 && b.top >= v.offsetTop - 2 && b.bottom <= Math.min(box.bottom, v.offsetTop + v.height) + 2 && r.textContent.trim(); }); const b = s.getBoundingClientRect(); return { same: document.querySelector('.xterm').dataset.mark === 'same', rows: rows.length, seen: seen.length, last: seen.at(-1)?.textContent.trim() ?? null, size: [Math.round(b.width), Math.round(b.height)], top: Math.round(b.top - v.offsetTop) }; })()`;
 const audit = async (name) => { await sleep(500); const a = await js(AUDIT); say(`  ${name}: ${Array.isArray(a) ? (a.length ? a.slice(0, 10).join(" | ") : "ok") : JSON.stringify(a)}`); await shot(name.replace(/[^\w-]+/g, "-")); };
 // Where the page's top left corner is on the screen: a tap in the middle, and where the page saw it.
@@ -86,21 +86,24 @@ await step("profile and servers", async () => {
   await js("document.querySelector('input[type=password]').form ? document.querySelector('input[type=password]').form.requestSubmit() : document.querySelector('input[type=password]').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))");
   say("  servers shown " + (await until("document.body.innerText.includes('db-primary')", 60000))); await audit("servers-first");
 });
-// The page should end above the home bar in every position. When it doesn't, what brings that back?
-const TALL = { "closed-upright": 644, "closed-sideways": 432, "open-upright": 835, "open-sideways": 635 };
-const height = () => js("innerHeight");
-const fit = (cover) => js(`(() => { const m = document.querySelector('meta[name="viewport"]'); m.content = m.content.replace(/,\\s*viewport-fit=\\w+/, '') + ${JSON.stringify(cover ? ", viewport-fit=cover" : "")}; return m.content; })()`);
-if (PHONE === "duo") await step("bottom edge", async () => {
+// The page should end above the home bar in every position, and have the menu that goes with its width.
+const SIZE = { "closed-upright": [382, 644], "closed-sideways": [594, 432], "open-upright": [669, 835], "open-sideways": [867, 635], "half-open": [867, 635] };
+const judged = [];
+const judge = (p, page, when) => {
+  const [w, h] = SIZE[p] ?? []; if (!w) return ""; const wrong = [];
+  if (page.inner[0] !== w) wrong.push(`width ${page.inner[0]} for ${w}`); if (page.inner[1] !== h) wrong.push(`height ${page.inner[1]} for ${h}`);
+  if (page.menu !== "none" && (page.inner[0] < 640) !== (page.menu === "bottom")) wrong.push(`the menu at the ${page.menu} at ${page.inner[0]} wide`);
+  judged.push([when + " " + p, wrong]); return wrong.length ? " WRONG: " + wrong.join(", ") : " right";
+};
+if (PHONE === "duo") await step("sizes over folds", async () => {
+  say("  viewport: " + (await js("document.querySelector('meta[name=\"viewport\"]').content")));
   for (const p of ["closed-sideways", "closed-upright", "open-upright", "closed-upright", "open-sideways", "open-upright", "open-sideways", "closed-upright"]) {
-    say("  " + (await pose(p))); const seen = [await height()]; for (const wait of [1500, 4000]) { await sleep(wait); seen.push(await height()); }
-    const right = seen.at(-1) === TALL[p]; say(`    page height ${seen.join(", ")}, should be ${TALL[p]}: ${right ? "right" : "WRONG"}`);
-    await fit(true); await sleep(700); const cover = await js(PAGE); await fit(false); await sleep(700); const back = await height();
-    say(`    laid out under everything: ${JSON.stringify(cover.inner)} insets ${JSON.stringify(cover.insets)}, and back: ${back}${right ? "" : back === TALL[p] ? " (that put it right)" : " (still wrong)"}`);
+    say("  " + (await pose(p))); await sleep(1500); const page = await js(PAGE); say(`    page ${JSON.stringify(page.inner)} menu ${page.menu}${judge(p, page, "sizes")}`);
   }
 });
 const poses = PHONE === "duo" ? Object.keys(POSES) : ["as-is"];
 if (process.env.QUICK !== "1") for (const p of poses) await step("pages " + p, async () => {
-  if (PHONE === "duo") say("  " + (await pose(p))); say("  page: " + JSON.stringify(await js(PAGE)));
+  if (PHONE === "duo") say("  " + (await pose(p))); const page = await js(PAGE); say("  page: " + JSON.stringify(page) + judge(p, page, "pages"));
   for (const v of ["Servers", "Logins", "Library", "Settings"]) { await click(button(v)); await audit(`${p}-${v.toLowerCase()}`); }
   await click(button("Servers"));
 });
@@ -112,7 +115,7 @@ await step("terminal", async () => {
   await js("document.querySelector('.xterm') && (document.querySelector('.xterm').dataset.mark = 'same')"); await sleep(800);
   say("  " + JSON.stringify(await js(TERM))); await audit("terminal-first");
 });
-const report = async (tag) => { const t = await js(TERM), p = await js(PAGE); say(`  ${tag}: terminal ${JSON.stringify(t)}`); say(`    page ${JSON.stringify(p)} server was told ${JSON.stringify(ssh.seen.sizes.at(-1))} (${ssh.seen.sizes.length} sizes, ${ssh.seen.logins} logins, ${ssh.seen.shells} shells)`); };
+const report = async (tag, p0) => { const t = await js(TERM), p = await js(PAGE); if (p0) say("  sizes:" + judge(p0, p, "terminal")); say(`  ${tag}: terminal ${JSON.stringify(t)}`); say(`    page ${JSON.stringify(p)} server was told ${JSON.stringify(ssh.seen.sizes.at(-1))} (${ssh.seen.sizes.length} sizes, ${ssh.seen.logins} logins, ${ssh.seen.shells} shells)`); };
 const keys = async (tag) => {
   if (!(await locate())) return; const before = ssh.seen.keys.length; say("  tap the terminal: " + (await tapPage("document.querySelector('.xterm-screen')")));
   const up = await until("visualViewport.height < innerHeight - 80 || innerHeight < 420", 6000); await sleep(1200); await report(`${tag} keyboard ${up ? "up" : "NOT UP"}`); await shot(`${tag}-keyboard`);
@@ -121,11 +124,17 @@ const keys = async (tag) => {
   say(`  the server got ${JSON.stringify(ssh.seen.keys.slice(before))}`); await report(`${tag} after a key`); await shot(`${tag}-after-key`);
 };
 if (PHONE === "duo") {
-  await step("terminal over folds", async () => { for (const p of ["open-sideways", "closed-upright", "open-upright", "closed-sideways", "half-open", "closed-upright"]) { say("  " + (await pose(p))); await report(p); await shot("term-" + p); } });
-  for (const p of ["closed-upright", "closed-sideways", "open-upright", "open-sideways"]) await step("keyboard " + p, async () => { await js("document.activeElement?.blur()"); await sleep(600); say("  " + (await pose(p))); await keys("kbd-" + p); });
+  await step("terminal over folds", async () => { for (const p of ["open-sideways", "closed-upright", "open-upright", "closed-sideways", "half-open", "closed-upright"]) { say("  " + (await pose(p))); await report(p, p); await shot("term-" + p); } });
+  for (const p of ["closed-upright", "closed-sideways", "open-upright", "open-sideways"]) await step("keyboard " + p, async () => { await js("document.activeElement?.blur()"); await sleep(600); say("  " + (await pose(p))); await keys("kbd-" + p); await js("document.activeElement?.blur()"); await sleep(1200); const back = await js(PAGE); say("  keyboard gone: page " + JSON.stringify(back.inner) + " menu " + back.menu + " tabs " + back.tabs + judge(p, back, "after the keyboard")); });
   await step("fold with the keyboard up", async () => { for (const p of ["closed-upright", "open-sideways"]) { say("  " + (await pose(p))); await report(p); await shot("kbd-fold-" + p); } });
+  // Should the bottom still go missing: what brings it back?
+  if (judged.some(([, w]) => w.some((x) => x.startsWith("height")))) await step("what brings the bottom back", async () => {
+    await js("document.activeElement?.blur()"); await sleep(800);
+    const tries = { "a taller page for a moment": "(async () => { const s = document.documentElement.style; s.height = 'calc(100% + 40px)'; await new Promise(r => setTimeout(r, 300)); s.height = ''; })()", "a scroll to the top": "scrollTo(0, 0)", "another scale for a moment": "(async () => { const m = document.querySelector('meta[name=\"viewport\"]'), c = m.content; m.content = c.replace('initial-scale=1.0', 'initial-scale=1.001'); await new Promise(r => setTimeout(r, 300)); m.content = c; })()" };
+    for (const p of ["open-sideways", "closed-upright", "open-upright"]) { say("  " + (await pose(p))); await sleep(1000); say("    height " + (await js("innerHeight")) + " for " + SIZE[p][1]); if ((await js("innerHeight")) === SIZE[p][1]) continue; for (const [name, code] of Object.entries(tries)) { await js(code); await sleep(700); say(`    ${name}: ${await js("innerHeight")}`); } }
+  });
   await step("without the scroll fix", async () => { await js("document.activeElement?.blur()"); await sleep(600); say("  " + (await pose("closed-upright"))); await js("window.__scrollTo = window.scrollTo; window.scrollTo = () => {}"); await keys("nofix"); await js("window.scrollTo = window.__scrollTo; document.activeElement?.blur()"); });
 }
 await step("light appearance", async () => { say("  " + ((await simctl("ui", UDID, "appearance", "light")) || "set").trim()); if (PHONE === "duo") say("  " + (await pose("closed-upright"))); await sleep(1500); await shot("light-appearance"); await simctl("ui", UDID, "appearance", "dark"); });
-await step("end", async () => { say("  page errors: " + JSON.stringify(await js("__sim.errs"))); say("  sizes: " + JSON.stringify((await js("__sim.sizes")).map?.((s) => [s.t, s.why, ...s.n]).slice(-40))); say("  ssh: " + JSON.stringify({ ...ssh.seen, sizes: ssh.seen.sizes.length })); });
+await step("end", async () => { const bad = judged.filter(([, w]) => w.length); if (judged.length) say(`  sizes and menus: ${judged.length - bad.length} of ${judged.length} right${bad.map(([n, w]) => "\n    " + n + ": " + w.join(", ")).join("")}`); say("  page errors: " + JSON.stringify(await js("__sim.errs"))); say("  sizes: " + JSON.stringify((await js("__sim.sizes")).map?.((s) => [s.t, s.why, ...s.n]).slice(-40))); say("  ssh: " + JSON.stringify({ ...ssh.seen, sizes: ssh.seen.sizes.length })); });
 process.exit(0);

@@ -7,6 +7,7 @@ const NARROW_BREAKPOINT = 640;   // sm — labels collapse to icons
 const TABLE_BREAKPOINT = 768;    // md — a list's columns fit side by side
 const COMPACT_BREAKPOINT = 900;  // 2-pane layouts collapse to single column
 const SHORT_PAGE = 400;          // a phone's page with the keyboard up, see below
+const VERY_SHORT_PAGE = 280;     // the same with the phone on its side
 
 // Only the yes or no is state: dragging the window's edge re-renders a
 // component (DesktopApp: the whole app) when the answer changes, not on every
@@ -50,13 +51,28 @@ const typing = (): boolean => {
 };
 
 /// The on-screen keyboard is up on a phone and leaves the page little height.
-/// A closed iPhone Duo is short: on its side the keyboard leaves 236 px, of
-/// which the title row, the tabs, the key bar and the dock left the terminal
-/// two lines. Always false on a desktop, where a low window has no keyboard on
+/// A closed iPhone Duo is short: on its side the keyboard leaves 205 px, and
+/// with the title row, the tabs, the key bar and the dock on it the terminal had
+/// no line left. Always false on a desktop, where a low window has no keyboard on
 /// it. By focus and height together: the height alone would hide the dock on a
 /// small phone turned sideways, and the ways to tell the keyboard itself apart
 /// differ between Android (the page shrinks) and iOS (only visualViewport does).
 export function useTypingInShortPage(): boolean {
+  return useTypingBelow(SHORT_PAGE, typing);
+}
+
+const typingInTerminal = (): boolean => !!document.activeElement?.closest(".xterm");
+
+/// The same in the terminal, on a page with room for a few lines only: a closed
+/// iPhone Duo on its side has 205 px left, and with the session's tabs and tools
+/// the terminal had three lines of it. Not for other fields: one of them may be
+/// in what steps aside.
+export function useTerminalInVeryShortPage(): boolean {
+  return useTypingBelow(VERY_SHORT_PAGE, typingInTerminal);
+}
+
+// `isTyping`: a function of this module, the same one on every render.
+function useTypingBelow(limit: number, isTyping: () => boolean): boolean {
   const [short, setShort] = useState(false);
   useEffect(() => {
     if (!IS_MOBILE) return;
@@ -65,7 +81,7 @@ export function useTypingInShortPage(): boolean {
     // neither for a moment.
     const look = () => {
       cancelAnimationFrame(frame);
-      frame = requestAnimationFrame(() => setShort((window.visualViewport?.height ?? window.innerHeight) < SHORT_PAGE && typing()));
+      frame = requestAnimationFrame(() => setShort((window.visualViewport?.height ?? window.innerHeight) < limit && isTyping()));
     };
     look();
     window.visualViewport?.addEventListener("resize", look);
@@ -79,6 +95,6 @@ export function useTypingInShortPage(): boolean {
       document.removeEventListener("focusin", look);
       document.removeEventListener("focusout", look);
     };
-  }, []);
+  }, [limit, isTyping]);
   return short;
 }

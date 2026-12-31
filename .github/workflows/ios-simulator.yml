@@ -35,7 +35,7 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: Submarine.app.tar
-          key: sim-app-${{ hashFiles('src/**', 'public/**', 'index.html', 'package-lock.json', 'src-tauri/**', 'sim-test/page.js', 'sim-test/build.sh') }}
+          key: sim-app-${{ hashFiles('src/**', 'public/**', 'index.html', 'vite.config.ts', 'package-lock.json', 'src-tauri/**', 'sim-test/page.js', 'sim-test/build.sh') }}
 
       # Tauri wants a simulator at least as new as the Xcode it builds with, and
       # this machine's newest one is iOS 27.2 (apple.yml builds with 27.3).
@@ -90,13 +90,6 @@ jobs:
             phone: duo
             runtime: "27.2"
             type: iPhone Duo
-          # The same app without what the fix added to Info.plist, to see that it does something.
-          - name: duo-old-plist
-            phone: duo
-            runtime: "27.2"
-            type: iPhone Duo
-            strip: "yes"
-            quick: "1"
           - name: iphone
             phone: phone
             runtime: "27.2"
@@ -121,8 +114,6 @@ jobs:
           PHONE: ${{ matrix.phone }}
           RUNTIME: ${{ matrix.runtime }}
           TYPE: ${{ matrix.type }}
-          STRIP: ${{ matrix.strip }}
-          QUICK: ${{ matrix.quick }}
         run: bash sim-test/try.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()

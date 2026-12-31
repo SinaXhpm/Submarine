@@ -20,7 +20,7 @@ import { ai, errText, AI_LEVEL_EVENT, type AiLevelDetail } from "../util/aiApi";
 import { clearTerminal, writeToTerminal } from "../util/pasteText";
 import { readTerminal } from "../util/terminalRead";
 import { RenameInput } from "../ui/renameInput";
-import { useIsCompact } from "../hooks/useViewport";
+import { useIsCompact, useTerminalInVeryShortPage } from "../hooks/useViewport";
 import { fontFamilyCss, readFontFamily, readFontSize } from "../util/terminalFont";
 import { writeTerminal } from "../util/terminalWrite";
 import { readShellSyncPairs, useShellSyncServer, type ShellSyncPair } from "../util/shellSync";
@@ -1237,6 +1237,9 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
   // We collapse to a stacked single-pane view: when a tool is open, the
   // tool takes full width and the terminal is hidden behind a back-chip.
   const isCompact = useIsCompact();
+  // The tabs and tools step aside while a phone's keyboard leaves the terminal a
+  // few lines. Hidden, not taken away: they come back as they were.
+  const tabsAway = useTerminalInVeryShortPage();
   // Width of the right-side tool pane in pixels. The divider drag updates this
   // and we sync it to localStorage so subsequent sessions remember the split.
   // First-time default is a quarter of the current window width — looks right
@@ -2593,7 +2596,7 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
           full chrome and 2-3 sessions side-by-side would fight for
           vertical space with duplicate toolbars. */}
       {!chromeless && (
-      <div inert={shellSyncOpen ? "" : undefined} className="h-12 border-b border-white/5 bg-shade-141417 flex items-center px-2 sm:px-4 shrink-0 justify-between gap-1">
+      <div inert={shellSyncOpen ? "" : undefined} className={`h-12 border-b border-white/5 bg-shade-141417 ${tabsAway ? 'hidden' : 'flex'} items-center px-2 sm:px-4 shrink-0 justify-between gap-1`}>
         <div
           ref={termStripRef}
           className="flex items-center gap-1 overflow-x-auto no-scrollbar flex-1 mr-1 sm:mr-4 mask-fade-right"

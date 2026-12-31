@@ -82,10 +82,15 @@ if (!IS_MOBILE) {
 // bottom bars pad for it: the session bar, panels and menus at the top went
 // under the clock. Without it, WKWebView keeps the whole page inside the safe
 // area (fixed panels and menus included) and the insets read 0.
+//
+// An iOS build's page comes without it (vite.config.ts): taken out here, while
+// the page is open, WKWebView could lose the bottom of the safe area at the next
+// fold of an iPhone Duo, and the dock went under the home bar. This is for a
+// page that was built without Tauri saying what for.
 if (IS_IOS) {
   const viewport = document.querySelector('meta[name="viewport"]');
   const content = viewport?.getAttribute("content");
-  if (viewport && content) viewport.setAttribute("content", content.replace(/,\s*viewport-fit=cover/, ""));
+  if (viewport && content?.includes("viewport-fit=cover")) viewport.setAttribute("content", content.replace(/,\s*viewport-fit=cover/, ""));
 }
 
 // ── Android soft-keyboard sizing (visualViewport → #root's height) ──────────
@@ -125,6 +130,21 @@ if (window.visualViewport) {
 }
 window.addEventListener("resize", syncVvHeight);
 window.addEventListener("orientationchange", syncVvHeight);
+
+// ── iOS: the page's last width after a fold ─────────────────────────────────
+// While an iPhone Duo unfolds, window's "resize" can tell a width on the way
+// (585 px of 669), and the last one comes with visualViewport's event alone. The
+// layout then stayed the narrow one, with the dock at the bottom. So the window
+// is told again, for everything that listens to it. Not while the page is
+// zoomed in, which changes what is seen of the page and not its width.
+if (IS_IOS && window.visualViewport) {
+  const vv = window.visualViewport;
+  let told = window.innerWidth;
+  window.addEventListener("resize", () => { told = window.innerWidth; });
+  vv.addEventListener("resize", () => {
+    if (vv.scale < 1.01 && window.innerWidth !== told) window.dispatchEvent(new Event("resize"));
+  });
+}
 
 // A window a tab moved into (util/detach) shows that tab alone. Its page is a
 // chunk of its own, so the main window starts without it. It has its own
