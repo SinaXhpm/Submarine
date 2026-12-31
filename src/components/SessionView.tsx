@@ -2371,6 +2371,7 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
   // respond and the reconnect cycle spinning.
   const authPrompts = (
     <AuthPrompts
+      active={isActiveView}
       fingerprintPrompt={fingerprintPrompt}
       kbiPrompt={kbiPrompt}
       kbiValues={kbiValues}
