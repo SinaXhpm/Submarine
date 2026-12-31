@@ -96,6 +96,7 @@ jobs:
             runtime: "27.2"
             type: iPhone Duo
             strip: "yes"
+            quick: "1"
           - name: iphone
             phone: phone
             runtime: "27.2"
@@ -121,6 +122,7 @@ jobs:
           RUNTIME: ${{ matrix.runtime }}
           TYPE: ${{ matrix.type }}
           STRIP: ${{ matrix.strip }}
+          QUICK: ${{ matrix.quick }}
         run: bash sim-test/try.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()

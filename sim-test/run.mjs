@@ -86,6 +86,18 @@ await step("profile and servers", async () => {
   await js("document.querySelector('input[type=password]').form ? document.querySelector('input[type=password]').form.requestSubmit() : document.querySelector('input[type=password]').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))");
   say("  servers shown " + (await until("document.body.innerText.includes('db-primary')", 60000))); await audit("servers-first");
 });
+// The page should end above the home bar in every position. When it doesn't, what brings that back?
+const TALL = { "closed-upright": 644, "closed-sideways": 432, "open-upright": 835, "open-sideways": 635 };
+const height = () => js("innerHeight");
+const fit = (cover) => js(`(() => { const m = document.querySelector('meta[name="viewport"]'); m.content = m.content.replace(/,\\s*viewport-fit=\\w+/, '') + ${JSON.stringify(cover ? ", viewport-fit=cover" : "")}; return m.content; })()`);
+if (PHONE === "duo") await step("bottom edge", async () => {
+  for (const p of ["closed-sideways", "closed-upright", "open-upright", "closed-upright", "open-sideways", "open-upright", "open-sideways", "closed-upright"]) {
+    say("  " + (await pose(p))); const seen = [await height()]; for (const wait of [1500, 4000]) { await sleep(wait); seen.push(await height()); }
+    const right = seen.at(-1) === TALL[p]; say(`    page height ${seen.join(", ")}, should be ${TALL[p]}: ${right ? "right" : "WRONG"}`);
+    await fit(true); await sleep(700); const cover = await js(PAGE); await fit(false); await sleep(700); const back = await height();
+    say(`    laid out under everything: ${JSON.stringify(cover.inner)} insets ${JSON.stringify(cover.insets)}, and back: ${back}${right ? "" : back === TALL[p] ? " (that put it right)" : " (still wrong)"}`);
+  }
+});
 const poses = PHONE === "duo" ? Object.keys(POSES) : ["as-is"];
 if (process.env.QUICK !== "1") for (const p of poses) await step("pages " + p, async () => {
   if (PHONE === "duo") say("  " + (await pose(p))); say("  page: " + JSON.stringify(await js(PAGE)));
