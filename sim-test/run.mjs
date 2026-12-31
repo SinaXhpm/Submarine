@@ -60,6 +60,12 @@ const pose = async (name) => { const [fold, turn] = POSES[name]; const a = await
 const step = async (name, f) => { say("## " + name); try { await f(); } catch (e) { say("  STEP FAILED " + (e.stack || e)); await shot("failed-" + name.replace(/[^\w-]+/g, "-")); } };
 
 const ssh = await startSsh({ port: 2222, hostKey: readFileSync(HOSTKEY), modules: MODULES });
+const unlock = async () => {
+  await until("document.querySelector('input[type=password]') || [...document.querySelectorAll('button')].some(b => b.textContent.includes('Personal'))", 20000);
+  if (!(await js("!!document.querySelector('input[type=password]')"))) await click("[...document.querySelectorAll('button')].find(b => b.textContent.includes('Personal'))");
+  await until("document.querySelector('input[type=password]')", 5000); await fill("document.querySelector('input[type=password]')", "simtest-pass");
+  await js("document.querySelector('input[type=password]').form ? document.querySelector('input[type=password]').form.requestSubmit() : document.querySelector('input[type=password]').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))");
+};
 await step("start", async () => {
   if (PHONE === "duo") say("  " + (await pose("closed-upright")));
   say("  launch: " + (await simctl("launch", UDID, APP_ID)).trim());
@@ -79,11 +85,7 @@ await step("profile and servers", async () => {
   } else say("  a profile is there already");
   const add = (name, extra = {}) => js(`window.__TAURI_INTERNALS__.invoke('add_server', ${JSON.stringify({ name, host: "127.0.0.1", port: 2222, username: "deploy", password: "simtest", credentialId: null, folderId: null, proxyType: "none", proxyHost: "", proxyPort: 1080, tunnels: [], authType: "custom_pass", keyId: null, autostart: false, mirrors: [], color: null, persist: true, ...extra })}).then(v => 'saved ' + v)`);
   for (const n of ["web-frontend-production-eu", "db-primary", "backup"]) say("  " + JSON.stringify(await add(n)));
-  await js("setTimeout(() => location.reload(), 50)"); await sleep(2500);
-  await until("document.querySelector('input[type=password]') || [...document.querySelectorAll('button')].some(b => b.textContent.includes('Personal'))", 20000);
-  if (!(await js("!!document.querySelector('input[type=password]')"))) await click("[...document.querySelectorAll('button')].find(b => b.textContent.includes('Personal'))");
-  await until("document.querySelector('input[type=password]')", 5000); await fill("document.querySelector('input[type=password]')", "simtest-pass");
-  await js("document.querySelector('input[type=password]').form ? document.querySelector('input[type=password]').form.requestSubmit() : document.querySelector('input[type=password]').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))");
+  await js("setTimeout(() => location.reload(), 50)"); await sleep(2500); await unlock();
   say("  servers shown " + (await until("document.body.innerText.includes('db-primary')", 60000))); await audit("servers-first");
 });
 // The page should end above the home bar in every position, and have the menu that goes with its width.
@@ -95,12 +97,37 @@ const judge = (p, page, when) => {
   if (page.menu !== "none" && (page.inner[0] < 640) !== (page.menu === "bottom")) wrong.push(`the menu at the ${page.menu} at ${page.inner[0]} wide`);
   judged.push([when + " " + p, wrong]); return wrong.length ? " WRONG: " + wrong.join(", ") : " right";
 };
-if (PHONE === "duo") await step("sizes over folds", async () => {
+if (PHONE === "duo" && !process.env.EXPERIMENT) await step("sizes over folds", async () => {
   say("  viewport: " + (await js("document.querySelector('meta[name=\"viewport\"]').content")));
   for (const p of ["closed-sideways", "closed-upright", "open-upright", "closed-upright", "open-sideways", "open-upright", "open-sideways", "closed-upright"]) {
     say("  " + (await pose(p))); await sleep(1500); const page = await js(PAGE); say(`    page ${JSON.stringify(page.inner)} menu ${page.menu}${judge(p, page, "sizes")}`);
   }
 });
+// EXPERIMENT: the page set up in other ways, one after the other, each in a newly started app.
+if (process.env.EXPERIMENT) {
+  const WAYS = {
+    "as it is": "",
+    "height by css": "#root{height:100%!important}",
+    "a bit taller": "html{min-height:calc(100% + 1px)}",
+    "fixed": "html,body{height:100px!important;overflow:hidden}#root{position:fixed;inset:0;height:auto!important}",
+  };
+  const NOW = "({ inner: [innerWidth, innerHeight], doc: [document.documentElement.clientHeight, document.documentElement.scrollHeight, document.body.scrollHeight], root: document.getElementById('root').getBoundingClientRect().height, y: scrollY, n: __sim.sizes.length })";
+  let fold = "close", turn = "portrait"; const sum = {};
+  const go = async (p) => { const [f, t] = POSES[p]; for (let i = 0; i < 3; i++) { if (f !== fold || i) await duo(f); if (t !== turn || i) await duo("rotate", t); fold = f; turn = t; const s = await state(); if ((s.activeScreen === "cover") === (f === "close") && s.orientation === t) return true; } return false; };
+  for (const round of [1, 2]) for (const name of process.env.EXPERIMENT.split(",")) await step(`${name}, round ${round}`, async () => {
+    await go("closed-upright"); await simctl("terminate", UDID, APP_ID); await sleep(800); await simctl("launch", UDID, APP_ID); await sleep(3000); await until("document.getElementById('root')?.children.length", 40000); await unlock();
+    say("  open " + (await until("document.body.innerText.includes('db-primary')", 30000)));
+    await js(`(() => { const s = document.createElement('style'); s.id = 'way'; s.textContent = ${JSON.stringify(WAYS[name])}; document.head.append(s); })()`); await sleep(500); say("  start " + JSON.stringify(await js(NOW)));
+    for (const p of ["closed-sideways", "open-sideways", "open-upright", "closed-upright", "open-upright", "open-sideways", "closed-sideways", "closed-upright"]) {
+      const ok = await go(p); await sleep(1200); const a = await js(NOW); await sleep(1800); const b = await js(NOW); const right = String(b.inner) === String(SIZE[p]);
+      say(`  ${p}${ok ? "" : " NOT REACHED"}: ${JSON.stringify(b)} ${right ? "right" : "WRONG, should be " + SIZE[p]}${b.n - a.n > 2 ? " FLIPPING, " + (b.n - a.n) + " sizes in 1.8 s" : ""}`);
+      if (ok) { const x = (sum[name] ??= [0, 0]); x[1]++; if (right) x[0]++; }
+      if (round === 1 && ["open-upright", "closed-upright"].includes(p)) await shot(`way-${name.replace(/ /g, "-")}-${p}`);
+    }
+    say("  sizes " + JSON.stringify((await js("__sim.sizes")).map?.((s) => [s.t, s.why, ...s.n]).slice(-60)));
+  });
+  say("## result"); for (const [name, [r, n]] of Object.entries(sum)) say(`  ${name}: ${r} of ${n} right`); process.exit(0);
+}
 const poses = PHONE === "duo" ? Object.keys(POSES) : ["as-is"];
 if (process.env.QUICK !== "1") for (const p of poses) await step("pages " + p, async () => {
   if (PHONE === "duo") say("  " + (await pose(p))); const page = await js(PAGE); say("  page: " + JSON.stringify(page) + judge(p, page, "pages"));

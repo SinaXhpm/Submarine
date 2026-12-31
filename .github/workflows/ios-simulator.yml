@@ -86,14 +86,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: duo
+          - name: ways-1
             phone: duo
             runtime: "27.2"
             type: iPhone Duo
-          - name: iphone
-            phone: phone
+            experiment: as it is,height by css
+          - name: ways-2
+            phone: duo
             runtime: "27.2"
-            type: iPhone 18 Pro
+            type: iPhone Duo
+            experiment: a bit taller,fixed
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -114,6 +116,7 @@ jobs:
           PHONE: ${{ matrix.phone }}
           RUNTIME: ${{ matrix.runtime }}
           TYPE: ${{ matrix.type }}
+          EXPERIMENT: ${{ matrix.experiment }}
         run: bash sim-test/try.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
