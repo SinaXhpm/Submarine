@@ -37,12 +37,13 @@ jobs:
           path: Submarine.app.tar
           key: sim-app-${{ hashFiles('src/**', 'public/**', 'index.html', 'package-lock.json', 'src-tauri/**', 'sim-test/page.js', 'sim-test/build.sh') }}
 
-      # As in apple.yml: the newest Xcode 27 that is not a beta.
+      # Tauri wants a simulator at least as new as the Xcode it builds with, and
+      # this machine's newest one is iOS 27.2 (apple.yml builds with 27.3).
       - name: Use Xcode 27
         if: steps.kept.outputs.cache-hit != 'true'
         shell: bash
         run: |
-          XC="$(ls -d /Applications/Xcode_27*.app | grep -vi beta | sort -V | tail -1)"
+          XC="$(ls -d /Applications/Xcode_27.2*.app | sort -V | head -1)"
           sudo xcode-select -s "$XC"; xcodebuild -version
           echo "XCODE_NAME=$(basename "$XC" .app)" >> "$GITHUB_ENV"
 

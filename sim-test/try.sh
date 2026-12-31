@@ -1,8 +1,8 @@
 # Boots the simulator, installs the app and runs the driver.
 set -euo pipefail
 mkdir -p out
-# duoctl is tried with Xcode 27.2; the app itself is built with the newest one.
-export DEVELOPER_DIR="$(ls -d /Applications/Xcode_27.2*.app | sort -V | tail -1)/Contents/Developer"; xcodebuild -version
+# The Xcode the app is built with too, and one duoctl is tried with.
+export DEVELOPER_DIR="$(ls -d /Applications/Xcode_27.2*.app | sort -V | head -1)/Contents/Developer"; xcodebuild -version
 tar -xf Submarine.app.tar
 if [ "$STRIP" = yes ]; then
   /usr/libexec/PlistBuddy -c 'Delete :UIApplicationSceneManifest' -c 'Delete :UIUserInterfaceStyle' Submarine.app/Info.plist
