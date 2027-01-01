@@ -12687,9 +12687,9 @@ fn secret_candidates(
     .collect()
 }
 
-/// A password the password method turned down on a server that also takes
-/// keyboard-interactive, for that to answer the server's password question with
-/// (see `authenticate_password_prompting`).
+/// A password for keyboard-interactive to answer the server's password question
+/// with: one that goes there first, or one the password method turned down on a
+/// server that takes both (see `authenticate_password_prompting`).
 struct KbiHandoff {
     password: zeroize::Zeroizing<String>,
     source: SecretSource,
@@ -12713,6 +12713,31 @@ struct KbiPassword<'a> {
     typed: bool,
     /// Typed with "Save password" ticked: saved once the login with it worked.
     save: bool,
+}
+
+/// What a keyboard-interactive login found out besides how it ended.
+#[derive(Default)]
+struct KbiReport {
+    /// The password, other than the saved one, that last answered the server's
+    /// password question and wasn't turned down: the caller keeps it for the
+    /// tab once the login worked.
+    typed_password: Option<zeroize::Zeroizing<String>>,
+    /// The server asked for the password.
+    password_asked: bool,
+    /// Went well, and the server wants the password by itself too (only with
+    /// `before_password_method`, see `run_keyboard_interactive`).
+    password_method_next: bool,
+}
+
+/// How the passwords in hand did through keyboard-interactive, tried before the
+/// password method (see `passwords_through_kbi`).
+enum KbiTurn {
+    /// That was the login.
+    Ended(Result<bool, russh::Error>),
+    /// The server names the method and doesn't use it.
+    NotInUse,
+    /// The password method goes next.
+    PasswordMethod,
 }
 
 /// Everything a connect-time secret prompt needs besides the SSH session: where
@@ -12750,6 +12775,12 @@ struct SecretPromptCtx<'a> {
     /// keyboard-interactive fallback included. Set too when the login was
     /// stopped part-way (`login_step`).
     session_unusable: std::sync::atomic::AtomicBool,
+    /// The methods the server takes now, as its last answer that was looked at
+    /// for them said. Asking again would cost one of the login's few tries.
+    offered: std::sync::Mutex<Option<russh::MethodSet>>,
+    /// Keyboard-interactive was the login already (`passwords_through_kbi`):
+    /// the caller's fallback isn't to ask all of it again.
+    kbi_done: std::sync::atomic::AtomicBool,
     /// Milliseconds of this login the server has had (`drive_login`).
     server_time: std::sync::atomic::AtomicU64,
     /// Why the login can't work, when that is known here (a key that can't be
@@ -13443,6 +13474,7 @@ async fn login_with_own_key<H: russh::client::Handler>(
         KeyLogin::In => return Ok(true),
         KeyLogin::Partial(next) if next.contains(&russh::MethodKind::Password) => {
             ctx.log("The server accepted the key and asks for a password too.", "info");
+            ctx.set_offered(next);
         }
         // A code, most often.
         KeyLogin::Partial(_) => return Ok(false),
@@ -13473,6 +13505,16 @@ impl SecretPromptCtx<'_> {
             &format!("session-log-{}", self.session_id),
             serde_json::json!({"msg": msg, "type": ty}),
         );
+    }
+
+    fn set_offered(&self, methods: russh::MethodSet) {
+        if let Ok(mut offered) = self.offered.lock() {
+            *offered = Some(methods);
+        }
+    }
+
+    fn offered(&self) -> Option<russh::MethodSet> {
+        self.offered.lock().ok().and_then(|offered| offered.clone())
     }
 
     /// Where a password typed now may be saved, and whether the tick starts
@@ -13628,6 +13670,57 @@ async fn resolve_login_user(
     }
 }
 
+/// The passwords in hand through keyboard-interactive, on a server that takes
+/// both that and the password method, before the latter has sent any of them
+/// (see `authenticate_password_prompting`, which this ends unless the password
+/// method is to go on). The user is asked for the rest: a code, or the password
+/// once all in hand were turned down.
+async fn passwords_through_kbi<H: russh::client::Handler>(
+    session: &mut russh::client::Handle<H>,
+    user: &str,
+    in_hand: &[KbiHandoff],
+    password_method: bool,
+    slot: SecretSlot,
+    ctx: &SecretPromptCtx<'_>,
+) -> KbiTurn {
+    let answers: Vec<KbiPassword<'_>> = in_hand.iter().map(KbiHandoff::answer).collect();
+    let mut report = KbiReport::default();
+    let result = run_keyboard_interactive(
+        session,
+        user,
+        ctx.app,
+        ctx.session_id,
+        ctx.nonce,
+        ctx.kbi_txs,
+        ctx.attempt,
+        &answers,
+        password_method,
+        ctx.save_offer().await,
+        ctx.allow_prompt,
+        &mut report,
+    )
+    .await;
+    let Some(result) = result else {
+        return if report.password_method_next { KbiTurn::PasswordMethod } else { KbiTurn::NotInUse };
+    };
+    ctx.kbi_done.store(true, std::sync::atomic::Ordering::Relaxed);
+    if let Ok(logged_in) = &result {
+        // As the password method does: one that isn't the saved one is kept
+        // for reconnects once it worked, and a kept one that didn't is dropped.
+        let keep = report.typed_password.or_else(|| {
+            // Logged in without being asked for it: kept, so that the user
+            // isn't asked for it on each reconnect.
+            in_hand.iter().find(|h| !report.password_asked && h.source != SecretSource::Given).map(|h| h.password.clone())
+        });
+        match keep {
+            Some(password) if *logged_in => cache_store_secret(ctx.cache, ctx.base, slot, password).await,
+            _ if in_hand.iter().any(|h| h.source == SecretSource::Cache) => cache_clear_secret(ctx.cache, ctx.base, slot).await,
+            _ => {}
+        }
+    }
+    KbiTurn::Ended(result)
+}
+
 /// Password authentication for a login whose password may not be saved (issue
 /// #30). Tries the passwords already in hand (`secret_candidates`), then — on a
 /// primary connection, while the server still offers password auth — asks the
@@ -13645,8 +13738,18 @@ async fn resolve_login_user(
 /// that asks for a one-time code after the password through PAM (Google
 /// Authenticator and the like) turns the password method down even for the
 /// right password: sshd gives the password to the code question too. It takes
-/// keyboard-interactive as well, which asks for the password and then the code
-/// (OpenSSH tries that method first, so it logs in there). So a password
+/// keyboard-interactive as well, which asks for the password and then the code.
+///
+/// There the password method mustn't go first (issue #27). sshd remembers that
+/// PAM turned a password down, and ends the connection right after the login
+/// that keyboard-interactive then completes: "PAM: pam_setcred()" in its log,
+/// "Connection lost" here (OpenSSH's bug 2475). A password turned down by
+/// keyboard-interactive leaves no such trace. So, where the user can be asked,
+/// a password goes through that method first if the server offers it
+/// (`passwords_through_kbi`), as with OpenSSH's own client. The password method
+/// follows if the server names the other without using it (Windows, or no PAM).
+///
+/// Where the password method does go first, a password
 /// turned down while the server offers keyboard-interactive isn't asked for
 /// again here. The other passwords in hand are tried first (a stale cached one
 /// mustn't hide the right saved one); then the first turned down goes into
@@ -13680,6 +13783,8 @@ async fn authenticate_password_prompting<H: russh::client::Handler>(
     let mut first_turned_down: Option<KbiHandoff> = None;
     // A password the server didn't look at, for wanting a key first.
     let mut again: Option<(zeroize::Zeroizing<String>, SecretSource)> = None;
+    // Keyboard-interactive gets the next password, before the password method.
+    let mut kbi_first = false;
 
     if nothing_in_hand && !keys_tried {
         keys_tried = true;
@@ -13702,6 +13807,7 @@ async fn authenticate_password_prompting<H: russh::client::Handler>(
             russh::client::AuthResult::Failure { remaining_methods, .. } => {
                 password_offered = remaining_methods.contains(&russh::MethodKind::Password);
                 publickey_offered = remaining_methods.contains(&russh::MethodKind::PublicKey);
+                ctx.set_offered(remaining_methods);
             }
         }
         if agent_ready && publickey_offered {
@@ -13711,6 +13817,7 @@ async fn authenticate_password_prompting<H: russh::client::Handler>(
                 // server wants next.
                 Some(agent_auth::AgentOutcome::PartialSuccess { remaining }) => {
                     password_offered = remaining.contains(&russh::MethodKind::Password);
+                    ctx.set_offered(remaining);
                 }
                 _ => {}
             }
@@ -13718,6 +13825,19 @@ async fn authenticate_password_prompting<H: russh::client::Handler>(
         if !ctx.allow_prompt {
             return Ok(false);
         }
+    }
+
+    if ctx.allow_prompt && handoff.is_some() {
+        if ctx.offered().is_none() {
+            match session.authenticate_none(user).await? {
+                russh::client::AuthResult::Success => return Ok(true),
+                russh::client::AuthResult::Failure { .. } if session.is_closed() => {
+                    return Err(russh::Error::Disconnect);
+                }
+                russh::client::AuthResult::Failure { remaining_methods, .. } => ctx.set_offered(remaining_methods),
+            }
+        }
+        kbi_first = ctx.offered().is_some_and(|m| m.contains(&russh::MethodKind::KeyboardInteractive));
     }
 
     loop {
@@ -13747,6 +13867,22 @@ async fn authenticate_password_prompting<H: russh::client::Handler>(
                 }
             }
         };
+        if std::mem::take(&mut kbi_first) {
+            let mut in_hand = vec![KbiHandoff { password, source, save: source == SecretSource::Prompt && save_typed }];
+            in_hand.extend(candidates.by_ref().map(|(password, source)| KbiHandoff { password, source, save: false }));
+            let password_method = ctx.offered().is_some_and(|m| m.contains(&russh::MethodKind::Password));
+            match passwords_through_kbi(session, user, &in_hand, password_method, slot, ctx).await {
+                KbiTurn::Ended(result) => return result,
+                // Nothing to hand a refused password over to either.
+                KbiTurn::NotInUse => {
+                    ctx.log("The server doesn't use keyboard-interactive: sending the password by itself.", "info");
+                    handoff = None;
+                }
+                KbiTurn::PasswordMethod => ctx.log("Sending the password by itself.", "info"),
+            }
+            candidates = in_hand.into_iter().map(|h| (h.password, h.source)).collect::<Vec<_>>().into_iter();
+            continue;
+        }
         match session.authenticate_password(user, password.as_str()).await? {
             russh::client::AuthResult::Success => {
                 // Typed, ticked "Save password", and it worked: saved now.
@@ -13804,6 +13940,8 @@ async fn authenticate_password_prompting<H: russh::client::Handler>(
                     match try_agent_keys(session, user, agent_auth::Offer::Rest, None, ctx).await?.into() {
                         KeyLogin::In => return Ok(true),
                         KeyLogin::Partial(next) if next.contains(&russh::MethodKind::Password) => {
+                            kbi_first = ctx.allow_prompt && handoff.is_some() && next.contains(&russh::MethodKind::KeyboardInteractive);
+                            ctx.set_offered(next);
                             again = Some((password, source));
                             continue;
                         }
@@ -13918,10 +14056,14 @@ async fn authenticate_key_prompting<H: russh::client::Handler>(
                     russh::client::AuthResult::Failure { remaining_methods, .. }
                         if remaining_methods.contains(&russh::MethodKind::PublicKey) =>
                     {
+                        ctx.set_offered(remaining_methods);
                         agent_keys_after(session, user, Some(&own_key), ctx).await
                     }
                     // Public keys aren't taken any more.
-                    russh::client::AuthResult::Failure { .. } => Ok(KeyLogin::Refused),
+                    russh::client::AuthResult::Failure { remaining_methods, .. } => {
+                        ctx.set_offered(remaining_methods);
+                        Ok(KeyLogin::Refused)
+                    }
                 };
             }
             Err(KeyDecodeError::NeedsPassphrase) => {
@@ -14686,7 +14828,7 @@ mod secret_prompt_tests {
     #[test]
     fn only_network_failures_are_retried() {
         use russh::Error::*;
-        for e in [ConnectionTimeout, KeepaliveTimeout, InactivityTimeout, HUP, Disconnect, SendError] {
+        for e in [ConnectionTimeout, KeepaliveTimeout, InactivityTimeout, HUP, Disconnect, SendError, RecvError] {
             assert!(classify_russh_error(&e).retries(), "{e:?}");
         }
         let refused = std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "connection refused");
@@ -14862,24 +15004,27 @@ async fn run_keyboard_interactive<H: russh::client::Handler>(
     // The connect attempt asking — its prompts are only shown while it's
     // current (see ssh_manager::ConnectAttempt).
     attempt: &ssh_manager::ConnectAttempt,
-    // The saved password, for a server that asks for it here rather than
-    // through the password method (#145), or the password that method turned
-    // down on a server that asks for a code after it (see KbiHandoff): it
-    // answers the server's password question once, and only that (see
+    // The passwords in hand, in the order they are tried: the saved one, for a
+    // server that asks for it here rather than through the password method
+    // (#145), or those of a login that asks for a code too (see KbiHandoff).
+    // Each answers the server's password question once, and only that (see
     // is_password_prompt).
-    saved_password: Option<KbiPassword<'_>>,
+    in_hand: &[KbiPassword<'_>],
+    // The server takes the password method, and that hasn't had its turn: it
+    // would send the password whatever the server's question says. So here any
+    // hidden question that isn't for a code counts as the one for the password,
+    // in whatever language. (russh sends nothing else until a question is
+    // answered, so there is no leaving one for the other method.)
+    before_password_method: bool,
     // The saved server this login is for: the server's password question
     // offers "Save password", and a ticked answer is saved there once the
     // login worked (see save_prompted_password).
     save_to: Option<SaveTarget>,
     // Whether the user may be asked: false for a connection the page has no
     // dialog for, such as a terminal's own login (#230), which answers the
-    // server's password question with `saved_password` and stops at anything
-    // else.
+    // server's password question with `in_hand` and stops at anything else.
     may_ask: bool,
-    // Set to the password the user typed for the server's password question,
-    // so that the caller can keep it for the tab once the login worked.
-    typed_password: &mut Option<Zeroizing<String>>,
+    report: &mut KbiReport,
 ) -> Option<Result<bool, russh::Error>> {
     use russh::client::KeyboardInteractiveAuthResponse;
     use tauri::Emitter;
@@ -14909,10 +15054,11 @@ async fn run_keyboard_interactive<H: russh::client::Handler>(
     // Guards against masking the primary error: only report a definitive
     // result once the server has actually asked us something.
     let mut asked_anything = false;
+    let mut in_hand = in_hand.iter().copied().filter(|p| !p.value.is_empty());
     // Not used yet; taken by its one answer.
-    let mut saved_password = saved_password.filter(|p| !p.value.is_empty());
-    let typed_in_hand = saved_password.is_some_and(|p| p.typed);
-    let mut answered_with_saved = false;
+    let mut next_password = in_hand.next();
+    // The one the server's last question was answered with.
+    let mut answered_with: Option<KbiPassword<'_>> = None;
     // Rounds the server asked nothing in: a server can go on with them for ever.
     let mut empty_rounds = 0u32;
     // The user's answer to the server's password question, ticked "Save password".
@@ -14937,21 +15083,31 @@ async fn run_keyboard_interactive<H: russh::client::Handler>(
                 }
                 return Some(Ok(true));
             }
+            // Right so far, and the server wants the password by itself too.
+            KeyboardInteractiveAuthResponse::Failure { partial_success: true, ref remaining_methods }
+                if before_password_method && remaining_methods.contains(&russh::MethodKind::Password) =>
+            {
+                report.password_method_next = true;
+                return None;
+            }
             KeyboardInteractiveAuthResponse::Failure { .. } => {
-                if answered_with_saved {
-                    if !may_ask {
-                        log(if typed_in_hand { "The password was rejected." } else { "The saved password was rejected." }, "error");
+                if let Some(answered) = answered_with.take() {
+                    // The password in hand was turned down (so it isn't
+                    // saved).
+                    to_save = None;
+                    report.typed_password = None;
+                    next_password = in_hand.next();
+                    let rejected = if answered.typed { "The password was rejected." } else { "The saved password was rejected." };
+                    if next_password.is_some() {
+                        log(&format!("{rejected} Trying the next one..."), "error");
+                    } else if may_ask {
+                        // Start over and ask the user, as without one.
+                        say_rejected = true;
+                        log(&format!("{rejected} {}", if answered.typed { "Asking for it again..." } else { "Asking for it..." }), "error");
+                    } else {
+                        log(rejected, "error");
                         return Some(Ok(false));
                     }
-                    // The password in hand was turned down (so it isn't
-                    // saved). Start over and ask the user, as without one.
-                    answered_with_saved = false;
-                    to_save = None;
-                    say_rejected = true;
-                    log(
-                        if typed_in_hand { "The password was rejected. Asking for it again..." } else { "The saved password was rejected. Asking for it..." },
-                        "error",
-                    );
                     resp = match session
                         .authenticate_keyboard_interactive_start(user.to_string(), None)
                         .await
@@ -14970,7 +15126,7 @@ async fn run_keyboard_interactive<H: russh::client::Handler>(
                         // A mistyped password: start over and ask again.
                         answered_password = false;
                         to_save = None;
-                        *typed_password = None;
+                        report.typed_password = None;
                         say_rejected = true;
                         log("The password was rejected. Asking for it again...", "error");
                         resp = match session
@@ -15016,9 +15172,12 @@ async fn run_keyboard_interactive<H: russh::client::Handler>(
                 // as the password method would have sent it. Only once, so a
                 // wrong one ends up with the user, and never a code or
                 // anything else.
-                let lone_password = prompts.len() == 1 && is_password_prompt(&prompts[0].prompt, prompts[0].echo);
+                let lone_password = prompts.len() == 1
+                    && (is_password_prompt(&prompts[0].prompt, prompts[0].echo)
+                        || (before_password_method && !prompts[0].echo && !asks_for_code(&prompts[0].prompt)));
                 if lone_password {
-                    if let Some(password) = saved_password.take() {
+                    report.password_asked = true;
+                    if let Some(password) = next_password.take() {
                         log(
                             if password.typed {
                                 "Answering the server's password prompt with the password typed before..."
@@ -15027,7 +15186,10 @@ async fn run_keyboard_interactive<H: russh::client::Handler>(
                             },
                             "info",
                         );
-                        answered_with_saved = true;
+                        answered_with = Some(password);
+                        if password.typed {
+                            report.typed_password = Some(zeroize::Zeroizing::new(password.value.to_string()));
+                        }
                         if password.save {
                             to_save = Some(zeroize::Zeroizing::new(password.value.to_string()));
                         }
@@ -15041,7 +15203,7 @@ async fn run_keyboard_interactive<H: russh::client::Handler>(
                         continue;
                     }
                 }
-                answered_with_saved = false;
+                answered_with = None;
                 asked_anything = true;
 
                 if !may_ask {
@@ -15125,7 +15287,7 @@ async fn run_keyboard_interactive<H: russh::client::Handler>(
                 answered_password = lone_password && !answers[0].is_empty();
                 if answered_password {
                     password_answers += 1;
-                    *typed_password = Some(Zeroizing::new(answers[0].clone()));
+                    report.typed_password = Some(Zeroizing::new(answers[0].clone()));
                 }
 
                 resp = match session
@@ -15148,20 +15310,32 @@ fn is_password_prompt(prompt: &str, echo: bool) -> bool {
     if echo {
         return false;
     }
-    let p = prompt.to_lowercase();
-    let words: Vec<&str> = p.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
-    const NOT_A_PASSWORD: [&str; 16] = [
-        "code", "codes", "token", "otp", "totp", "pin", "passcode", "verification", "verify", "2fa", "mfa", "factor",
-        "duo", "yubikey", "authenticator", "one",
-    ];
-    if words.iter().any(|w| NOT_A_PASSWORD.contains(w)) {
+    if names_a_code(prompt) {
         return false;
     }
+    let p = prompt.to_lowercase();
     const PASSWORD: [&str; 19] = [
         "password", "passwort", "contraseña", "mot de passe", "senha", "wachtwoord", "hasło", "lösenord", "passord",
         "adgangskode", "salasana", "heslo", "jelszó", "parola", "şifre", "пароль", "密码", "密碼", "パスワード",
     ];
     PASSWORD.iter().any(|w| p.contains(w))
+}
+
+/// Whether a question has a word that goes with a one-time code, a PIN or a
+/// token, so that no password is given to it.
+fn names_a_code(prompt: &str) -> bool {
+    const NOT_A_PASSWORD: [&str; 16] = [
+        "code", "codes", "token", "otp", "totp", "pin", "passcode", "verification", "verify", "2fa", "mfa", "factor",
+        "duo", "yubikey", "authenticator", "one",
+    ];
+    let p = prompt.to_lowercase();
+    p.split(|c: char| !c.is_alphanumeric()).any(|w| NOT_A_PASSWORD.contains(&w))
+}
+
+/// Whether a question is for a code, which only the user has. SSSD's "First
+/// Factor:" isn't: that's the account's password.
+fn asks_for_code(prompt: &str) -> bool {
+    names_a_code(prompt) && !prompt.to_lowercase().contains("first factor")
 }
 
 #[cfg(test)]
@@ -15182,6 +15356,9 @@ mod login_end_tests {
         assert_eq!(dropped, ConnectErrorKind::Transport);
         let why = ended_over_the_login(dropped, &said("Too many authentication failures")).unwrap();
         assert_eq!(why, "The server ended the login: Too many authentication failures");
+        // The same while the server asks its own questions.
+        let asking = classify_russh_error(&russh::Error::RecvError);
+        assert!(ended_over_the_login(asking, &said("Too many authentication failures")).is_some());
         // Another reason, none, or no drop at all: as before.
         assert_eq!(ended_over_the_login(dropped, &said("Server shutting down")), None);
         assert_eq!(ended_over_the_login(dropped, &ServerGoodbye::default()), None);
@@ -15194,7 +15371,7 @@ mod login_end_tests {
 
 #[cfg(test)]
 mod password_prompt_tests {
-    use super::is_password_prompt;
+    use super::{asks_for_code, is_password_prompt};
 
     #[test]
     fn the_servers_password_question_counts() {
@@ -15210,6 +15387,18 @@ mod password_prompt_tests {
         }
         assert!(!is_password_prompt("Password: ", true), "an echoed answer is never a password");
         assert!(!is_password_prompt("Username: ", false));
+    }
+
+    /// Before the password method has had its turn, a hidden question that
+    /// isn't for a code gets the password.
+    #[test]
+    fn a_question_for_a_code_is_told_from_the_others() {
+        for p in ["Verification code: ", "Password & verification code: ", "One-time password (OATH) for `user':", "Enter PASSCODE:", "Second Factor (optional): "] {
+            assert!(asks_for_code(p), "{p:?}");
+        }
+        for p in ["Password: ", "First Factor: ", "암호: ", "LDAP: "] {
+            assert!(!asks_for_code(p), "{p:?}");
+        }
     }
 }
 
@@ -16677,6 +16866,8 @@ async fn login_hop(
         save_to,
         agent: AgentSlot::new(ctx.use_agent, via_agent, identity_agent, identities),
         session_unusable: std::sync::atomic::AtomicBool::new(false),
+        offered: std::sync::Mutex::default(),
+        kbi_done: std::sync::atomic::AtomicBool::new(false),
         server_time: std::sync::atomic::AtomicU64::new(0),
         why: std::sync::Mutex::default(),
     };
@@ -16741,9 +16932,10 @@ async fn login_hop(
     if !matches!(auth_res, Ok(true))
         && !prompt_ctx.cancelled.load(std::sync::atomic::Ordering::Relaxed)
         && !prompt_ctx.session_unusable.load(std::sync::atomic::Ordering::Relaxed)
+        && !prompt_ctx.kbi_done.load(std::sync::atomic::Ordering::Relaxed)
     {
         let save_offer = prompt_ctx.save_offer().await;
-        let mut typed_password = None;
+        let mut report = KbiReport::default();
         let in_hand = handoff.as_ref().map(KbiHandoff::answer).or_else(|| {
             kbi_password.as_ref().map(|p| KbiPassword { value: p.as_str(), typed: false, save: false })
         });
@@ -16756,10 +16948,11 @@ async fn login_hop(
                 &jump_nonce,
                 ctx.kbi_txs,
                 ctx.attempt,
-                in_hand,
+                in_hand.as_slice(),
+                false,
                 save_offer,
                 ctx.allow_prompt,
-                &mut typed_password,
+                &mut report,
             ))
             .await
             .unwrap_or(Some(Err(russh::Error::ConnectionTimeout)))
@@ -16769,7 +16962,7 @@ async fn login_hop(
         // Kept for reconnects once it worked, as the password method keeps a
         // typed one: a code is still asked each time.
         if matches!(auth_res, Ok(true)) {
-            let keep = typed_password.or_else(|| handoff.take().filter(|h| h.source != SecretSource::Given).map(|h| h.password));
+            let keep = report.typed_password.or_else(|| handoff.take().filter(|h| h.source != SecretSource::Given).map(|h| h.password));
             if let Some(keep) = keep {
                 cache_store_secret(ctx.cache, &base_id, SecretSlot::JumpPassword, keep).await;
             }
@@ -17638,6 +17831,8 @@ async fn initiate_connection(
                     save_to: if server_id > 0 && key_data.is_none() && !agent_server { SaveTarget::for_server(&app, server_id) } else { None },
                     agent: AgentSlot::new(use_agent, via_agent, identity_agent.clone(), identities.clone()),
                     session_unusable: std::sync::atomic::AtomicBool::new(false),
+                    offered: std::sync::Mutex::default(),
+                    kbi_done: std::sync::atomic::AtomicBool::new(false),
                     server_time: std::sync::atomic::AtomicU64::new(0),
                     why: std::sync::Mutex::default(),
                 };
@@ -17736,8 +17931,9 @@ async fn initiate_connection(
                     && !matches!(auth_res, Ok(true))
                     && !prompt_ctx.cancelled.load(std::sync::atomic::Ordering::Relaxed)
                     && !prompt_ctx.session_unusable.load(std::sync::atomic::Ordering::Relaxed)
+                    && !prompt_ctx.kbi_done.load(std::sync::atomic::Ordering::Relaxed)
                 {
-                    let mut typed_password = None;
+                    let mut report = KbiReport::default();
                     let save_offer = prompt_ctx.save_offer().await;
                     // The password the password method turned down, else the
                     // saved one.
@@ -17753,10 +17949,11 @@ async fn initiate_connection(
                             &connect_nonce,
                             &kbi_txs_clone,
                             &attempt,
-                            in_hand,
+                            in_hand.as_slice(),
+                            false,
                             save_offer,
                             allow_kbi,
-                            &mut typed_password,
+                            &mut report,
                         ))
                         .await
                         .unwrap_or(Some(Err(russh::Error::ConnectionTimeout)))
@@ -17767,7 +17964,7 @@ async fn initiate_connection(
                     // for the password method: a terminal's own login uses it.
                     // So is one handed over that wasn't the saved one.
                     if matches!(auth_res, Ok(true)) {
-                        let keep = typed_password.or_else(|| handoff.take().filter(|h| h.source != SecretSource::Given).map(|h| h.password));
+                        let keep = report.typed_password.or_else(|| handoff.take().filter(|h| h.source != SecretSource::Given).map(|h| h.password));
                         if let Some(keep) = keep {
                             cache_store_secret(&prompted_secrets_clone, &base_id, SecretSlot::Password, keep).await;
                         }
@@ -26637,7 +26834,8 @@ fn classify_russh_error(e: &russh::Error) -> ConnectErrorKind {
         WrongServerSig => ConnectErrorKind::HostKey,
 
         // Transport-level: connection died mid-protocol.
-        IO(_) | HUP | Disconnect | SendError => ConnectErrorKind::Transport,
+        // `RecvError` is keyboard-interactive's word for it.
+        IO(_) | HUP | Disconnect | SendError | RecvError => ConnectErrorKind::Transport,
 
         // Explicit timeouts from russh.
         ConnectionTimeout | KeepaliveTimeout | InactivityTimeout | Elapsed(_) => ConnectErrorKind::Timeout,
