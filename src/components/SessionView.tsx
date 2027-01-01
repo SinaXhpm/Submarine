@@ -6,6 +6,7 @@ import { TerminalSquare, Folder, FolderUp, FolderSync, Network, AlertTriangle, C
 import TerminalView from "./TerminalView";
 import { ANIMATED_ATTEMPTS, AttemptDots, Elapsed, ReconnectBar, ReconnectIcon, StageSteps, connectStage } from "./ReconnectStatus";
 import { AuthPrompts } from "./AuthPrompts";
+import { CopyLogButton } from "./CopyLog";
 import SftpWorkspace, { type OpenedSides, type SftpView } from "./SftpWorkspace";
 import { readAutoReconnect, readSendKeepalives } from "../util/sessionKeep";
 import { readStartFolderHere } from "../util/startFolders";
@@ -530,6 +531,8 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
       ? [...prev.slice(prev.length - LOG_CAP + 1), stamped]
       : [...prev, stamped]);
   };
+  // Why the session went, among the lines of the login before it.
+  const logDrop = (reason: string) => pushLog({ msg: t("{heading} — {reason}", { heading: t("Session disconnected"), reason }), type: "error" });
   // The connect-time log box follows new lines — kept scrolled to the bottom —
   // while the user is at the bottom. Scrolling up to read pauses that until
   // they scroll back down; a new attempt (logs cleared) follows again. Without
@@ -1435,6 +1438,7 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
     const reason = t("Connection lost");
     setStatus('disconnected');
     setDisconnectReason(reason);
+    logDrop(reason);
     resetSecondaryStatus();
     addLog(t("SSH_DISCONNECTED [{where}]: {message}", { where: session.serverName, message: reason }), "error");
     if (readAutoReconnect(session.serverUuid)) scheduleReconnect(1);
@@ -2097,6 +2101,7 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
       const userInitiated = !!event.payload?.user_initiated;
       setStatus('disconnected');
       setDisconnectReason(reason);
+      logDrop(reason);
       resetSecondaryStatus();
       addLog(t("SSH_DISCONNECTED [{where}]: {message}", { where: session.serverName, message: reason }), "error");
       // User-initiated disconnect (right-click → Disconnect) should NOT
@@ -2398,6 +2403,13 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
     >
       <div className="max-w-2xl w-full mt-6 sm:mt-12">
         {authPrompts}
+        {/* It covers the log. */}
+        <div className="mt-3 flex justify-end">
+          <CopyLogButton
+            lines={logs}
+            className="h-8 px-3 flex items-center gap-1.5 rounded-lg bg-white/5 text-zinc-300 hover:bg-white/10 hover:text-white text-xs font-semibold transition-colors"
+          />
+        </div>
       </div>
     </div>
   );
@@ -2473,6 +2485,11 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
               </p>
             </div>
             <div className="shrink-0 flex items-center gap-2">
+              <CopyLogButton
+                lines={logs}
+                className="h-8 px-2.5 sm:px-3 flex items-center gap-1.5 rounded-lg bg-white/5 text-zinc-300 hover:bg-white/10 hover:text-white text-xs font-semibold transition-colors"
+                wordClass="hidden sm:inline"
+              />
               {retryWaiting && (
                 <button
                   onClick={cancelReconnect}
@@ -3092,6 +3109,11 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
                 </div>
                 {trying && <span className="hidden sm:flex"><AttemptDots attempt={reconnectAttempt} running={isAttempting} animate={animate} /></span>}
                 <div className="shrink-0 flex items-center gap-1.5 sm:gap-2">
+                  <CopyLogButton
+                    lines={logs}
+                    className={`${btn} bg-white/5 text-zinc-300 hover:bg-white/10 hover:text-white`}
+                    wordClass="hidden sm:inline"
+                  />
                   {isWaiting && (
                     <button onClick={cancelReconnect} aria-label={t("Cancel")} title={t("Stop reconnecting")} className={`${btn} bg-white/5 text-zinc-300 hover:bg-white/10 hover:text-white`}>
                       <CircleSlash size={13} className="sm:hidden" /><span className="hidden sm:inline">{t("Cancel")}</span>
