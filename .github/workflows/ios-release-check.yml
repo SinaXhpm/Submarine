@@ -64,6 +64,7 @@ jobs:
           xcrun simctl shutdown all # its app talks to the same test server
           rm -rf Submarine.app mod hostkey hostkey.pub
           NAME=duo PHONE=duo TYPE="iPhone Duo" bash sim-test/try.sh
+          for f in out/*.txt; do grep -q 'prompt true' "$f" || { echo "::error::$f: no prompt from the server"; exit 1; }; done
           ! grep -hE 'NEVER ANSWERED|STEP FAILED' out/*.txt
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()

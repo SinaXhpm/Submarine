@@ -137,7 +137,8 @@ if (process.env.QUICK !== "1") for (const p of poses) await step("pages " + p, a
 await step("terminal", async () => {
   if (PHONE === "duo") say("  " + (await pose("closed-upright")));
   say("  open " + (await click("[...document.querySelectorAll('h3')].find(h => h.textContent.includes('web-frontend'))")));
-  if (await until(button("Accept"), 15000)) say("  host key " + (await click(button("Accept"))));
+  // A click by script counts as a key there, and the box takes none in its first half second.
+  if (await until(button("Accept"), 15000)) { await sleep(900); say("  host key " + (await click(button("Accept")))); }
   say("  prompt " + (await until("document.querySelector('.xterm-rows')?.textContent.includes('deploy@web')", 30000)));
   await js("document.querySelector('.xterm') && (document.querySelector('.xterm').dataset.mark = 'same')"); await sleep(800);
   say("  " + JSON.stringify(await js(TERM))); await audit("terminal-first");
