@@ -38,7 +38,7 @@
 - **Native and cross-platform** — Windows, macOS (one app for Apple Silicon and Intel, also on the [Mac App Store](https://apps.apple.com/app/id6825098521?platform=mac)), Linux (`.deb` / `.rpm` / Arch / AppImage) and Android, plus iPhone and iPad from the [App Store](https://apps.apple.com/app/id6825098521), and the same encrypted vault on all of them
 - **Encrypted profiles** — Argon2id + AES-256-GCM on your device; open a profile with **Windows Hello** or an **Android fingerprint** if you turn that on
 - **Optional cloud sync** — records are encrypted before upload; use the hosted server, or [point Submarine at your own](#cloud-sync-optional)
-- **Import from anywhere** — Termius (straight from the app on your computer), PuTTY `.reg`, MobaXterm `.mxtsessions`, FileZilla, OpenSSH config and Submarine JSON exports
+- **Import from anywhere** — Termius (straight from the app on your computer), PuTTY `.reg`, MobaXterm `.mxtsessions`, FileZilla, WinSCP, MTPuTTY, OpenSSH config and Submarine JSON exports
 - **Honest about risk** — Telnet, plain FTP and plain VNC are labelled *not encrypted*, and the built-in RDP client is marked *experimental*
 
 ## Screenshots
@@ -168,7 +168,7 @@ Most SSH clients feel like they were built a decade ago and never updated. Subma
 - **Five server types**: SSH, FTP and FTPS, Telnet, VNC and RDP — one list, one vault
 - **Cards or a list**: each server shows its kind of connection, its login and port, and a dot when its tab is open
 - **Jump hosts and proxies** per server: another saved server as a jump host (reached through its own proxy, if it has one), or a SOCKS5 or HTTP proxy
-- **Import** from Termius, PuTTY `.reg`, MobaXterm `.mxtsessions`, an OpenSSH config, or a Submarine JSON export; **generate a key** right from the server form
+- **Import** from Termius, PuTTY `.reg`, MobaXterm `.mxtsessions`, WinSCP and MTPuTTY (with their saved passwords), an OpenSSH config, or a Submarine JSON export; **generate a key** right from the server form
 - **Import from Termius**: Termius has no export, so Submarine reads the hosts from the Termius app on your computer (Windows, macOS, Linux) with their logins, passwords, keys, groups (as folders), proxies and port forwards (saved stopped), plus the host keys Termius already trusts and your snippets (into the Library), using the key Termius keeps in your system's keychain; nothing is written anywhere but your encrypted vault. On a phone, or from the Mac App Store version, paste a CSV in Termius's import-template columns instead
 - **Quick connect** for a host you haven't saved yet — it is added to your root folder (with what you typed, password or key included), so remove it afterwards if you don't want it kept
 - **Autostart**: flag a server and it opens and connects when the app launches
