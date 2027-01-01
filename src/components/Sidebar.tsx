@@ -56,6 +56,11 @@ export const Sidebar = ({ activeTab, setActiveTab, isMobile, onLogout, profileNa
       // expands the aside downward into safe-area space, not upward into the
       // content area, so the terminal above doesn't lose vertical room.
       <aside
+        // Its own element, not the rail's below made over: that one animates its
+        // changes, and from the dock's full width down to 56 px it squeezed the
+        // terminal to two columns on the way (an iPhone Duo unfolded), where
+        // xterm cuts off the line being typed.
+        key="dock"
         style={{ paddingBottom: 'env(safe-area-inset-bottom)' }}
         className="w-full min-h-14 shrink-0 bg-background border-t border-white/5 flex items-center px-2 relative z-10 shadow-2xl brightness-95"
       >
@@ -111,7 +116,7 @@ export const Sidebar = ({ activeTab, setActiveTab, isMobile, onLogout, profileNa
   return (
     // Scrolls when the window is too short for every button (a window tiled
     // to half a small screen), so Lock and Settings never end up out of reach.
-    <aside className="w-14 h-full bg-background border-r border-white/5 flex flex-col items-center py-6 shrink-0 relative z-10 shadow-2xl brightness-95 transition-all overflow-y-auto no-scrollbar">
+    <aside key="rail" className="w-14 h-full bg-background border-r border-white/5 flex flex-col items-center py-6 shrink-0 relative z-10 shadow-2xl brightness-95 transition-all overflow-y-auto no-scrollbar">
       {/* Which profile you're in, and everything scoped to it — sits above the
           divider because it answers "where am I?", not "what am I looking at?". */}
       <div className="w-full px-2 pb-3 mb-3 border-b border-white/5 shrink-0">

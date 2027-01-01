@@ -33,7 +33,7 @@ import { rdpGatewayProblem } from "./util/rdpGateway";
 import { SHOW_RECENT_KEY, forgetAllRecent, readPinned, readRecent, readShowRecent, withPin, withRecent, writePinned, writeRecent, type RecentServer } from "./util/recentServers";
 import { setFolderLooksProfile } from "./util/commandFolderLooks";
 import { SHOW_THIS_PC_KEY, listLocalShells, localShellLabel, readShowThisPc, type LocalShell } from "./util/localShells";
-import { useIsNarrow } from "./hooks/useViewport";
+import { useIsNarrow, useTypingInShortPage } from "./hooks/useViewport";
 import { appLocked, closeAskedWhileLocked } from "./util/appLock";
 import { IS_IOS, IS_MOBILE } from "./util/platform";
 import { FONT_FAMILY_KEY, FONT_SIZE_KEY, FONT_SIZE_REQUEST, readFontFamily, readFontSize, requestedFontSize } from "./util/terminalFont";
@@ -579,6 +579,8 @@ function DesktopApp() {
   // that couldn't see a desktop window being shrunk by the user — the new
   // hook updates on every resize so layout swaps follow the actual width.
   const isMobile = useIsNarrow();
+  // The phone's dock steps aside while the keyboard leaves little height.
+  const dockAway = useTypingInShortPage() && isMobile;
 
   // The tab strip, when its tabs don't fit (#322): which ends have more tabs
   // past them. Tabs coming, going or changing width are followed as well as
@@ -2582,8 +2584,9 @@ function DesktopApp() {
       <span aria-hidden className="absolute inset-x-0 bottom-0 h-px bg-white/10 pointer-events-none" />
       {/* Logo + product name: hidden on phones to give the tab strip the
           whole row. Desktop keeps the original 75 px left padding for
-          macOS traffic lights, plus the icon and brand. */}
-      <div className="hidden sm:flex items-center gap-2 pr-4 pl-[75px] md:pl-2" data-tauri-drag-region>
+          macOS traffic lights, plus the icon and brand; a tablet or an open
+          iPhone Duo has no such lights to leave room for. */}
+      <div className={`hidden sm:flex items-center gap-2 pr-4 ${IS_MOBILE ? 'pl-2' : 'pl-[75px] md:pl-2'}`} data-tauri-drag-region>
         <img src={logoUrl} alt="" draggable={false} className="h-6 w-auto max-w-[24px] object-contain select-none" />
         <span className="text-[12px] font-bold text-white tracking-tight">Submarine</span>
         {appVersion && (
@@ -2945,7 +2948,7 @@ function DesktopApp() {
                 type="button"
                 data-tab-close=""
                 aria-label={t("Close session")}
-                className={`hidden sm:flex h-5 w-5 items-center justify-center rounded hover:bg-white/10 shrink-0 text-zinc-400 hover:text-red-400 transition-opacity ${active ? '' : 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100'}`}
+                className={`hidden sm:flex h-5 w-5 items-center justify-center rounded hover:bg-white/10 shrink-0 text-zinc-400 hover:text-red-400 transition-opacity ${active ? '' : 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:!opacity-100'}`}
                 onClick={(e) => {
                   e.stopPropagation();
                   void closeTab(s.id, true);
@@ -3434,7 +3437,7 @@ function DesktopApp() {
         // (terminal gains the ~50px the vertical rail used to eat).
         <Suspense fallback={null}>
         <div inert={overlayOpen ? "" : undefined} className={`flex-1 flex ${isMobile ? 'flex-col-reverse' : ''} overflow-hidden pt-10`}>
-          <Sidebar activeTab={activeView.startsWith('session-') ? 'nodes' : activeView} setActiveTab={setActiveView} isMobile={isMobile} onLogout={handleLogout} profileName={activeProfile} syncing={cloudSyncing} agentsOn={agentsState.enabled} agentsWaiting={agentsState.waiting} />
+          {!dockAway && <Sidebar activeTab={activeView.startsWith('session-') ? 'nodes' : activeView} setActiveTab={setActiveView} isMobile={isMobile} onLogout={handleLogout} profileName={activeProfile} syncing={cloudSyncing} agentsOn={agentsState.enabled} agentsWaiting={agentsState.waiting} />}
 
           <main className="flex-1 flex flex-col min-w-0 min-h-0 bg-transparent relative">
             {activeView === "nodes" && (
@@ -3582,8 +3585,8 @@ function DesktopApp() {
                         credentials.map(c => (
                           <div key={c.id} className="bg-shade-16161a border border-white/5 rounded-xl p-3 group relative hover:border-primary/30 transition-all">
                             <div className="flex justify-between items-start mb-1">
-                              <h4 className="text-[14px] font-bold text-zinc-100 truncate pr-8">{c.name}</h4>
-                              <div className="flex items-center gap-2 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:group-has-[:focus-visible]:opacity-100 transition-opacity absolute right-3 top-3">
+                              <h4 className="text-[14px] font-bold text-zinc-100 truncate pr-10">{c.name}</h4>
+                              <div className="flex items-center gap-2 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:group-has-[:focus-visible]:opacity-100 [@media(hover:none)]:!opacity-100 transition-opacity absolute right-3 top-3">
                                 <button aria-label={t("Edit {name}", { name: c.name })} onClick={async () => {
                                   // Credentials list now ships `has_password` instead of plaintext;
                                   // pull the secret on demand for the edit sheet.
@@ -3631,8 +3634,8 @@ function DesktopApp() {
                         sshKeys.map((k: any) => (
                           <div key={k.id} className="bg-shade-16161a border border-white/5 rounded-xl p-3 group relative hover:border-primary/30 transition-all">
                             <div className="flex justify-between items-start mb-1">
-                              <h4 className="text-[14px] font-bold text-zinc-100 truncate pr-8">{k.name}</h4>
-                              <div className="flex items-center gap-2 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:group-has-[:focus-visible]:opacity-100 transition-opacity absolute right-3 top-3">
+                              <h4 className="text-[14px] font-bold text-zinc-100 truncate pr-10">{k.name}</h4>
+                              <div className="flex items-center gap-2 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:group-has-[:focus-visible]:opacity-100 [@media(hover:none)]:!opacity-100 transition-opacity absolute right-3 top-3">
                                 <button aria-label={t("Edit {name}", { name: k.name })} onClick={async () => {
                                   // Same pattern as credentials — pull the private key + passphrase
                                   // on demand instead of leaking them in the list response.
@@ -4195,21 +4198,21 @@ function DesktopApp() {
                           {t("Reusable snippets and freeform notes — encrypted with your profile key.")}
                         </p>
                       </div>
-                      <div className="flex gap-2 items-center">
-                        <div className="relative">
+                      <div className="flex gap-2 items-center sm:shrink-0">
+                        <div className="relative min-w-0">
                           <Search size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-zinc-500 pointer-events-none" />
                           <input
                             type="text"
                             value={libraryQuery}
                             onChange={(e) => setLibraryQuery(e.target.value)}
                             placeholder={t("Search title or content…")}
-                            className="h-9 pl-7 pr-3 w-44 sm:w-56 bg-black/40 border border-white/10 rounded-xl text-[12px] text-zinc-200 placeholder:text-zinc-600 outline-none focus:border-primary/40"
+                            className="h-9 pl-7 pr-3 w-44 sm:w-56 max-w-full bg-black/40 border border-white/10 rounded-xl text-[12px] text-zinc-200 placeholder:text-zinc-600 outline-none focus:border-primary/40"
                           />
                         </div>
                         <button
                           onClick={openAdd}
                           title={addLabel}
-                          className="h-9 px-3 sm:px-4 bg-primary text-black text-[12px] sm:text-[13px] font-bold rounded-xl shadow-lg shadow-primary/20 flex items-center gap-1.5 transition-all hover:brightness-110 self-start sm:self-auto"
+                          className="shrink-0 whitespace-nowrap h-9 px-3 sm:px-4 bg-primary text-black text-[12px] sm:text-[13px] font-bold rounded-xl shadow-lg shadow-primary/20 flex items-center gap-1.5 transition-all hover:brightness-110 self-start sm:self-auto"
                         >
                           <Plus size={14} /> {addLabel}
                         </button>
@@ -4297,7 +4300,7 @@ function DesktopApp() {
                           <div key={n.id} className="bg-shade-16161a border border-white/5 rounded-2xl p-4 flex flex-col group relative overflow-hidden shadow-inner h-[170px]">
                             <div className="flex justify-between items-start mb-2 gap-2">
                               <h3 className="text-[15px] font-bold text-primary tracking-tight truncate flex-1">{n.title || t("Untitled")}</h3>
-                              <div className="flex items-center gap-2 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:group-has-[:focus-visible]:opacity-100 transition-opacity shrink-0">
+                              <div className="flex items-center gap-2 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:group-has-[:focus-visible]:opacity-100 [@media(hover:none)]:!opacity-100 transition-opacity shrink-0">
                                 <button aria-label={t("Edit {name}", { name: n.title || t("Untitled") })} onClick={() => { setEditNoteData({ id: n.id, title: n.title || "", body: n.body || "" }); setIsNotePanelOpen(true); }} className="text-zinc-500 hover:text-white transition-colors"><Edit2 size={14} /></button>
                                 <button aria-label={t("Delete {name}", { name: n.title || t("Untitled") })} onClick={async () => {
                                   const ok = await confirm({ title: t("Delete note?"), message: t("“{name}” will be removed.", { name: n.title || t("Untitled") }), destructive: true });

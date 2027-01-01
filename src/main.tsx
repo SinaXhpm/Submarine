@@ -106,10 +106,23 @@ if (IS_IOS) {
 //   - window.resize           → window resize (desktop)
 //   - window.orientationchange → device rotation (kb usually re-computes)
 const root = document.getElementById("root") as HTMLElement;
+// Never taller than the page's area on iOS. After a fold of an iPhone Duo, or a
+// turn, visualViewport first tells a height without the home bar's space (466 px
+// of 432). WKWebView takes the height of what is on the page for its own, so with
+// #root made that tall the wrong height stayed, the dock under the home bar, or
+// the two went back and forth several times a second.
+if (IS_IOS) root.style.maxHeight = "100%";
 function syncVvHeight() {
   const vv = window.visualViewport;
   const h = vv ? vv.height : window.innerHeight;
   root.style.height = `${h}px`;
+  // iOS leaves the page its height when the keyboard opens and scrolls it to
+  // bring the cursor up instead. #root has just been made shorter, so the prompt
+  // is above the keyboard already: the scroll would only push the session's bar
+  // off the top and leave a gap over the keyboard. Only for the terminal: a
+  // field in a panel over the page (position: fixed) needs iOS's scroll. Not
+  // while the page is zoomed in, where the scroll is the user's own.
+  if (IS_IOS && vv && vv.scale < 1.01 && vv.pageTop > 0 && document.activeElement?.closest(".xterm")) window.scrollTo(0, 0);
 }
 syncVvHeight();
 if (window.visualViewport) {
@@ -118,6 +131,21 @@ if (window.visualViewport) {
 }
 window.addEventListener("resize", syncVvHeight);
 window.addEventListener("orientationchange", syncVvHeight);
+
+// ── iOS: the page's last width after a fold ─────────────────────────────────
+// While an iPhone Duo unfolds, window's "resize" can tell a width on the way
+// (585 px of 669), and the last one comes with visualViewport's event alone. The
+// layout then stayed the narrow one, with the dock at the bottom. So the window
+// is told again, for everything that listens to it. Not while the page is
+// zoomed in, which changes what is seen of the page and not its width.
+if (IS_IOS && window.visualViewport) {
+  const vv = window.visualViewport;
+  let told = window.innerWidth;
+  window.addEventListener("resize", () => { told = window.innerWidth; });
+  vv.addEventListener("resize", () => {
+    if (vv.scale < 1.01 && window.innerWidth !== told) window.dispatchEvent(new Event("resize"));
+  });
+}
 
 // A window a tab moved into (util/detach) shows that tab alone. Its page is a
 // chunk of its own, so the main window starts without it. It has its own

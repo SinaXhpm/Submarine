@@ -21,7 +21,7 @@ import { ai, errText, AI_LEVEL_EVENT, type AiLevelDetail } from "../util/aiApi";
 import { clearTerminal, writeToTerminal } from "../util/pasteText";
 import { readTerminal } from "../util/terminalRead";
 import { RenameInput } from "../ui/renameInput";
-import { useIsCompact } from "../hooks/useViewport";
+import { useIsCompact, useTerminalInVeryShortPage } from "../hooks/useViewport";
 import { fontFamilyCss, readFontFamily, readFontSize } from "../util/terminalFont";
 import { writeTerminal } from "../util/terminalWrite";
 import { readShellSyncPairs, useShellSyncServer, type ShellSyncPair } from "../util/shellSync";
@@ -1260,6 +1260,9 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
   // We collapse to a stacked single-pane view: when a tool is open, the
   // tool takes full width and the terminal is hidden behind a back-chip.
   const isCompact = useIsCompact();
+  // The tabs and tools step aside while a phone's keyboard leaves the terminal a
+  // few lines. Hidden, not taken away: they come back as they were.
+  const tabsAway = useTerminalInVeryShortPage();
   // Width of the right-side tool pane in pixels. The divider drag updates this
   // and we sync it to localStorage so subsequent sessions remember the split.
   // First-time default is a quarter of the current window width — looks right
@@ -2641,7 +2644,7 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
           full chrome and 2-3 sessions side-by-side would fight for
           vertical space with duplicate toolbars. */}
       {!chromeless && (
-      <div inert={shellSyncOpen ? "" : undefined} className="h-12 border-b border-white/5 bg-shade-141417 flex items-center px-2 sm:px-4 shrink-0 justify-between gap-1">
+      <div inert={shellSyncOpen ? "" : undefined} className={`h-12 border-b border-white/5 bg-shade-141417 ${tabsAway ? 'hidden' : 'flex'} items-center px-2 sm:px-4 shrink-0 justify-between gap-1`}>
         <div
           ref={termStripRef}
           className="flex items-center gap-1 overflow-x-auto no-scrollbar flex-1 mr-1 sm:mr-4 mask-fade-right"
@@ -2722,7 +2725,7 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
                 }}
                 data-term-close=""
                 aria-label={t("Close terminal")}
-                className="absolute right-0 sm:right-1 top-1/2 -translate-y-1/2 w-8 h-10 sm:w-5 sm:h-5 flex items-center justify-center rounded opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:focus-visible:opacity-100 hover:bg-white/5 hover:text-red-400 text-zinc-500 transition-all"
+                className="absolute right-0 sm:right-1 top-1/2 -translate-y-1/2 w-8 h-10 sm:w-5 sm:h-5 flex items-center justify-center rounded opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:focus-visible:opacity-100 [@media(hover:none)]:!opacity-100 hover:bg-white/5 hover:text-red-400 text-zinc-500 transition-all"
               >
                 <X size={12} />
               </button>
@@ -3309,7 +3312,7 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
                       requestTerminalFocus();
                     }}
                     title={t("Remove this pane from the split (keeps the terminal)")}
-                    className="absolute top-1 right-1 z-30 h-5 w-5 rounded flex items-center justify-center bg-black/40 border border-white/10 text-zinc-400 hover:text-white hover:bg-black/60 opacity-0 hover:opacity-100 group-hover/pane:opacity-100 focus-visible:opacity-100 transition-opacity"
+                    className="absolute top-1 right-1 z-30 h-5 w-5 rounded flex items-center justify-center bg-black/40 border border-white/10 text-zinc-400 hover:text-white hover:bg-black/60 opacity-0 hover:opacity-100 group-hover/pane:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:!opacity-100 transition-opacity"
                   >
                     <X size={11} />
                   </button>

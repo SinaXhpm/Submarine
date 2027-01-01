@@ -17,6 +17,7 @@ import { RowMenu, type MenuPlace } from "../ui/rowMenu";
 import { RECENT_MAX } from "../util/recentServers";
 import { nodeIcon } from "../util/nodeIcons";
 import { LookPopover } from "./LookPicker";
+import { useIsTooNarrowForTable } from "../hooks/useViewport";
 
 // The servers as a grid of cards or as a list, kept on this device.
 const VIEW_KEY = "submarine-servers-view";
@@ -35,6 +36,10 @@ export const NodeGrid = ({ servers, folders, credentials, serverTabs, recentServ
     try { localStorage.setItem(VIEW_KEY, next); } catch { /* kept for this visit only */ }
   };
   const listView = view === "list";
+  // The list as a table with columns; where they don't fit, its rows are the
+  // phone's, the name over the address.
+  const tooNarrow = useIsTooNarrowForTable();
+  const table = listView && !tooNarrow;
   const viewRef = useRef(view);
   viewRef.current = view;
   // "/" goes to the search, from anywhere on the page but a field, a dialog,
@@ -673,7 +678,7 @@ export const NodeGrid = ({ servers, folders, credentials, serverTabs, recentServ
           data-sid={s.id}
           aria-hidden
           className={listView
-            ? `${isMobile ? 'h-14' : 'h-11'} rounded-lg border-2 border-dashed border-primary/40 bg-primary/[0.05]`
+            ? `${table ? 'h-11' : 'h-14'} rounded-lg border-2 border-dashed border-primary/40 bg-primary/[0.05]`
             : 'h-16 rounded-xl border-2 border-dashed border-primary/40 bg-primary/[0.05]'}
         />
       );
@@ -700,7 +705,7 @@ export const NodeGrid = ({ servers, folders, credentials, serverTabs, recentServ
     // A button so the keyboard can open it too: its click bubbles to the
     // card's own handler.
     const name = (
-      <h3 className={`min-w-0 text-zinc-100 truncate tracking-tight leading-tight ${listView && !isMobile ? 'text-[12.5px] font-semibold' : 'text-[13px] font-bold'}`}>
+      <h3 className={`min-w-0 text-zinc-100 truncate tracking-tight leading-tight ${table ? 'text-[12.5px] font-semibold' : 'text-[13px] font-bold'}`}>
         <button type="button" className="max-w-full truncate text-left rounded outline-none focus-visible:ring-2 focus-visible:ring-primary/60">{s.name}</button>
       </h3>
     );
@@ -792,7 +797,7 @@ export const NodeGrid = ({ servers, folders, credentials, serverTabs, recentServ
     );
 
     // The list on a wide screen: one row, a column each.
-    if (listView && !isMobile) {
+    if (table) {
       return (
         <div
           key={`server-${s.id}`}
@@ -850,7 +855,7 @@ export const NodeGrid = ({ servers, folders, credentials, serverTabs, recentServ
             <span className="text-[10.5px] text-zinc-300 font-mono truncate">{address(s)}</span>
           </div>
         </div>
-        <div className={`flex items-center gap-0.5 shrink-0 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:group-has-[:focus-visible]:opacity-100 [@media(hover:none)]:!opacity-100 sm:absolute sm:right-1.5 sm:top-1/2 sm:-translate-y-1/2 sm:pl-8 sm:bg-gradient-to-l sm:from-shade-121216 sm:via-shade-121216 sm:to-transparent transition-all duration-200 ${aiMenuOpen ? '!opacity-100' : ''}`}>
+        <div className={`flex items-center gap-0.5 shrink-0 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:group-has-[:focus-visible]:opacity-100 [@media(hover:none)]:!opacity-100 sm:absolute sm:right-1.5 sm:top-1/2 sm:-translate-y-1/2 sm:pl-8 sm:bg-gradient-to-l sm:from-shade-121216 sm:via-shade-121216 sm:to-transparent [@media(hover:none)]:!static [@media(hover:none)]:!translate-y-0 [@media(hover:none)]:!pl-0 [@media(hover:none)]:!bg-none transition-all duration-200 ${aiMenuOpen ? '!opacity-100' : ''}`}>
           {buttons}
         </div>
       </div>
@@ -889,7 +894,7 @@ export const NodeGrid = ({ servers, folders, credentials, serverTabs, recentServ
       folderCount > 0 ? tn(folderCount, "{count} folder", "{count} folders") : null,
       tn(serverCount, "{count} server", "{count} servers"),
     ].filter(Boolean).join(' · ');
-    const wideRow = listView && !isMobile;
+    const wideRow = table;
 
     // Drag handle: drop the folder into another one, or up the path.
     const grip = canMoveFolders && !isRenaming && (
@@ -1049,6 +1054,12 @@ export const NodeGrid = ({ servers, folders, credentials, serverTabs, recentServ
       </div>
     );
   };
+
+  // A touch screen shows each card's buttons all the time, beside its name (it
+  // has no hover to bring them out over it), so two cards side by side need
+  // more room there: an iPhone Duo held upright and open has one column, on its
+  // side two.
+  const cardColumns = isMobile ? 'grid-cols-1' : 'grid-cols-2 [@media(hover:none)_and_(max-width:767px)]:grid-cols-1 lg:grid-cols-3 xl:grid-cols-4';
 
   // The folder being made with "Add folder": a card or a row to name it.
   // Plain JSX, not a nested component, so typing keeps focus.
@@ -1364,7 +1375,7 @@ export const NodeGrid = ({ servers, folders, credentials, serverTabs, recentServ
           </div>
         ) : listView ? (
           <div className="rounded-xl border border-white/5 bg-shade-121216 overflow-hidden">
-            {!isMobile && (
+            {table && (
               <div className={`${LIST_COLS} h-8 pl-7 pr-2 border-b border-white/5 bg-white/[0.02] text-[11px] font-semibold text-zinc-500`}>
                 <span>{t("Name")}</span>
                 <span>{t("Address")}</span>
@@ -1383,7 +1394,7 @@ export const NodeGrid = ({ servers, folders, credentials, serverTabs, recentServ
             </div>
           </div>
         ) : (
-          <div ref={gridRef} className={`grid ${isMobile ? 'grid-cols-1' : 'grid-cols-2 lg:grid-cols-3 xl:grid-cols-4'} gap-3`}>
+          <div ref={gridRef} className={`grid ${cardColumns} gap-3`}>
             {newFolderDraft}
             {/* The folders inside the open one (or the top level); none while searching. */}
             {displayedFolders.map((f: any) => renderFolder(f))}
