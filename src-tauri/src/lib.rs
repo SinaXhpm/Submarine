@@ -29,6 +29,7 @@ mod vnc_client;
 mod screen_flow;
 mod screen_link;
 mod detach;
+mod open_request;
 mod monitor;
 mod cloud;
 mod cloud_config;
@@ -30806,6 +30807,13 @@ pub fn run() {
     if gateway::bridge::wanted() {
         gateway::bridge::main();
     }
+    // `submarine --connect "my server"`: a copy that runs already opens the
+    // server, and this one ends here. Else this one starts, and opens it once
+    // a profile is open.
+    #[cfg(desktop)]
+    if open_request::handed_over() {
+        return;
+    }
     // Tauri 2 on Linux embeds webkit2gtk-4.1. Two failure modes have to be
     // headed off before the WebKit child process spawns, because once it's
     // up the env it inherited is the only one it sees:
@@ -30954,6 +30962,9 @@ pub fn run() {
             // The agent gateway: off unless this device's settings say on.
             #[cfg(desktop)]
             gateway::hub::setup(app.handle());
+            // Servers to open, from copies started with `--connect`.
+            #[cfg(desktop)]
+            open_request::listen(app.handle());
             // .rdp files an earlier run left behind (issue #3).
             std::thread::spawn(rdp::clear_old_files);
             // The keep-alive service, while a connection is open.
@@ -31032,6 +31043,7 @@ pub fn run() {
             detach::detach_open, detach::detach_take, detach::detach_give, detach::detach_return, detach::detach_take_back,
             detach::detach_backs, detach::detach_focus, detach::detach_close, detach::detach_pointer_over,
             detach::terminal_hold, detach::terminal_release,
+            open_request::take_open_requests,
             start_tunnel, stop_tunnel, list_tunnels, restart_session_tunnels, persist_session_tunnels,
             list_tunnel_rules, remove_tunnel_rule, rename_tunnel_rule,
             open_terminal, session_log_default_folder, local_shell, write_terminal_data, type_saved_password, terminal_drawn, resize_terminal, close_terminal,

@@ -82,6 +82,21 @@ pub fn endpoint() -> Result<String, String> {
     imp::named(&id)
 }
 
+/// Where the running app hears of a server to open from a copy of it that was
+/// started with the server's name (open_request.rs). Beside the agents'
+/// endpoint, under a name of its own: that one is only there while agent
+/// access is on, and what is said here means nothing there.
+pub fn open_endpoint() -> Result<String, String> {
+    let id = id_for(&format!("{}\nopen", imp::user()?), &launcher()?);
+    imp::named(&id)
+}
+
+/// An endpoint that is one test's own.
+#[cfg(test)]
+pub fn test_endpoint(tag: &str) -> String {
+    imp::named(&id_for(&format!("test {tag}"), Path::new(&std::process::id().to_string()))).unwrap()
+}
+
 /// The app's id when this copy runs under Flatpak. Each start is a sandbox
 /// of its own there, and the program file is only inside them: an agent
 /// starts `flatpak run <id> mcp`, and the socket is in a folder that every
@@ -612,6 +627,9 @@ mod tests {
         assert_eq!(a, id_for("S-1-5-21-1", Path::new("C:/Apps/Submarine/submarine.exe")));
         assert_ne!(a, id_for("S-1-5-21-2", Path::new("C:/Apps/Submarine/submarine.exe")));
         assert_ne!(a, id_for("S-1-5-21-1", Path::new("D:/portable/submarine.exe")));
+        // The endpoint for servers to open isn't the agents'.
+        assert_ne!(open_endpoint().unwrap(), endpoint().unwrap());
+        assert_eq!(open_endpoint().unwrap(), open_endpoint().unwrap());
         // The user and the path can't be shifted into each other.
         assert_ne!(id_for("ab", Path::new("c")), id_for("a", Path::new("bc")));
         if cfg!(windows) {
