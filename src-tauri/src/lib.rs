@@ -7089,7 +7089,8 @@ mod sync_engine_tests {
         };
         assert!(!but(&|r| r.uuid = "00ab".into()));
         assert!(!but(&|r| r.entity_type = "notes".into()));
-        assert!(!but(&|r| r.updated_at = format!("{}{}", &ahead(0)[..21], &r.updated_at[21..])));
+        // (Not the moment it is now: the deletion may have been in the same one.)
+        assert!(!but(&|r| r.updated_at = format!("{}{}", &ahead(60_000)[..21], &r.updated_at[21..])));
         assert!(!but(&|r| r.updated_at = noted.clone()));
         assert!(!but(&|r| r.updated_at = vouched_stamp(&KEY, VOUCHED_ROW, "servers", &uuid, &noted).unwrap()));
         assert!(!deletion_is_vouched(&[8u8; 32], del));

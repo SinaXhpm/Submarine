@@ -2491,6 +2491,10 @@ mod over_ssh {
     /// says why at once, rather than waiting out a timeout.
     #[tokio::test]
     async fn a_full_disk_is_reported_at_once() {
+        if !std::path::Path::new("/dev/full").exists() {
+            eprintln!("a_full_disk_is_reported_at_once: SKIPPED, no /dev/full");
+            return;
+        }
         each_mode(|l, mode| async move {
             let t = Instant::now();
             let e = put(&l.sftp, "/dev/full", &bytes(4 * 1024 * 1024, 6)).await.err().expect("an error");

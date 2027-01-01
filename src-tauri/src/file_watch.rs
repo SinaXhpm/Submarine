@@ -146,36 +146,81 @@ thread_local! {
     static NOTED: RefCell<Option<Notes>> = const { RefCell::new(None) };
 }
 
+/// The folders watched whose path has a link in it, as the system reports them
+/// and as they were asked for. macOS names what changed by the path without
+/// links (`/private/tmp/site` for `/tmp/site`): nobody knew it by that name, and
+/// a mirror of such a folder sent nothing after its first sync.
+#[derive(Clone, Default)]
+struct Asked(Arc<Mutex<Vec<(PathBuf, PathBuf)>>>);
+
+impl Asked {
+    fn folders(&self) -> MutexGuard<'_, Vec<(PathBuf, PathBuf)>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn add(&self, real: PathBuf, asked: &Path) {
+        if real != asked {
+            self.folders().push((real, asked.to_path_buf()));
+        }
+    }
+
+    fn remove(&self, asked: &Path) {
+        self.folders().retain(|(_, a)| a != asked);
+    }
+
+    /// `path` by the name its folder was asked for with.
+    fn rename(&self, path: &mut PathBuf) {
+        for (real, asked) in self.folders().iter() {
+            if let Ok(rest) = path.strip_prefix(real) {
+                *path = if rest.as_os_str().is_empty() { asked.clone() } else { asked.join(rest) };
+                return;
+            }
+        }
+    }
+}
+
 /// The system's own watcher, without what changes nothing.
-pub struct ChangeWatcher(RecommendedWatcher);
+pub struct ChangeWatcher {
+    watcher: RecommendedWatcher,
+    asked: Asked,
+}
 
 impl Watcher for ChangeWatcher {
     fn new<F: EventHandler>(mut handler: F, config: Config) -> notify::Result<Self> {
         let notes = NOTED.with_borrow(Clone::clone);
-        let changes = move |event: notify::Result<Event>| {
-            if let Ok(event) = &event {
+        let asked = Asked::default();
+        let named = asked.clone();
+        let changes = move |mut event: notify::Result<Event>| {
+            if let Ok(event) = &mut event {
                 if only_looked_at(&event.kind) {
                     return;
                 }
+                event.paths.iter_mut().for_each(|path| named.rename(path));
                 if let Some(notes) = &notes {
                     event.paths.iter().for_each(|path| notes.changed(path, arrived(&event.kind)));
                 }
             }
             handler.handle_event(event);
         };
-        RecommendedWatcher::new(changes, config).map(ChangeWatcher)
+        RecommendedWatcher::new(changes, config).map(|watcher| ChangeWatcher { watcher, asked })
     }
 
     fn watch(&mut self, path: &Path, mode: RecursiveMode) -> notify::Result<()> {
-        self.0.watch(path, mode)
+        if cfg!(target_os = "macos") {
+            if let Ok(real) = path.canonicalize() {
+                self.asked.add(real, path);
+            }
+        }
+        self.watcher.watch(path, mode)
     }
 
     fn unwatch(&mut self, path: &Path) -> notify::Result<()> {
-        self.0.unwatch(path)
+        self.asked.remove(path);
+        self.watcher.unwatch(path)
     }
 
     fn configure(&mut self, option: Config) -> notify::Result<bool> {
-        self.0.configure(option)
+        self.watcher.configure(option)
     }
 
     fn kind() -> WatcherKind {
@@ -236,6 +281,28 @@ mod tests {
     /// Their names.
     fn changed(rx: &Receiver<notify::Result<Vec<PathBuf>>>) -> BTreeSet<String> {
         told(rx).iter().filter_map(|path| Some(path.file_name()?.to_string_lossy().into_owned())).collect()
+    }
+
+    // macOS reports the path without links. The other tests here show it there:
+    // its temporary folder is behind one.
+    #[test]
+    fn a_change_has_the_name_its_folder_was_asked_for_with() {
+        let asked = Asked::default();
+        asked.add("/private/tmp/site".into(), Path::new("/tmp/site"));
+        asked.add("/srv/www".into(), Path::new("/srv/www"));
+        let named = |path: &str| {
+            let mut path = PathBuf::from(path);
+            asked.rename(&mut path);
+            path
+        };
+        assert_eq!(named("/private/tmp/site/css/a.css"), Path::new("/tmp/site/css/a.css"));
+        // The folder itself, with nothing put after it.
+        assert_eq!(named("/private/tmp/site").as_os_str(), "/tmp/site");
+        for other in ["/private/tmp/site2/a", "/srv/www/a", "/tmp/site/a"] {
+            assert_eq!(named(other), Path::new(other));
+        }
+        asked.remove(Path::new("/tmp/site"));
+        assert_eq!(named("/private/tmp/site/a"), Path::new("/private/tmp/site/a"));
     }
 
     // What a mirror does with a file that changed, and the look it takes at its
