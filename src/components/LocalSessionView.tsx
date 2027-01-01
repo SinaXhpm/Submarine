@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { FolderOpen, Loader2, Monitor, Plus, X } from "lucide-react";
@@ -7,7 +8,7 @@ import FilePanel from "./FilePanel";
 import { createLocalProvider } from "../fs/localProvider";
 import { useT } from "../i18n";
 import { localShellLabel } from "../util/localShells";
-import { exportSession, freezeTerminals, isLeaving, markLeaving, takeArrival, terminalBlocked, thawTerminals } from "../util/detach";
+import { busyWhy, exportSession, freezeTerminals, isLeaving, markLeaving, takeArrival, terminalBlocked, thawTerminals } from "../util/detach";
 
 // A tab with a shell on this computer (#442): PowerShell, Command Prompt or a
 // WSL distribution, opened from the Servers page's "This PC" row. Its
@@ -105,6 +106,17 @@ export default function LocalSessionView({ session, displayName, onClose, onStat
     setEnded((s) => { const c = new Set(s); c.delete(n); return c; });
     if (active === n) setActive(rest[Math.max(0, terms.indexOf(n) - 1)] ?? rest[0]);
   }, [terms, active, onClose]);
+  // A shell was left with `exit` or Ctrl+D, and Settings closes its terminal
+  // then (util/closeOnExit): the tab goes with the last one, unless its file
+  // pane still copies. Rendered at once: two that end together would each
+  // count the other as still open.
+  const closeTerminalRef = useRef(closeTerminal);
+  closeTerminalRef.current = closeTerminal;
+  const closeExited = (n: number) => {
+    const open = nowRef.current().terms;
+    if (isLeaving(session.id) || !open.includes(n) || (open.length <= 1 && busyWhy(session.id))) return;
+    flushSync(() => closeTerminalRef.current(n));
+  };
 
   // The distribution's files: its user's home, asked once (it starts the distribution).
   const toggleFiles = () => {
@@ -191,6 +203,7 @@ export default function LocalSessionView({ session, displayName, onClose, onStat
                 onTitle={(_tid: string, title: string) => { if (n === active) onSessionTitle?.(session.id, CONSOLE_TITLE.test(title) ? "" : title); }}
                 onNewTerminal={newTerminal}
                 onClose={() => closeTerminal(n)}
+                onExited={() => closeExited(n)}
               />
             </div>
           ))}

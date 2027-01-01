@@ -528,6 +528,7 @@ export const CmdsPanel = ({ activeTab, onClose, headerActions, serverId, serverN
         <button
           onClick={saveEdit}
           disabled={saving || !isDirty(target)}
+          data-unsaved={isDirty(target) || undefined}
           className="flex-1 h-7 rounded-lg bg-primary/10 text-primary border border-primary/20 hover:bg-primary hover:text-zinc-950 hover:border-primary flex items-center justify-center gap-1.5 text-[10px] font-bold transition-all disabled:opacity-40 disabled:cursor-not-allowed"
           title={isNew ? t("Add command") : t("Save (Ctrl+Enter)")}
         >
@@ -587,6 +588,7 @@ export const CmdsPanel = ({ activeTab, onClose, headerActions, serverId, serverN
         <button
           onClick={saveEdit}
           disabled={saving || !isDirty(target)}
+          data-unsaved={isDirty(target) || undefined}
           className="flex-1 h-7 min-w-[64px] rounded-lg bg-primary/10 text-primary border border-primary/20 hover:bg-primary hover:text-zinc-950 hover:border-primary flex items-center justify-center gap-1.5 text-[10px] font-bold transition-all disabled:opacity-40 disabled:cursor-not-allowed"
           title={isNew ? t("Add note") : (isDirty(target) ? t("Save changes (Ctrl+Enter)") : t("No unsaved changes"))}
         >

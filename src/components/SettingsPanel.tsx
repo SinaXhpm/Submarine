@@ -220,6 +220,32 @@ function ProgramTitlesSetting({ settings, setSettings }: any) {
 
 // "Let programs on the server copy to the clipboard" (util/osc52). Off by
 // default: any output from a server could change this device's clipboard.
+function CloseOnExitSetting({ settings, setSettings }: any) {
+  const t = useT();
+  const on = !!settings.closeOnExit;
+  return (
+    <div className="bg-shade-121215 border border-white/5 rounded-2xl p-6 shadow-xl">
+      <div className="flex items-center justify-between gap-4">
+        <div className="min-w-0">
+          <div className="text-sm font-semibold text-zinc-100">{t("Close a terminal when its shell ends")}</div>
+          <p className="text-[12px] text-zinc-400 leading-relaxed mt-1">
+            {t("When you leave a session with exit or Ctrl+D, its terminal closes, and the tab with its last one. The tab stays open while something in it still runs, such as a transfer, a port forward or a mirror. A session that ends right after it opens stays too, so you can read why. Off, an ended terminal stays open to scroll back through.")}
+          </p>
+        </div>
+        <button
+          role="switch"
+          aria-checked={on}
+          aria-label={t("Close a terminal when its shell ends")}
+          onClick={() => setSettings((s: any) => ({ ...s, closeOnExit: !s.closeOnExit }))}
+          className={`relative shrink-0 w-11 h-6 rounded-full transition-colors ${on ? 'bg-primary' : 'bg-zinc-700'}`}
+        >
+          <span className={`absolute top-0.5 h-5 w-5 rounded-full bg-knob transition-all ${on ? 'left-[22px]' : 'left-0.5'}`} />
+        </button>
+      </div>
+    </div>
+  );
+}
+
 function ServerCopySetting({ settings, setSettings }: any) {
   const t = useT();
   const on = !!settings.serverCopy;
@@ -1197,6 +1223,8 @@ const SettingsPanel = ({ settings, setSettings, onOpenLogs, onOpenAiChats, onOpe
           <TerminalScrollbackSetting settings={settings} setSettings={setSettings} />
 
           <ProgramTitlesSetting settings={settings} setSettings={setSettings} />
+
+          <CloseOnExitSetting settings={settings} setSettings={setSettings} />
 
           {/* Not on an iPhone or iPad: the app can't write its clipboard without a tap. */}
           {!IS_IOS && <ServerCopySetting settings={settings} setSettings={setSettings} />}

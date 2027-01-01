@@ -528,6 +528,7 @@ export const ScriptsTab = forwardRef<ScriptsTabHandle, {
         <button
           onClick={() => void save()}
           disabled={saving || !isDirty(d)}
+          data-unsaved={isDirty(d) || undefined}
           className={PRIMARY}
           title={isNew ? t("Add script") : isDirty(d) ? t("Save changes (Ctrl+Enter)") : t("No unsaved changes")}
         >

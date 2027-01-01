@@ -35,6 +35,7 @@ import { hardwareKeyboardAttached } from '../util/hardwareKeyboard';
 import { useConfirm } from '../ui/confirm';
 import { parseOsc1337, parseOsc7, type ShellFolder } from '../util/shellFolder';
 import { titleReporter, type TitleReporter } from '../util/terminalTitle';
+import { readCloseOnExit } from '../util/closeOnExit';
 import { tn, useT } from '../i18n';
 import { readClipboardText, copyText } from '../util/clipboard';
 import { copyFromServer, osc52Copies, parseOsc52, readServerCopy, takeServerCopyHint } from '../util/osc52';
@@ -289,6 +290,7 @@ const TerminalView = ({
   onFolder,
   onTitle,
   onClose,
+  onExited,
   onNewTerminal,
 }: {
   sessionId: string;
@@ -381,6 +383,9 @@ const TerminalView = ({
   onTitle?: (terminalId: string, title: string) => void;
   /// Closes the parent session tab.
   onClose?: () => void;
+  /// The shell was left (`exit`, Ctrl+D), Settings closes its terminal then
+  /// (util/closeOnExit), and its connection is still up: the parent closes it.
+  onExited?: () => void;
   /// Opens another terminal in the parent session.
   onNewTerminal?: () => void;
 }) => {
@@ -458,6 +463,8 @@ const TerminalView = ({
   // The xterm setup effect lives for the terminal's entire lifetime.
   // Keep the latest close callback available without rebuilding xterm.
   const onCloseRef = useRef(onClose);
+  const onExitedRef = useRef(onExited);
+  onExitedRef.current = onExited;
   onCloseRef.current = onClose;
 
   const onNewTerminalRef = useRef(onNewTerminal);
@@ -873,12 +880,22 @@ const TerminalView = ({
   // nowhere from here on, while everything else on screen still looks alive.
   // Not said for a connection that dropped: the banner and the badge do that.
   useEffect(() => {
+    let gone = false;
     const off = listen(`terminal-closed-${terminalId}`, (e: any) => {
       if (!e.payload?.shell_ended || frozenRef.current) return;
       shellEndedRef.current = true;
       xtermRef.current?.write("\r\n\x1b[33m" + t("── this shell has ended; + opens a new terminal ──") + "\x1b[0m\r\n");
+      if (e.payload.exited && !attachOnly && readCloseOnExit()) void closeWithShell();
     });
-    return () => { off.then((f) => f()); };
+    // A server that goes down ends its shells first and the connection right
+    // after: then the terminal stays, for the reconnect.
+    const closeWithShell = async () => {
+      await new Promise((r) => setTimeout(r, 300));
+      if (!localShell && !(await invoke<boolean>('session_link_up', { sessionId: shellConnRef.current }).catch(() => false))) return;
+      if (gone || !shellEndedRef.current || frozenRef.current) return;
+      onExitedRef.current?.();
+    };
+    return () => { gone = true; off.then((f) => f()); };
   }, [terminalId]);
 
   // Move keyboard focus into this terminal's xterm. Shared by the
