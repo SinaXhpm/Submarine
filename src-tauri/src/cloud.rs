@@ -1299,6 +1299,10 @@ struct PublishKeyReq<'a> {
     public_key: &'a str,
     wrapped_privkey: &'a str,
     enc_salt: &'a str,
+    /// The account's password: the server wants it to replace a key that is
+    /// already there (a reset), so that a stolen token can't swap it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    current_password: Option<&'a str>,
 }
 #[derive(Deserialize)]
 #[allow(dead_code)]
@@ -1318,11 +1322,12 @@ pub async fn publish_identity(
     public_key: &str,
     wrapped_privkey: &str,
     enc_salt: &str,
+    current_password: Option<&str>,
 ) -> Result<PublishKeyResp, String> {
     let request = session
         .http()
         .post(session.url("/keys/publish"))
-        .json(&PublishKeyReq { public_key, wrapped_privkey, enc_salt });
+        .json(&PublishKeyReq { public_key, wrapped_privkey, enc_salt, current_password });
     let resp = send_authed(app, state, session, request).await?;
     json_capped(resp, MAX_ANSWER).await
 }
@@ -1608,6 +1613,14 @@ mod tests {
         assert_eq!(answer(MAX_SYNC_RECORDS).into_exchange().unwrap().records.len(), MAX_SYNC_RECORDS);
         let err = answer(MAX_SYNC_RECORDS + 1).into_exchange().err().unwrap();
         assert!(err.starts_with("[CLOUD] TOO_MANY_RECORDS"), "{err}");
+    }
+
+    // A key reset sends the account's password; a first key, as before, doesn't.
+    #[test]
+    fn a_key_publish_carries_the_password_only_for_a_reset() {
+        let req = |current_password| serde_json::to_value(PublishKeyReq { public_key: "p", wrapped_privkey: "w", enc_salt: "s", current_password }).unwrap();
+        assert_eq!(req(None), serde_json::json!({ "public_key": "p", "wrapped_privkey": "w", "enc_salt": "s" }));
+        assert_eq!(req(Some("pw"))["current_password"], "pw");
     }
 
     #[test]

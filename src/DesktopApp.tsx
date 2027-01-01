@@ -22,6 +22,7 @@ import { tagsProblem } from "./util/commandTags";
 import { commandFolders } from "./util/commandFolders";
 import { LibraryCommands } from "./components/LibraryCommands";
 import { useConfirm, useTextPrompt } from "./ui/confirm";
+import { useSharingUnlock } from "./hooks/useSharingUnlock";
 import { useSlideOverFocus } from "./ui/slideOverFocus";
 import { RenameInput } from "./ui/renameInput";
 import { forgetServerBookmarks } from "./util/sftpBookmarks";
@@ -1377,6 +1378,7 @@ function DesktopApp() {
 
   const confirm = useConfirm();
   const textPrompt = useTextPrompt();
+  const unlockSharingWith = useSharingUnlock();
   // The unlocked app's chunk (workspace.ts): fetched once the picker is up
   // and the page is idle, so it is in by the time a password is typed. The
   // slide-overs that stay mounted render once it is in (`workspaceIn`, also
@@ -1400,18 +1402,16 @@ function DesktopApp() {
   // grant. A key that did change then waits for the user's OK as usual. The
   // same passphrase as ever, so no rule for it here but that it's there.
   const unlockSharing = async () => {
-    const pass = await textPrompt({
-      title: t("Unlock sharing"),
-      message: t("This shared profile's key may have changed. Enter your sharing passphrase to check. Until then this device can't read what's new, and your changes aren't uploaded. The passphrase never leaves this device."),
-      placeholder: t("Sharing passphrase"),
-      password: true,
-      okLabel: t("Unlock"),
-      validate: (v) => (v.length < 1 ? t("Enter your sharing passphrase") : null),
-    });
-    if (!pass) return;
     try {
-      await invoke("setup_identity", { encPassphrase: pass });
-      addLog(t("Sharing unlocked."), "success");
+      const got = await unlockSharingWith({
+        title: t("Unlock sharing"),
+        message: t("This shared profile's key may have changed. Enter your sharing passphrase to check. Until then this device can't read what's new, and your changes aren't uploaded. The passphrase never leaves this device."),
+        placeholder: t("Sharing passphrase"),
+        okLabel: t("Unlock"),
+        validate: (v) => (v.length < 1 ? t("Enter your sharing passphrase") : null),
+      });
+      if (!got) return;
+      addLog(got === "reset" ? t("Sharing key reset. Profiles shared with you need new invitations from their owners.") : t("Sharing unlocked."), "success");
     } catch (e) {
       addLog(t("Couldn't unlock sharing: {error}", { error: String(e).replace(/^\[[A-Z_]+\]\s*/, "") }), "error");
       return;
