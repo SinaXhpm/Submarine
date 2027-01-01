@@ -140,7 +140,8 @@ pub struct GwTunnelPolicy {
 /// [MS-TSGU 2.2.10.22]: https://winprotocoldocs-bhdugrdyduf5h2e4.b02.azurefd.net/MS-TSGU/%5bMS-TSGU%5d.pdf#page=73
 pub type GwConsentCallback<'a> = dyn FnMut(&str) -> bool + Send + 'a;
 
-type Error = ironrdp_error::Error<GwErrorKind>;
+/// (Submarine) Public: `dial_gateway` returns it.
+pub type Error = ironrdp_error::Error<GwErrorKind>;
 
 /// Gateway authentication selected for the current HTTP connection.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -231,6 +232,15 @@ struct GwConn {
     /// Common values are `3389` for ordinary RDP and `2179` for Hyper-V VMConnect.
     server_port: u16,
     io: PacketIo,
+    /// (Submarine) What a login inside the tunnel is tied to.
+    tls_server_end_point: Option<Vec<u8>>,
+}
+
+/// (Submarine) A connection to the gateway (`GwConnectTarget::gw_endpoint`) by the way a `GwClient`
+/// goes: straight, or through the proxy `HTTPS_PROXY` names. For an app that looks at the gateway's
+/// certificate first.
+pub async fn dial_gateway(gw_endpoint: &str) -> Result<impl AsyncRead + AsyncWrite + Unpin + Send + use<>, Error> {
+    packet_io::dial_gateway(gw_endpoint).await
 }
 
 /// (Submarine) The contexts of an error at a request the gateway left unanswered during the
@@ -240,6 +250,8 @@ pub const STEP_NO_LOGIN_YET: &str = "send rdg request, no login yet";
 pub const STEP_LOGIN_ASKED_FOR: &str = "send rdg request, asking to log in";
 /// (Submarine) The one with the login itself.
 pub const STEP_LOGIN: &str = "send rdg request, the login";
+/// (Submarine) The context of the error for a gateway that takes the login as HTTP Basic only.
+pub const ONLY_BASIC: &str = "rdg authentication, http basic only";
 
 /// (Submarine) The most data one packet of ours carries: as much as the app
 /// copies into the tunnel at once (tokio's `copy_bidirectional`).
@@ -498,6 +510,7 @@ impl GwClient {
             target,
             server_port,
             io: transport.io,
+            tls_server_end_point: transport.tls_server_end_point,
         };
 
         let session_authentication = gw.handshake(transport.session_authentication).await?;
@@ -515,7 +528,7 @@ impl GwClient {
         let close_code = Arc::new(AtomicU32::new(0));
         let closed_with = Arc::clone(&close_code);
 
-        let GwConn { client_name, target, server_port, io } = gw;
+        let GwConn { client_name, target, server_port, io, .. } = gw;
         let PacketIo { mut reader, mut writer } = io;
 
         // (Submarine) What comes from the gateway: ends with the stream or the channel, and says
@@ -605,6 +618,7 @@ impl GwClient {
                                         target,
                                         server_port,
                                         io: transport.io,
+                                        tls_server_end_point: transport.tls_server_end_point,
                                     };
                                     secondary.handshake(session_authentication).await?;
                                     secondary
@@ -805,7 +819,11 @@ impl GwConn {
     }
 
     async fn extended_auth_sspi_ntlm(&mut self) -> Result<(), Error> {
-        let mut auth = http_auth::GatewayHttpAuth::new_extended_auth_ntlm(&self.target.gw_user, &self.target.gw_pass)?;
+        let mut auth = http_auth::GatewayHttpAuth::new_extended_auth_ntlm(
+            &self.target.gw_user,
+            &self.target.gw_pass,
+            self.tls_server_end_point.as_deref(),
+        )?;
         let (token, mut complete) = auth.step_extended_auth(None)?;
         self.send_packet(&ExtendedAuthPkt {
             error_code: 0,

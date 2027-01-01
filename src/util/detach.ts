@@ -9,6 +9,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { emit, listen } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
+import { UserAttentionType } from "@tauri-apps/api/window";
 import { IS_MOBILE } from "./platform";
 import { t } from "../i18n";
 
@@ -30,6 +31,13 @@ export const isDetachedWindow = (): boolean => windowLabel().startsWith(DETACHED
 
 /** Whether tabs can have windows of their own here (not on a phone). */
 export const CAN_DETACH = !IS_MOBILE;
+
+/** Asks for the user's eye without taking the keyboard, as they are in another
+ *  program: this window's taskbar button flashes, the Dock icon bounces. */
+export function askForAttention() {
+  if (IS_MOBILE) return;
+  void getCurrentWebviewWindow().requestUserAttention(UserAttentionType.Informational).catch(() => {});
+}
 
 // ── What moves ────────────────────────────────────────────────────────────
 
@@ -340,6 +348,9 @@ export type TabDragging = { label: string; over: boolean; to: string };
 // The main window tells a tab's window (with its `label`):
 /** The tab's server has a new name: `{ label, serverName }`. */
 export const TAB_RENAMED = "detach-renamed";
+/** A save of a file of the tab that is open in another program didn't reach
+ *  the server: `{ label, message }`. */
+export const TAB_NOT_UPLOADED = "detach-not-uploaded";
 
 // An SSH tab and the windows its terminals moved into, by terminal id:
 /** The tab tells how it is now: `TermState`. */
@@ -353,7 +364,14 @@ export const TERM_ENDED = "detach-term-ended";
 /** A new terminal asked for in a terminal's window: it opens in the tab,
  *  `{ sessionId }`. */
 export const TERM_NEW_ASKED = "detach-term-new";
-export type TermEnded = { sessionId: string; terminalId: string; label: string };
+export type TermEnded = {
+  sessionId: string;
+  terminalId: string;
+  label: string;
+  /** Its shell was left with `exit` and Settings closed it (util/closeOnExit),
+   *  not the user. */
+  exited?: boolean;
+};
 
 /** Window events (`window.dispatchEvent`) every window of the app hears.
  *  Only JSON goes along as the event's `detail`. */

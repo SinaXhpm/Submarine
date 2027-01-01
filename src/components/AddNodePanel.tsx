@@ -11,7 +11,7 @@ import { folderTree } from "../util/folderTree";
 import { DEFAULT_RDP_OPTIONS, RDP_BUILTIN_EXPERIMENTAL, RDP_COLOR_CHOICES, RDP_WINDOW_SIZES, type RdpColors, type RdpOptions } from "../util/rdpOptions";
 import { DEFAULT_SESSION_KEEP } from "../util/sessionKeep";
 import { ChoiceRow, SwitchRow } from "./FormRows";
-import { RdpShareFields, RdpSpeedFields } from "./RdpOptionFields";
+import { RdpShareFields, RdpSpeedFields, RdpWindowsKeyField } from "./RdpOptionFields";
 import { VncSpeedFields } from "./VncOptionFields";
 import { NetworkCardField } from "./NetworkCardField";
 import { SerialLineFields, SerialPortField } from "./SerialOptionFields";
@@ -103,7 +103,11 @@ type ImportedSnippet = { name: string; script: string };
 const importKind = (h: ImportedHost) =>
   h.protocol === "telnet" ? "Telnet" : h.protocol === "ftp" ? "FTP" : h.protocol ? "FTPS" : "SSH";
 
-type ImportSource = "ssh" | "filezilla" | "termius" | "paste";
+type ImportSource = "ssh" | "filezilla" | "winscp" | "mtputty" | "termius" | "paste";
+// The sources that are read whole from another program's files on this computer.
+const IMPORT_READS: Partial<Record<ImportSource, string>> = {
+  ssh: "parse_ssh_config", filezilla: "read_filezilla_sites", winscp: "read_winscp_sites", mtputty: "read_mtputty_servers",
+};
 
 // What `import_ssh_key_file` hands back after putting a key file in the vault.
 type ImportedSshKey = {
@@ -226,6 +230,9 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
   // Rows by their place in the list: two hosts may share a name (Termius
   // keeps a "web" in more than one group).
   const [importSelected, setImportSelected] = useState<Set<number>>(new Set());
+  // The rows that came in while the dialog stayed open to say something. They
+  // can't be ticked again: a second press of Import added them twice (#512).
+  const [importDone, setImportDone] = useState<Set<number>>(new Set());
   // Source selector for the import modal. `ssh` = the on-disk OpenSSH
   // config (desktop only); `paste` = a text blob pasted from PuTTY /
   // MobaXterm / a JSON export — parsed by the auto-detecting Rust
@@ -276,6 +283,7 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
     setImportNotice(null);
     setImportHosts([]);
     setImportSelected(new Set());
+    setImportDone(new Set());
     await loadImport(async () => ({ hosts: await invoke<ImportedHost[]>("parse_ssh_config", { path: null }) }));
   };
 
@@ -286,6 +294,7 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
     setImportNotice(null);
     setImportHosts([]);
     setImportSelected(new Set());
+    setImportDone(new Set());
     await loadImport(async () => ({ hosts: await invoke<ImportedHost[]>("parse_client_import", { text: importPasteText }) }));
   };
 
@@ -309,14 +318,11 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
     setImportNotice(null);
     setImportHosts([]);
     setImportSelected(new Set());
+    setImportDone(new Set());
     if (next === "termius") {
       await loadImport(readTermius);
-    } else if (next === "ssh" || next === "filezilla") {
-      await loadImport(async () => ({
-        hosts: next === "ssh"
-          ? await invoke<ImportedHost[]>("parse_ssh_config", { path: null })
-          : await invoke<ImportedHost[]>("read_filezilla_sites"),
-      }));
+    } else if (IMPORT_READS[next]) {
+      await loadImport(async () => ({ hosts: await invoke<ImportedHost[]>(IMPORT_READS[next]!, next === "ssh" ? { path: null } : undefined) }));
     } else {
       // The paste tab reads nothing until asked: a read still going is dropped.
       importRead.current++;
@@ -334,6 +340,7 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
     setImportNotice(null);
     setImportHosts([]);
     setImportSelected(new Set());
+    setImportDone(new Set());
     setImportPasteText("");
     setImportSnippets([]);
   };
@@ -355,11 +362,12 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
     </label>
   );
 
+  const allSelected = importSelected.size > 0 && importSelected.size === importHosts.length - importDone.size;
   const toggleSelectAll = () => {
-    if (importSelected.size === importHosts.length) {
+    if (allSelected) {
       setImportSelected(new Set());
     } else {
-      setImportSelected(new Set(importHosts.map((_, i) => i)));
+      setImportSelected(new Set(importHosts.map((_, i) => i).filter((i) => !importDone.has(i))));
     }
   };
 
@@ -390,7 +398,9 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
     setImportBusy(true);
     setImportError(null);
     setImportNotice(null);
-    const chosen = importHosts.filter((_, i) => importSelected.has(i));
+    const rows = importHosts.map((_, i) => i).filter((i) => importSelected.has(i));
+    const chosen = rows.map((i) => importHosts[i]);
+    const landed = new Set<number>();
     let ok = 0;
     let failed = 0;
     let lastErr: string | null = null;
@@ -454,7 +464,8 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
     const folderIds = new Map<string, number | null>();
     // The hosts that came with a jump host, by the server each became.
     const behind: { id: number; name: string; via: string }[] = [];
-    for (const host of chosen) {
+    for (const row of rows) {
+      const host = importHosts[row];
       let key: ImportedSshKey | null = null;
       if (host.key && withKeys && host.protocol !== "telnet") {
         const text = host.key.private_key;
@@ -573,6 +584,7 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
           }
         }
         if (host.proxy_jump) behind.push({ id, name: host.host_alias, via: host.proxy_jump });
+        landed.add(row);
         ok++;
       } catch (e: any) {
         failed++;
@@ -600,12 +612,14 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
     let saveErr: string | null = null;
     // Termius's snippets, to the Library (one already there isn't added again).
     let snippetsAdded = 0;
+    let snippetsIn = false;
     if (snippetsWanted) {
       try {
         snippetsAdded = await invoke<number>("import_commands", {
           commands: importSnippets.map((sn) => ({ title: sn.name, content: sn.script })),
           persist: false,
         });
+        snippetsIn = true;
       } catch (e: any) {
         failed++;
         lastErr = typeof e === "string" ? e : (e?.message || String(e));
@@ -618,7 +632,10 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
         saveErr = typeof e === "string" ? e : (e?.message || String(e));
       }
     }
-    setImportBusy(false);
+    // What came in is done with; a host that failed stays ticked, to try again.
+    setImportDone((prev) => new Set([...prev, ...landed]));
+    setImportSelected(new Set(rows.filter((i) => !landed.has(i))));
+    if (snippetsIn) setImportSnippetsOn(false);
     if (saveErr) {
       setImportError(t("{ok} imported, but they couldn't be saved: {error}", { ok, error: saveErr }));
     } else if (failed > 0) {
@@ -635,6 +652,7 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
     if (folderIds.size > 0 && refreshFolders) {
       try { await refreshFolders(); } catch { /* same */ }
     }
+    setImportBusy(false);
     // A passphrase-protected key's passphrase isn't anywhere in the config
     // file. The user can add it under Settings › SSH keys, or leave it and be
     // asked at connect time (issue #30) — either way, hold the modal open and
@@ -1287,6 +1305,7 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                         <span className={`absolute top-0.5 left-0.5 w-5 h-5 bg-zinc-100 rounded-full shadow transition-transform ${o.clipboard ? "translate-x-5" : "translate-x-0"}`} />
                       </button>
                     </div>
+                    <RdpWindowsKeyField o={o} set={set} />
                     {/* Files: a folder or a whole drive of this computer (rdp_share.rs). */}
                     {!IS_MOBILE && <RdpShareFields o={o} set={set} drives={localDrives} />}
                     <div className="pt-1 space-y-2.5">
@@ -1823,8 +1842,11 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
             {/* Source selector — the ways to feed hosts in:
                     ssh       → parse the local OpenSSH config (desktop only)
                     filezilla → FileZilla's site list on this computer
+                    winscp    → WinSCP's sites on this computer (Windows)
+                    mtputty   → MTPuTTY's servers on this computer (Windows)
                     termius   → Termius's own data on this computer
                     paste     → drop text from PuTTY, MobaXterm, FileZilla,
+                                WinSCP, MTPuTTY,
                                 a Termius CSV or a JSON export; Rust
                                 auto-detects the format so the user doesn't
                                 need to say which client it came from.
@@ -1852,6 +1874,33 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                   }`}
                 >
                   {t("From FileZilla")}
+                </button>
+              )}
+              {/* Both are Windows programs; their files can be pasted anywhere. */}
+              {IS_WINDOWS && (
+                <button
+                  onClick={() => switchImportSource("winscp")}
+                  disabled={importBusy}
+                  className={`h-7 px-3 rounded-lg text-[11.5px] font-semibold whitespace-nowrap transition-all ${
+                    importSource === "winscp"
+                      ? "bg-primary/10 text-primary border border-primary/30"
+                      : "text-zinc-400 border border-white/5 hover:text-white hover:bg-white/[0.04]"
+                  }`}
+                >
+                  {t("From WinSCP")}
+                </button>
+              )}
+              {IS_WINDOWS && (
+                <button
+                  onClick={() => switchImportSource("mtputty")}
+                  disabled={importBusy}
+                  className={`h-7 px-3 rounded-lg text-[11.5px] font-semibold whitespace-nowrap transition-all ${
+                    importSource === "mtputty"
+                      ? "bg-primary/10 text-primary border border-primary/30"
+                      : "text-zinc-400 border border-white/5 hover:text-white hover:bg-white/[0.04]"
+                  }`}
+                >
+                  {t("From MTPuTTY")}
                 </button>
               )}
               {!IS_MOBILE && (
@@ -1899,6 +1948,12 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                         filezilla: <b className="text-zinc-300">FileZilla</b>,
                         file: <code className="text-zinc-300">sitemanager.xml</code>,
                       })}</li>
+                      {[["WinSCP", "WinSCP.ini"], ["MTPuTTY", "mtputty.xml"]].map(([program, file]) => (
+                        <li key={program}>{tx("{program} — open its {file}, paste its contents.", {
+                          program: <b className="text-zinc-300">{program}</b>,
+                          file: <code className="text-zinc-300">{file}</code>,
+                        })}</li>
+                      ))}
                       <li>{tx("{termius} — a CSV with the columns of Termius's import template ({columns}), as the Termius export tools write it.", {
                         termius: <b className="text-zinc-300">Termius</b>,
                         columns: <code className="text-zinc-300">Groups, Label, Hostname/IP, Port, Username, Password</code>,
@@ -1935,9 +1990,11 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                     ? t("Reading ~/.ssh/config…")
                     : importSource === "filezilla"
                       ? t("Reading FileZilla's site list…")
-                      : importSource === "termius"
-                        ? t("Reading Termius…")
-                        : t("Parsing pasted text…")}
+                      : importSource === "winscp" || importSource === "mtputty"
+                        ? t("Reading {program}…", { program: importSource === "winscp" ? "WinSCP" : "MTPuTTY" })
+                        : importSource === "termius"
+                          ? t("Reading Termius…")
+                          : t("Parsing pasted text…")}
                   {/* Another app's keychain item: macOS asks the user first. */}
                   {importSource === "termius" && IS_MAC && (
                     <div className="mt-1.5 text-[11px] text-zinc-500">
@@ -1968,9 +2025,10 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                   <div className="sticky top-0 z-10 -mx-3 -mt-3 mb-2 px-4 py-2 bg-shade-121214 border-b border-white/5 flex items-center justify-between">
                     <button
                       onClick={toggleSelectAll}
-                      className="flex items-center gap-2 text-[11px] font-bold text-zinc-300 hover:text-white transition-colors"
+                      disabled={importBusy || importDone.size === importHosts.length}
+                      className="flex items-center gap-2 text-[11px] font-bold text-zinc-300 hover:text-white disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
                     >
-                      {importSelected.size === importHosts.length
+                      {allSelected
                         ? <CheckSquare size={13} className="text-primary" />
                         : <Square size={13} className="text-zinc-500" />}
                       <span>{t("Select all ({count})", { count: importHosts.length })}</span>
@@ -1985,26 +2043,31 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                   <div className="space-y-1.5">
                     {importHosts.map((h, row) => {
                       const isSel = importSelected.has(row);
+                      const isDone = importDone.has(row);
                       // Plain-text protocols get the amber badge (FTP, telnet).
                       const plain = h.protocol === "ftp" || h.protocol === "telnet";
                       return (
                         <label
                           key={row}
-                          className={`flex items-start gap-3 p-2.5 rounded-lg border cursor-pointer transition-all ${
-                            isSel
-                              ? "bg-primary/10 border-primary/40"
-                              : "bg-shade-1a1a1e border-white/5 hover:border-white/20"
+                          className={`flex items-start gap-3 p-2.5 rounded-lg border transition-all ${
+                            isDone
+                              ? "bg-shade-1a1a1e border-white/5 opacity-60"
+                              : isSel
+                                ? "bg-primary/10 border-primary/40 cursor-pointer"
+                                : "bg-shade-1a1a1e border-white/5 hover:border-white/20 cursor-pointer"
                           }`}
                         >
                           <input
                             type="checkbox"
-                            checked={isSel}
+                            checked={isSel || isDone}
                             onChange={() => toggleOne(row)}
+                            disabled={importBusy || isDone}
                             className="mt-0.5 accent-primary shrink-0"
                           />
                           <div className="flex-1 min-w-0">
                             <div className="flex items-center gap-1.5 min-w-0">
                               <span className="text-[12.5px] font-bold text-white truncate">{h.host_alias}</span>
+                              {isDone && <span className="shrink-0 text-[10.5px] text-primary">{t("imported")}</span>}
                               {h.protocol && (
                                 <span className={`shrink-0 px-1 rounded text-[9px] font-bold tracking-wider leading-[14px] border ${plain ? "text-amber-300 bg-amber-500/10 border-amber-500/20" : "text-teal-300 bg-teal-500/10 border-teal-500/20"}`}>
                                   {importKind(h)}
@@ -2038,30 +2101,34 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                       );
                     })}
                   </div>
-
-                  {importError && importHosts.length > 0 && (
-                    <div className="mt-3 p-2 bg-red-500/10 border border-red-500/20 rounded-lg text-red-400 text-[11px] font-mono">
-                      {importError}
-                    </div>
-                  )}
-
-                  {importNotice && (
-                    <div className="mt-3 p-2 bg-amber-500/10 border border-amber-500/20 rounded-lg text-amber-300 text-[11px]">
-                      {importNotice}
-                    </div>
-                  )}
                 </>
               )}
             </div>
 
+            {/* How it went, outside the list: below a long one nobody saw it (#512). */}
+            {!importLoading && importHosts.length > 0 && (importError || importNotice) && (
+              <div role="status" className="px-3 pt-3 border-t border-white/5 shrink-0 max-h-[30%] overflow-y-auto custom-scrollbar space-y-2">
+                {importError && (
+                  <div className="p-2 bg-red-500/10 border border-red-500/20 rounded-lg text-red-400 text-[11px] font-mono break-words">
+                    {importError}
+                  </div>
+                )}
+                {importNotice && (
+                  <div className="p-2 bg-amber-500/10 border border-amber-500/20 rounded-lg text-amber-300 text-[11px] break-words">
+                    {importNotice}
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* Modal footer */}
-            <div className="p-3 border-t border-white/5 shrink-0 flex items-center justify-end gap-2">
+            <div className={`p-3 shrink-0 flex items-center justify-end gap-2 ${!importLoading && importHosts.length > 0 && (importError || importNotice) ? "" : "border-t border-white/5"}`}>
               <button
                 onClick={closeImportModal}
                 disabled={importBusy}
                 className="px-3 h-8 rounded-lg text-[12px] font-semibold bg-white/[0.04] border border-white/10 text-zinc-300 hover:bg-white/[0.08] hover:text-white disabled:opacity-40 disabled:cursor-not-allowed"
               >
-                {t("Cancel")}
+                {importDone.size > 0 ? t("Close") : t("Cancel")}
               </button>
               <button
                 onClick={importSelectedHosts}

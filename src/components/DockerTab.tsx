@@ -11,6 +11,7 @@ import { ScrollableTabs } from "./ScrollableTabs";
 import { useConfirm } from "../ui/confirm";
 import { t, tk, tn, tx, useT } from "../i18n";
 import { copyText } from "../util/clipboard";
+import { joinSentences } from "../util/sentences";
 
 interface DockerTabProps {
   sessionId: string;
@@ -807,16 +808,19 @@ const PruneView = ({ sessionId }: { sessionId: string }) => {
   const [result, setResult] = useState<Record<string, { ok: boolean; msg: string; sudo: boolean }>>({});
   const confirm = useConfirm();
 
-  const scopes: { key: string; label: string; description: string; warning?: string }[] = [
-    { key: "containers", label: t("Stopped containers"), description: t("Removes containers that are not running. Safe — restartable containers are unaffected.") },
+  const scopes: { key: string; label: string; description: string }[] = [
+    { key: "containers", label: t("Stopped containers"), description: t("Removes every container that is not running, together with the files written inside it. A removed container can't be started again.") },
     { key: "images",     label: t("Dangling images"),    description: t("Removes images with no tag and no container referencing them. Tagged images are untouched.") },
     { key: "networks",   label: t("Unused networks"),    description: t("Removes user-created networks no container is attached to. Default bridge/host/none are untouched.") },
     { key: "builder",    label: t("Build cache"),        description: t("Clears Docker BuildKit cache. Future builds re-download / rebuild base layers.") },
-    { key: "system",     label: t("Everything (safe)"),  description: t("Runs all of the above. Does NOT touch named volumes or tagged images."), warning: t("Combines all safe prune scopes in one go.") },
+    { key: "system",     label: t("All of the above"),   description: t("Runs all of the above, so stopped containers are removed too. Does NOT touch named volumes or tagged images.") },
   ];
 
-  const run = async (scope: string, label: string) => {
-    if (!(await confirm({ title: t("Run prune for {label}?", { label }), message: t("This is irreversible."), destructive: true }))) return;
+  const run = async ({ key: scope, label, description }: (typeof scopes)[number]) => {
+    // The question says what goes, for the last one by listing the others.
+    const above = scope === "system" ? `${scopes.filter((s) => s.key !== scope).map((s) => `• ${s.label}`).join("\n")}\n\n` : "";
+    const message = above + joinSentences(description, t("This is irreversible."));
+    if (!(await confirm({ title: t("Run prune for {label}?", { label }), message, destructive: true }))) return;
     setBusy(scope);
     setResult(r => ({ ...r, [scope]: undefined as any }));
     try {
@@ -853,10 +857,9 @@ const PruneView = ({ sessionId }: { sessionId: string }) => {
               <div className="min-w-0 flex-1">
                 <div className="text-[11px] font-bold text-white">{s.label}</div>
                 <div className="text-[10px] text-zinc-500 mt-0.5">{s.description}</div>
-                {s.warning && <div className="text-[10px] text-amber-400/80 mt-0.5">{s.warning}</div>}
               </div>
               <button
-                onClick={() => run(s.key, s.label)}
+                onClick={() => run(s)}
                 disabled={busy !== null}
                 className="shrink-0 h-7 px-2.5 rounded-md text-[11px] font-semibold text-rose-300 bg-rose-500/10 border border-rose-500/30 hover:bg-rose-500/20 disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-1.5 transition-all"
               >
@@ -957,6 +960,12 @@ const ContainerDetailsModal = ({
         // Buffer the chunk and flush at most once per animation frame, so a
         // firehose collapses to ~60 setLogs/sec instead of one per event.
         logBufRef.current += e.payload;
+        // A window that's hidden gets no frames, and the log goes on. What is
+        // left then doesn't follow what is shown, so it takes its place.
+        if (logBufRef.current.length > LIVE_LOG_MAX) {
+          logBufRef.current = logBufRef.current.slice(-LIVE_LOG_KEPT);
+          first = true;
+        }
         if (logRafRef.current == null) {
           logRafRef.current = requestAnimationFrame(() => {
             logRafRef.current = null;

@@ -35,6 +35,13 @@ const IN_FLIGHT: usize = 16;
 /// the rest too.
 const MAX_FAILURES: usize = 20;
 
+/// What the walk may hold in paths, and how deep it goes, against a broken or
+/// hostile server that lists folders without end: each level costs the whole
+/// path again. A real tree comes nowhere near: a path is 4 KiB at most on
+/// Linux, and a million files hold about 100 MiB.
+const MAX_PATH_BYTES: usize = 512 * 1024 * 1024;
+const MAX_DEPTH: usize = 2048;
+
 /// Where a recursive delete may start: an absolute path below the root, with
 /// no `.` or `..` step (the server would resolve `/srv/www/..` upwards). `\`
 /// separates steps as well, for Windows servers, where a drive root such as
@@ -111,6 +118,14 @@ enum Job {
     Unlink { path: String, parent: usize, link: bool },
     /// A folder that was listed, once everything in it has been dealt with.
     Rmdir { path: String, parent: Option<usize> },
+}
+
+impl Job {
+    fn path(&self) -> &str {
+        match self {
+            Job::Probe { path, .. } | Job::Unlink { path, .. } | Job::Rmdir { path, .. } => path,
+        }
+    }
 }
 
 enum Outcome {
@@ -214,6 +229,19 @@ struct Progress {
     failed: usize,
     first_failure: Option<String>,
     broken: Option<String>,
+    /// The paths of all listed folders and waiting jobs, in bytes.
+    path_bytes: usize,
+}
+
+/// Why the walk can't go on, if it can't.
+fn too_big(depth: usize, path_bytes: usize) -> Option<String> {
+    if depth > MAX_DEPTH {
+        Some(format!("Stopped: the server's folders nest deeper than {MAX_DEPTH} levels"))
+    } else if path_bytes > MAX_PATH_BYTES {
+        Some("Stopped: the server lists more in this folder than can be held at once. Delete its folders one by one.".into())
+    } else {
+        None
+    }
 }
 
 impl Progress {
@@ -245,6 +273,7 @@ impl Progress {
         loop {
             while tasks.len() < IN_FLIGHT && !self.must_stop(cancel) {
                 let Some(job) = queue.pop() else { break };
+                self.path_bytes = self.path_bytes.saturating_sub(job.path().len());
                 let sftp = Arc::clone(sftp);
                 tasks.spawn(async move { run(&sftp, job).await });
             }
@@ -256,6 +285,10 @@ impl Progress {
                 }
                 Ok(Outcome::Listed { path, parent, depth, entries }) => {
                     let index = self.listed.len();
+                    self.path_bytes += path.len();
+                    if let Some(why) = too_big(depth, self.path_bytes) {
+                        self.broken.get_or_insert(why);
+                    }
                     self.listed.push(ListedDir { path: path.clone(), parent, depth, keep: false });
                     for (name, listed_as) in entries {
                         if !is_child_name(&name) {
@@ -263,6 +296,11 @@ impl Progress {
                             continue;
                         }
                         let child = format!("{}/{}", path, name);
+                        self.path_bytes += child.len();
+                        if let Some(why) = too_big(depth, self.path_bytes) {
+                            self.broken.get_or_insert(why);
+                            break;
+                        }
                         queue.push(match listed_as {
                             FileType::File => Job::Unlink { path: child, parent: index, link: false },
                             FileType::Symlink => Job::Unlink { path: child, parent: index, link: true },
@@ -967,6 +1005,13 @@ mod tests {
         );
         assert_eq!(lab.left().len(), entries.len());
         assert!(lab.log().len() < 80, "{} requests for 300 files that cannot go", lab.log().len());
+    }
+
+    #[test]
+    fn a_tree_without_end_is_stopped() {
+        assert_eq!(too_big(MAX_DEPTH, MAX_PATH_BYTES), None);
+        assert!(too_big(MAX_DEPTH + 1, 0).is_some_and(|w| w.contains("nest deeper")));
+        assert!(too_big(1, MAX_PATH_BYTES + 1).is_some());
     }
 
     #[tokio::test]

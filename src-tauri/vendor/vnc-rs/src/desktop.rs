@@ -83,7 +83,7 @@ impl UpdateBatch {
 
 impl DesktopLayout {
     pub(crate) fn validate(&self) -> Result<(), VncError> {
-        dimensions(self.width, self.height)?;
+        crate::limits::screen(self.width, self.height)?;
         if self.screens.len() > 255 {
             return Err(VncError::InvalidImageData);
         }

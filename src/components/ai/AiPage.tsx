@@ -5,6 +5,7 @@ import { useIsCompact } from "../../hooks/useViewport";
 import { ChatPanel } from "./ChatPanel";
 import { ActivityView } from "./ActivityView";
 import { AiSettings } from "./AiSettings";
+import { IS_MOBILE } from "../../util/platform";
 import { useChatMenu } from "./ChatMenu";
 import { useChatActions } from "./useChatActions";
 import { ai, errText, AI_OPEN_EVENT, AI_OPEN_SERVER_EVENT, type AiEvent, type AiOpenDetail, type AiOpenServerDetail, type ChatSummary, type ProviderView } from "../../util/aiApi";
@@ -218,7 +219,11 @@ export const AiPage = ({ active, openSessions, serverNames }: Props) => {
       <div data-ai-setup="" className="flex-1 overflow-y-auto custom-scrollbar p-4 sm:p-6">
         <div className="max-w-xl mx-auto space-y-4">
           <div className="flex items-center gap-2 text-zinc-100 font-semibold"><Sparkles size={18} className="text-primary" /> AI assistant</div>
-          <p className="text-[13px] text-zinc-400">Add a provider first: Anthropic, OpenAI, another OpenAI-compatible service, or a model on your own network, with your own API key.</p>
+          <p className="text-[13px] text-zinc-400">
+            {IS_MOBILE
+              ? "Pick what answers: Anthropic, OpenAI or another service with your own API key, or a model on your own network."
+              : "Pick what answers: your ChatGPT plan, Anthropic, OpenAI or another service with your own API key, or a model on your own network."}
+          </p>
           <AiSettings embedded onChanged={setProviders} />
         </div>
       </div>
@@ -275,6 +280,8 @@ export const AiPage = ({ active, openSessions, serverNames }: Props) => {
           onBack={compact && shown ? () => void switchTo(null) : undefined}
           sessions={openSessions ?? {}}
           onContinued={(next) => { if (shown) setOpen(next); void reloadChats(); }}
+          onProviders={() => void reloadProviders()}
+          onOpenSettings={() => setSettingsOpen(true)}
           onOpenServer={openServer}
           onRunEvent={(e) => runEvent(id, e)}
           onBusy={(on) => onChatBusy(id, on)}

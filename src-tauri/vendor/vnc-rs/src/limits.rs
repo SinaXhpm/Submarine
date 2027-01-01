@@ -1,7 +1,9 @@
 use crate::{Rect, VncError};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-pub(crate) const MAX_PIXELS: usize = 8_294_400;
+// (Submarine) As many as 4096×4096, the largest canvas an iPhone draws: a 5K
+// screen (5120×2880), or two 4K ones side by side. Upstream stops at one 4K.
+pub(crate) const MAX_PIXELS: usize = 4096 * 4096;
 pub(crate) const MAX_DIMENSION: u16 = 8192;
 pub(crate) const MAX_COMPRESSED: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_TEXT: usize = 1024 * 1024;
@@ -17,6 +19,15 @@ pub(crate) fn dimensions(width: u16, height: u16) -> Result<(), VncError> {
         return Err(VncError::InvalidImageData);
     }
     Ok(())
+}
+
+/// (Submarine) The size of the whole screen, as the server gives it: one that
+/// is too large is an error of its own, that says so.
+pub(crate) fn screen(width: u16, height: u16) -> Result<(), VncError> {
+    if width == 0 || height == 0 {
+        return Err(VncError::InvalidImageData);
+    }
+    dimensions(width, height).map_err(|_| VncError::ScreenTooLarge(width, height))
 }
 
 pub(crate) fn rectangle(rect: &Rect, screen: (u16, u16)) -> Result<(), VncError> {

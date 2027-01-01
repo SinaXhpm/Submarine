@@ -114,7 +114,7 @@ pub async fn check_for_updates(include_beta: Option<bool>) -> Result<UpdateInfo,
     // Build a fresh client per call rather than holding state — this is
     // a one-shot probe, not a hot path. User-Agent is required by the
     // GitHub API; an empty/missing UA gets a 403.
-    let client = reqwest::Client::builder()
+    let client = crate::http_proxy::system(reqwest::Client::builder(), &url)
         .timeout(std::time::Duration::from_secs(6))
         .user_agent(concat!("submarine-app/", env!("CARGO_PKG_VERSION")))
         .build()

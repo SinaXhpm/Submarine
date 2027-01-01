@@ -111,6 +111,8 @@ export const NodeGrid = ({ servers, folders, credentials, serverTabs, recentServ
   // Deletions someone else's sync would have made here, held until the user
   // decides (see HeldDeletions).
   const deletionCount: number = (heldDeletions || []).length;
+  // Of those, what only the sync server says: the notice is about them, if any.
+  const unconfirmedCount: number = (heldDeletions || []).filter((d: any) => d.unconfirmed).length;
   const [deletionsOpen, setDeletionsOpen] = useState(false);
   const closeDeletions = useCallback(() => setDeletionsOpen(false), []);
   // Native window.confirm() is a silent no-op inside Tauri's Android WebView
@@ -1175,6 +1177,19 @@ export const NodeGrid = ({ servers, folders, credentials, serverTabs, recentServ
               }
             }}
           />
+          {search && (
+            <button
+              type="button"
+              // The box keeps the keyboard, to type the next name.
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => { setSearch(""); if (!isMobile) searchRef.current?.focus(); }}
+              aria-label={t("Clear search")}
+              title={t("Clear search")}
+              className="absolute right-1 top-1/2 -translate-y-1/2 h-8 w-8 sm:h-6 sm:w-6 rounded-md flex items-center justify-center text-zinc-500 hover:text-zinc-100 hover:bg-white/10 transition-colors outline-none focus-visible:ring-2 focus-visible:ring-primary/60"
+            >
+              <X size={14} />
+            </button>
+          )}
           {!search && !isMobile && (
             <kbd aria-hidden className="absolute right-2 top-1/2 -translate-y-1/2 px-1.5 rounded border border-white/10 text-[10px] leading-4 text-zinc-500 font-mono pointer-events-none">/</kbd>
           )}
@@ -1257,7 +1272,9 @@ export const NodeGrid = ({ servers, folders, credentials, serverTabs, recentServ
         <div role="status" className="w-full mb-4 shrink-0 flex items-center gap-3 rounded-lg border border-amber-400/25 bg-amber-400/[0.06] px-3 py-2 text-[12px] text-amber-100/90">
           <Trash2 size={14} className="text-amber-400 shrink-0" />
           <span className="flex-1 min-w-0">
-            {(heldDeletions || []).some((d: any) => d.emptied)
+            {unconfirmedCount > 0
+              ? tn(unconfirmedCount, "The sync server says an item was deleted or replaced, but nothing shows that one of the devices with this profile did it. It stays here until you decide.", "The sync server says {count} items were deleted or replaced, but nothing shows that one of the devices with this profile did it. They stay here until you decide.")
+              : (heldDeletions || []).some((d: any) => d.emptied)
               ? tn(deletionCount, "An item was deleted or emptied by someone you share this profile with. It stays here until you decide.", "{count} items were deleted or emptied by someone you share this profile with. They stay here until you decide.")
               : tn(deletionCount, "An item was deleted by someone you share this profile with. It stays here until you decide.", "{count} items were deleted by someone you share this profile with. They stay here until you decide.")}
           </span>

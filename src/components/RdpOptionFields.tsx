@@ -6,6 +6,7 @@ import {
   type RdpColors, type RdpEffects, type RdpNetwork, type RdpOptions, type RdpPreset, type RdpResolution, type RdpShareKind,
 } from "../util/rdpOptions";
 import { IS_WINDOWS } from "../util/platform";
+import { APPLE_KEYS } from "../util/shortcuts";
 import { tk, useT } from "../i18n";
 import { sentenceGap } from "../util/sentences";
 
@@ -72,6 +73,20 @@ export function RdpShareFields({ o, set, drives }: Fields & { drives: string[] }
         />
       )}
     </div>
+  );
+}
+
+// Whose the Windows key is while the desktop has the keyboard.
+export function RdpWindowsKeyField({ o, set }: Fields) {
+  const t = useT();
+  if (APPLE_KEYS) return null;
+  return (
+    <SwitchRow
+      label={t("Send the Windows key")}
+      hint={t("Off, the key is for this device only. On, the server gets it too, and this device may still open its own menu.")}
+      checked={o.windowsKey}
+      onChange={(windowsKey) => set({ windowsKey })}
+    />
   );
 }
 

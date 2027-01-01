@@ -13,6 +13,7 @@ import {
   RDP_BUILTIN_EXPERIMENTAL, RDP_CARD_IN_TAB_PREFIX, RDP_NO_NLA_PREFIX, RDP_PRESETS, describeRdpOptions, pinRdpAddress, rdpGraphics, rdpNeedsReconnect, rdpShare, readRdpOptions, writeRdpOptions,
   type RdpOptions,
 } from "../util/rdpOptions";
+import { APPLE_KEYS } from "../util/shortcuts";
 import { type PasteKeys, ServerCopyWatch, type WatchState, clipboardMark, pasteKeysOf, readLocalClipboard, takeServerCopy } from "../util/rdpClipboard";
 import { scancodeFor } from "../util/scancodes";
 import { useT, tn, tx } from "../i18n";
@@ -681,6 +682,7 @@ export default function RdpSessionView({ session, displayName, onClose, onStatus
     >
       <div className="max-w-2xl w-full mt-6 sm:mt-12">
         <AuthPrompts
+          active={isActiveView}
           fingerprintPrompt={fingerprintPrompt}
           kbiPrompt={kbiPrompt}
           kbiValues={kbiValues}
@@ -870,6 +872,7 @@ export default function RdpSessionView({ session, displayName, onClose, onStatus
             resizeCommand="rdp_builtin_resize"
             scale={opts.resolution}
             syncLocks
+            windowsKey={APPLE_KEYS || opts.windowsKey}
           />
           {(!connected || showLog) && (
             <div className="absolute inset-0 z-10 flex flex-col p-4 sm:p-8 bg-shade-0a0a0c/90">

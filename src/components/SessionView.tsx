@@ -1,11 +1,12 @@
 import { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo, memo } from "react";
-import { createPortal } from "react-dom";
+import { createPortal, flushSync } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { emitTo, listen } from "@tauri-apps/api/event";
 import { TerminalSquare, Folder, FolderUp, FolderSync, Network, AlertTriangle, Check, X, Play, Library, Info, Container, Plus, ChevronDown, SplitSquareHorizontal, Columns, Rows, RotateCw, Loader2, CircleSlash, PanelRight, PanelLeft, PanelBottom, PanelTop, Maximize2, Minimize2, UploadCloud, LogIn, Sparkles, AppWindow } from "lucide-react";
 import TerminalView from "./TerminalView";
 import { ANIMATED_ATTEMPTS, AttemptDots, Elapsed, ReconnectBar, ReconnectIcon, StageSteps, connectStage } from "./ReconnectStatus";
 import { AuthPrompts } from "./AuthPrompts";
+import { CopyLogButton } from "./CopyLog";
 import SftpWorkspace, { type OpenedSides, type SftpView } from "./SftpWorkspace";
 import { readAutoReconnect, readSendKeepalives } from "../util/sessionKeep";
 import { readStartFolderHere } from "../util/startFolders";
@@ -31,6 +32,7 @@ import { useConfirm } from "../ui/confirm";
 import { ErrorBoundary } from "../ui/ErrorBoundary";
 import { parseObjectList } from "../util/serverJson";
 import { heldAsShown, heldChanged } from "../util/held";
+import { segments } from "../util/hiddenChars";
 import { tk, tn, tx, useT } from "../i18n";
 import NotConnected from "./NotConnected";
 import { useWaitToConnect } from "../hooks/useWaitToConnect";
@@ -389,10 +391,11 @@ const TERM_OUT_PX = 60;
 const TAB_DRAG_PX = 6;
 
 // A server's on-connect commands as they are typed: a line each, blank
-// lines left out, each sent with Enter.
+// lines left out, each sent with Enter. A carriage return alone is an Enter to
+// the terminal too, so it starts a line here as well.
 function onConnectText(commands: string): string {
   return commands
-    .split(/\r?\n/)
+    .split(/\r\n|\r|\n/)
     .map((l) => l.trimEnd())
     .filter((l) => l.trim().length > 0)
     .join('\n') + '\n';
@@ -530,6 +533,8 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
       ? [...prev.slice(prev.length - LOG_CAP + 1), stamped]
       : [...prev, stamped]);
   };
+  // Why the session went, among the lines of the login before it.
+  const logDrop = (reason: string) => pushLog({ msg: t("{heading} — {reason}", { heading: t("Session disconnected"), reason }), type: "error" });
   // The connect-time log box follows new lines — kept scrolled to the bottom —
   // while the user is at the bottom. Scrolling up to read pauses that until
   // they scroll back down; a new attempt (logs cleared) follows again. Without
@@ -1182,6 +1187,26 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
     splitRatios,
     onClose,
   ]);
+  const closeTerminalRef = useRef(closeTerminal);
+  closeTerminalRef.current = closeTerminal;
+  // Whether something in this tab goes on without a terminal, or would be
+  // lost with it: the tab then stays when its last shell is left.
+  const rootRef = useRef<HTMLDivElement>(null);
+  const hasWork = async () =>
+    !!busyWhy(session.id)
+    || !!rootRef.current?.querySelector("[data-unsaved]")
+    || invoke<boolean>("session_has_work", { sessionId: session.id }).catch(() => true);
+  // The last terminal of the user's: the assistant's own doesn't keep a tab.
+  const isLastTerminal = (id: string) => !terminalsRef.current.some((x) => x.id !== id && !x.ai);
+  // A shell was left with `exit` or Ctrl+D, and Settings closes its terminal
+  // then (util/closeOnExit): the tab goes with the last one. Rendered at once:
+  // two that end together would each count the other as still open.
+  const closeExited = async (id: string) => {
+    if (isLastTerminal(id) && await hasWork()) return;
+    if (!mountedRef.current || isLeaving(session.id) || !terminalsRef.current.some((x) => x.id === id)) return;
+    if (isLastTerminal(id)) onClose();
+    else flushSync(() => closeTerminalRef.current(id));
+  };
   // "+" button's secondary menu — the arrow beside "+", or a right-click /
   // long-press on "+", so the primary click stays a fast "new tab" without
   // stealing the advanced flows (split view, compare across servers).
@@ -1435,6 +1460,7 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
     const reason = t("Connection lost");
     setStatus('disconnected');
     setDisconnectReason(reason);
+    logDrop(reason);
     resetSecondaryStatus();
     addLog(t("SSH_DISCONNECTED [{where}]: {message}", { where: session.serverName, message: reason }), "error");
     if (readAutoReconnect(session.serverUuid)) scheduleReconnect(1);
@@ -1507,8 +1533,8 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
   // A terminal's window was lost (a crash, a reload), and what it showed
   // with it: its shell goes too, and a new terminal takes its tab here.
   const freshTermRef = useRef(0);
-  const replaceLostRef = useRef<(id: string) => void>(null!);
-  replaceLostRef.current = (id) => {
+  const replaceLostRef = useRef<(id: string, note?: string) => void>(null!);
+  replaceLostRef.current = (id, note = t("A tab's window closed unexpectedly. The tab is back here.")) => {
     const term = terminals.find((x) => x.id === id);
     if (!term) return;
     invoke("close_terminal", { terminalId: id }).catch(() => {});
@@ -1518,7 +1544,7 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
     const fresh = `${session.id}-term-${Date.now()}-${++freshTermRef.current}`;
     setTerminals((prev) => prev.map((x) => (x.id === id ? { ...x, id: fresh, away: undefined } : x)));
     if (activeTab === id) setActiveTab(fresh);
-    showTermNote(t("A tab's window closed unexpectedly. The tab is back here."));
+    if (note) showTermNote(note);
   };
   // A terminal sent back from its window: its view here starts from what it
   // showed there. It shows at once, unless a split does.
@@ -1569,12 +1595,22 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
     for (const back of backs) void takeBackRef.current(back);
   };
   // A terminal ended in its window (closed there, or its shell did): its tab
-  // goes here too. Its view there closed the shell.
-  const endAwayRef = useRef<(id: unknown, label: unknown) => void>(null!);
-  endAwayRef.current = (id, label) => {
+  // goes here too. Its view there closed the shell. Left with `exit` as the
+  // last one of a tab with work on (`exited`), it's a new terminal here instead.
+  const endAwayRef = useRef<(id: unknown, label: unknown, exited?: boolean) => void>(null!);
+  endAwayRef.current = (id, label, exited) => {
     const index = terminals.findIndex((x) => x.id === id);
     const term = terminals[index];
     if (!term?.away || term.away !== label) return;
+    if (exited && isLastTerminal(term.id)) {
+      void hasWork().then((work) => {
+        if (!mountedRef.current || isLeaving(session.id)) return;
+        if (!isLastTerminal(term.id)) endAwayRef.current(term.id, label);
+        else if (work) replaceLostRef.current(term.id, "");
+        else onClose();
+      });
+      return;
+    }
     oscTitlesRef.current.delete(term.id);
     termFoldersRef.current.delete(term.id);
     if (terminals.length <= 1) {
@@ -1673,8 +1709,8 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
         else if (detachingRef.current.size) lostLabelsRef.current.add(label);
       }),
       listen<TermEnded>(TERM_ENDED, (e) => {
-        const { sessionId, terminalId, label } = e.payload ?? {};
-        if (sessionId === session.id && !isLeaving(session.id)) endAwayRef.current(terminalId, label);
+        const { sessionId, terminalId, label, exited } = e.payload ?? {};
+        if (sessionId === session.id && !isLeaving(session.id)) endAwayRef.current(terminalId, label, exited === true);
       }),
       // A new terminal asked for there opens here, in front.
       listen<{ sessionId?: unknown }>(TERM_NEW_ASKED, (e) => {
@@ -2007,7 +2043,9 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
           // These commands were set or changed elsewhere (a co-member, an
           // imported file) and this device hasn't allowed them: ask, never type
           // them unasked. Cancel has the focus, so a stray Enter is a no.
-          const dialogParams = { server: session.serverName, commands: cmds.trimEnd() };
+          // Hidden characters show as escapes, such as ⟨U+001B⟩: what is
+          // allowed is what gets typed.
+          const dialogParams = { server: session.serverName, commands: segments(cmds.trimEnd()).map((s) => s.text).join("") };
           confirmRef.current({
             title: t("Run the on-connect commands?"),
             message: session.runOnConnectEvery
@@ -2097,6 +2135,7 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
       const userInitiated = !!event.payload?.user_initiated;
       setStatus('disconnected');
       setDisconnectReason(reason);
+      logDrop(reason);
       resetSecondaryStatus();
       addLog(t("SSH_DISCONNECTED [{where}]: {message}", { where: session.serverName, message: reason }), "error");
       // User-initiated disconnect (right-click → Disconnect) should NOT
@@ -2118,17 +2157,23 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
     // good. We read from the ref so a password the user types into the
     // auth-retry input is picked up by later attempts inside this same effect
     // closure (the effect itself only runs once).
+    let gone = false;
     Promise.all([
       unlistenLog, unlistenPrompt, unlistenPromptDismiss, unlistenKbi, unlistenKbiDismiss,
       unlistenSftpOk, unlistenSftpFail, unlistenSftpDown, unlistenFwdOk, unlistenFwdFail, unlistenFwdDown,
       unlistenSuccess, unlistenFailed, unlistenDisconnected,
     ]).then(() =>
-      adopted
+      // The tab was closed first: its disconnect has been and gone, and
+      // nothing would end a connection made now.
+      gone
+        ? undefined
+        : adopted
         ? takeOver(adopted)
         : invoke("initiate_connection", { sessionId: session.id, serverId: session.serverId, customPassword: customPasswordRef.current || null, quickAuth: session.quickAuth || null, sessionRole: "primary", separateSessions: separateFwdRef.current, useSshAgent: readUseSshAgent(), sendKeepalives: readSendKeepalives(session.serverUuid) })
     ).catch(connectRefused);
 
     return () => {
+      gone = true;
       unlistenLog.then(f => f());
       unlistenPrompt.then(f => f());
       unlistenPromptDismiss.then(f => f());
@@ -2371,6 +2416,7 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
   // respond and the reconnect cycle spinning.
   const authPrompts = (
     <AuthPrompts
+      active={isActiveView}
       fingerprintPrompt={fingerprintPrompt}
       kbiPrompt={kbiPrompt}
       kbiValues={kbiValues}
@@ -2398,6 +2444,13 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
     >
       <div className="max-w-2xl w-full mt-6 sm:mt-12">
         {authPrompts}
+        {/* It covers the log. */}
+        <div className="mt-3 flex justify-end">
+          <CopyLogButton
+            lines={logs}
+            className="h-8 px-3 flex items-center gap-1.5 rounded-lg bg-white/5 text-zinc-300 hover:bg-white/10 hover:text-white text-xs font-semibold transition-colors"
+          />
+        </div>
       </div>
     </div>
   );
@@ -2473,6 +2526,11 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
               </p>
             </div>
             <div className="shrink-0 flex items-center gap-2">
+              <CopyLogButton
+                lines={logs}
+                className="h-8 px-2.5 sm:px-3 flex items-center gap-1.5 rounded-lg bg-white/5 text-zinc-300 hover:bg-white/10 hover:text-white text-xs font-semibold transition-colors"
+                wordClass="hidden sm:inline"
+              />
               {retryWaiting && (
                 <button
                   onClick={cancelReconnect}
@@ -2570,7 +2628,7 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
 
   // Connected State with Nested Tabs
   return (
-    <div className="relative flex-1 flex flex-col bg-background overflow-hidden animate-in fade-in">
+    <div ref={rootRef} className="relative flex-1 flex flex-col bg-background overflow-hidden animate-in fade-in">
       {/* Auth prompts during an AUTO-RECONNECT. The full-screen view above only
           renders on the first connect; once a reconnect cycle is running we
           show the terminal behind a slim banner, so the prompt floats over
@@ -3092,6 +3150,11 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
                 </div>
                 {trying && <span className="hidden sm:flex"><AttemptDots attempt={reconnectAttempt} running={isAttempting} animate={animate} /></span>}
                 <div className="shrink-0 flex items-center gap-1.5 sm:gap-2">
+                  <CopyLogButton
+                    lines={logs}
+                    className={`${btn} bg-white/5 text-zinc-300 hover:bg-white/10 hover:text-white`}
+                    wordClass="hidden sm:inline"
+                  />
                   {isWaiting && (
                     <button onClick={cancelReconnect} aria-label={t("Cancel")} title={t("Stop reconnecting")} className={`${btn} bg-white/5 text-zinc-300 hover:bg-white/10 hover:text-white`}>
                       <CircleSlash size={13} className="sm:hidden" /><span className="hidden sm:inline">{t("Cancel")}</span>
@@ -3221,6 +3284,7 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
                   onFolder={term.container ? undefined : onTerminalFolder}
                   onTitle={onTerminalTitle}
                   onClose={() => closeTerminal(term.id)}
+                  onExited={() => void closeExited(term.id)}
                   onNewTerminal={openNewTerminal}
                 />
                 )}

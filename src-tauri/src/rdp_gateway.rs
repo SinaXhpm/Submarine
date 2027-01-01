@@ -82,7 +82,7 @@ mod connect_part {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
-    use ironrdp_mstsgu::{GwClient, GwConnectTarget, GwErrorKind, GwExtendedAuthentication, STEP_LOGIN, STEP_LOGIN_ASKED_FOR, STEP_NO_LOGIN_YET};
+    use ironrdp_mstsgu::{GwClient, GwConnectTarget, GwErrorKind, GwExtendedAuthentication, ONLY_BASIC, STEP_LOGIN, STEP_LOGIN_ASKED_FOR, STEP_NO_LOGIN_YET};
     use ironrdp_tls::{CertificateValidation, CertificateValidationCallback};
     use zeroize::Zeroizing;
 
@@ -109,11 +109,13 @@ mod connect_part {
     type Seen = Arc<Mutex<Option<(Vec<u8>, String)>>>;
 
     /// The gateway's certificate, fetched with a TLS handshake of its own
-    /// that sends nothing else.
+    /// that sends nothing else. Through the proxy of `HTTPS_PROXY`, if one is
+    /// set, as the connection after it.
     pub async fn probe(host: &str, port: u16) -> Result<CertCheck, String> {
-        let tcp = match tokio::time::timeout(DIAL_LIMIT, tokio::net::TcpStream::connect((host, port))).await {
+        let endpoint = format!("{}:{port}", super::bracketed(host));
+        let tcp = match tokio::time::timeout(DIAL_LIMIT, ironrdp_mstsgu::dial_gateway(&endpoint)).await {
             Ok(Ok(s)) => s,
-            Ok(Err(e)) => return Err(format!("Couldn't reach the RD Gateway {}: {e}", super::bracketed(host))),
+            Ok(Err(e)) => return Err(unreached_text(host, &e)),
             Err(_) => return Err(format!("The RD Gateway {} didn't answer within 15 seconds", super::bracketed(host))),
         };
         let seen: Seen = Arc::new(Mutex::new(None));
@@ -133,6 +135,15 @@ mod connect_part {
             (Ok(Err(e)), None) => Err(format!("TLS with the RD Gateway failed: {e}")),
             (Err(_), None) => Err("The RD Gateway didn't finish TLS within 15 seconds".into()),
         }
+    }
+
+    /// Why there is no connection to the gateway: in the system's own words,
+    /// where it has some, and whether it was at the proxy.
+    pub(super) fn unreached_text(host: &str, e: &ironrdp_mstsgu::Error) -> String {
+        let detail = e.report().to_string();
+        let through = if failing_step(&detail) == Some("the proxy") { " through the proxy set in HTTPS_PROXY" } else { "" };
+        let why = std::error::Error::source(e).map(|cause| cause.to_string()).unwrap_or(detail);
+        format!("Couldn't reach the RD Gateway {}{through}: {why}", super::bracketed(host))
     }
 
     /// Who vouches for a certificate, for the tab's log: an antivirus or a
@@ -230,6 +241,7 @@ mod connect_part {
             | GwErrorKind::UnsupportedExtendedAuthentication(GwExtendedAuthentication::PluggableAuthentication) => {
                 "The RD Gateway asks for a smart card or another sign-in this client doesn't support.".into()
             }
+            _ if detail.contains(ONLY_BASIC) => "The RD Gateway only takes the password as it is (HTTP Basic). Submarine doesn't send it that way: the login goes with NTLM, which keeps the password from the gateway. Turn on NTLM or Negotiate at the gateway.".into(),
             // The gateway ended the connection at the login instead of
             // answering it: what Windows' does with one that isn't tied to its
             // certificate (#475). Ours is, so something on the way shows the
@@ -517,8 +529,16 @@ mod transport_tests {
                 Some((scheme.to_string(), der(token)))
             });
             seen.lock().unwrap().requests.push((method.clone(), header("upgrade").is_some()));
+            // This one signs in inside the tunnel (`answers`, kind 3).
+            if header("authorization").as_deref() == Some("SSPI_NTLM") {
+                return Some(method);
+            }
             let answer = match offered {
                 None => unauthorized(schemes),
+                Some((scheme, _)) if scheme == "Basic" => {
+                    seen.lock().unwrap().logins.push((scheme, false));
+                    return Some(method);
+                }
                 Some((scheme, token)) => {
                     // NTLM's message, inside SPNEGO's when the scheme is Negotiate.
                     let at = token.windows(8).position(|w| w == b"NTLMSSP\0").expect("an NTLM message");
@@ -584,8 +604,20 @@ mod transport_tests {
     fn answers(got: &[u8], server: Server, seen: &Mutex<Seen>) -> Vec<Vec<u8>> {
         let mut seen = seen.lock().unwrap();
         match got[0] {
-            // The handshake: no error, version 1.0.
-            1 => vec![packet(2, &[0, 0, 0, 0, 1, 0, 0, 0, 0, 0])],
+            // The handshake: no error, version 1.0, and the login the client is after.
+            1 => vec![packet(2, &[0, 0, 0, 0, 1, 0, 0, 0, got[12], got[13]])],
+            // A login inside the tunnel: the challenge for NTLM's first message, and an empty
+            // answer to its last, or an error when that isn't tied to CERT.
+            3 => {
+                if got[14 + 8] == 1 {
+                    let challenge = der(CHALLENGE);
+                    let length = u16::try_from(challenge.len()).unwrap().to_le_bytes();
+                    return vec![packet(3, &[&[0; 4][..], &length, &challenge].concat())];
+                }
+                let tied = got.windows(16).any(|w| w == BINDING);
+                seen.logins.push(("SSPI_NTLM".to_string(), tied));
+                vec![packet(3, &if tied { [0; 6] } else { [0x0C, 0x03, 0x09, 0x80, 0, 0] })]
+            }
             // The tunnel, and the right to it.
             4 => match server {
                 // The notice comes with it: field 0x10, its length, the text.
@@ -730,6 +762,48 @@ mod transport_tests {
         assert!(seen.requests.iter().any(|(method, _)| method == "rdg_in_data"), "{:?}", seen.requests);
     }
 
+    // The gateway picks it (MS-TSGU's extended authentication), and could
+    // have picked it to get a login that is tied to nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_login_inside_the_tunnel_is_tied_to_the_gateway_too() {
+        for then in [SignedIn::WebSocket, SignedIn::TwoRequests] {
+            let gateway = gateway(&["SSPI_NTLM", "NTLM"], then, Server::Echoes).await;
+            let mut tunnel = open(&gateway).await.unwrap_or_else(|e| panic!("{then:?}: {e}"));
+            tunnel.write_all(b"hello").await.unwrap();
+            let mut back = [0; 5];
+            tunnel.read_exact(&mut back).await.unwrap();
+            assert_eq!(&back, b"hello");
+            assert_eq!(gateway.seen.lock().unwrap().logins, [("SSPI_NTLM".to_string(), true)], "{then:?}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_certificate_is_looked_at_before_anything_is_asked() {
+        let gateway = gateway(&["NTLM"], SignedIn::WebSocket, Server::Echoes).await;
+        let super::CertCheck::Untrusted { der: shown, .. } = super::probe("127.0.0.1", gateway.port).await.unwrap() else {
+            panic!("a throwaway certificate is trusted");
+        };
+        assert!(shown == der(CERT));
+        assert!(gateway.seen.lock().unwrap().requests.is_empty());
+        // Where nothing listens, the system says why.
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+        let said = super::probe("127.0.0.1", closed).await.err().unwrap();
+        assert!(said.starts_with("Couldn't reach the RD Gateway 127.0.0.1: ") && said.contains("os error"), "{said}");
+    }
+
+    #[test]
+    fn the_proxy_is_read_as_other_programs_read_it() {
+        let proxy = |value: &str| ironrdp_mstsgu::test_support::proxy_summary("gw.example.com", Some(value), None, None, None);
+        for http in ["proxy.lan:3128", "http://proxy.lan:3128", " http://proxy.lan:3128/ ", "http://user:secret@proxy.lan:3128"] {
+            assert_eq!(proxy(http).unwrap().as_deref(), Some("http://proxy.lan:3128"), "{http}");
+        }
+        assert_eq!(proxy("socks5h://proxy.lan").unwrap().as_deref(), Some("socks5h://proxy.lan:1080"));
+        for none in ["", "  "] {
+            assert_eq!(proxy(none).unwrap(), None);
+        }
+        assert!(proxy("ftp://proxy.lan").is_err());
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_login_the_gateway_turns_down_is_offered_once() {
         for schemes in [&["Negotiate", "NTLM"][..], &["Negotiate"]] {
@@ -740,6 +814,17 @@ mod transport_tests {
                 assert_eq!(gateway.seen.lock().unwrap().logins.len(), 1, "a second try could lock the account");
             }
         }
+    }
+
+    // HTTP Basic is the password itself, for whoever answers for the gateway.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_password_is_never_sent_as_it_is() {
+        let gateway = gateway(&["Basic realm=\"gw\""], SignedIn::WebSocket, Server::Echoes).await;
+        let Err(said) = open(&gateway).await else { panic!("it signed in with Basic") };
+        assert!(said.contains("HTTP Basic"), "{said}");
+        let seen = gateway.seen.lock().unwrap();
+        assert!(seen.logins.is_empty(), "{:?}", seen.logins);
+        assert_eq!(seen.requests.len(), 1, "it isn't asked again");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

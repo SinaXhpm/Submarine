@@ -620,6 +620,9 @@ pub async fn ssh_docker_logs_start(
     let close_event = format!("docker-logs-closed-{}", stream_id_clone);
     let streams_map = streams.streams.clone();
 
+    // Held until the entry is in: a stream that ends at once takes its entry
+    // out at its end, and would do so before there is one, which then stays.
+    let mut running = streams.streams.lock().await;
     // tokio::spawn (not tauri::async_runtime::spawn) so we get a native
     // JoinHandle and its `.abort_handle()` — we want to be able to stop
     // the stream from another command later via DockerStreams.
@@ -643,41 +646,11 @@ pub async fn ssh_docker_logs_start(
         let flush_timer = tokio::time::sleep_until(park());
         tokio::pin!(flush_timer);
         let mut armed = false;
-        // Emit only the complete-UTF-8 PREFIX per streaming flush and KEEP any
-        // trailing incomplete multibyte sequence in `out` so the next read can
-        // finish it — decoding the whole buffer lossily each flush would turn a
-        // character split across a flush boundary (the 30ms tick or the size cap)
-        // into replacement chars. A genuinely invalid byte is drained lossily so
-        // a malformed stream can't stall the buffer. `final_flush` emits the whole
-        // remainder (the stream is ending; a trailing partial will never arrive).
         let flush_logs = |out: &mut Vec<u8>, final_flush: bool| {
-            if out.is_empty() { return; }
-            if final_flush {
-                let s = String::from_utf8_lossy(&out[..]).into_owned();
-                let _ = app_clone.emit(&event_name, s);
-                out.clear();
-                return;
+            let text = take_text(out, final_flush);
+            if !text.is_empty() {
+                let _ = app_clone.emit(&event_name, text);
             }
-            let take = match std::str::from_utf8(&out[..]) {
-                Ok(_) => out.len(),
-                Err(e) => match e.error_len() {
-                    // Incomplete tail: keep it buffered for the next read.
-                    None => e.valid_up_to(),
-                    // Invalid bytes never complete — emit through them lossily and
-                    // drain so `out` can't stall/grow on a malformed stream.
-                    Some(bad) => {
-                        let end = e.valid_up_to() + bad;
-                        let s = String::from_utf8_lossy(&out[..end]).into_owned();
-                        let _ = app_clone.emit(&event_name, s);
-                        out.drain(..end);
-                        return;
-                    }
-                },
-            };
-            if take == 0 { return; } // only a partial char buffered so far
-            let s = String::from_utf8_lossy(&out[..take]).into_owned();
-            let _ = app_clone.emit(&event_name, s);
-            out.drain(..take);
         };
         loop {
             tokio::select! {
@@ -709,12 +682,65 @@ pub async fn ssh_docker_logs_start(
         map.remove(&stream_id_clone);
     });
 
-    streams
-        .streams
-        .lock()
-        .await
-        .insert(stream_id, (session_id, handle.abort_handle()));
+    running.insert(stream_id, (session_id, handle.abort_handle()));
     Ok(())
+}
+
+/// Takes what can be shown now out of `out`. The start of a character that isn't
+/// all here yet stays in it for the next read to finish, unless this is the
+/// `last` of the stream. Bytes that are no text at all (a container that logs
+/// Latin-1, or binary) show as the replacement character and never hold back
+/// what follows them.
+fn take_text(out: &mut Vec<u8>, last: bool) -> String {
+    let end = out.len() - if last { 0 } else { unfinished_char(out) };
+    let text = String::from_utf8_lossy(&out[..end]).into_owned();
+    out.drain(..end);
+    text
+}
+
+/// How many bytes at the end of `b` are the start of a UTF-8 character whose
+/// rest isn't there: 0 to 3.
+fn unfinished_char(b: &[u8]) -> usize {
+    for (k, &c) in b.iter().rev().take(3).enumerate() {
+        let len = match c {
+            0x80..=0xBF => continue,
+            0xC2..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF4 => 4,
+            _ => 1,
+        };
+        return if len > k + 1 { k + 1 } else { 0 };
+    }
+    0
+}
+
+#[cfg(test)]
+mod log_text_tests {
+    use super::take_text;
+
+    #[test]
+    fn a_character_cut_in_two_waits_for_its_rest() {
+        let mut out = "a€".as_bytes()[..3].to_vec();
+        assert_eq!(take_text(&mut out, false), "a");
+        out.push(0xAC);
+        assert_eq!(take_text(&mut out, false), "€");
+        assert!(out.is_empty());
+        out.extend(&"😀".as_bytes()[..3]);
+        assert_eq!(take_text(&mut out, false), "");
+        // The stream ends there: it shows as what it is.
+        assert_eq!(take_text(&mut out, true), "\u{FFFD}");
+        assert!(out.is_empty());
+    }
+
+    // One bad byte a flush went out, and the rest waited: a container logging
+    // Latin-1 fell further behind with each line.
+    #[test]
+    fn bytes_that_are_no_text_hold_nothing_back() {
+        let mut out = b"caf\xe9 1\ncaf\xe9 2\n\xff\xfe\x80\x80\x80\x80\nend\n".to_vec();
+        let text = take_text(&mut out, false);
+        assert!(text.starts_with("caf\u{FFFD} 1\ncaf\u{FFFD} 2\n") && text.ends_with("\nend\n"), "{text:?}");
+        assert!(out.is_empty());
+    }
 }
 
 #[tauri::command]

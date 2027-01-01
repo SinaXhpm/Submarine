@@ -869,17 +869,27 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Fills a one-place queue until the piece written last doesn't fit, and
+    /// says how much was given to it. Not a fixed number of pieces: the thread
+    /// kept up with all of them at times, or took the last one.
+    fn write_too_much(log: &mut SessionLog) -> usize {
+        let piece = vec![b'a'; 2048];
+        let mut given = 0;
+        while given < 2000 * piece.len() || log.skipped == 0 {
+            log.write(&piece);
+            given += piece.len();
+            assert!(given < 1 << 30, "the thread took everything, or is gone");
+        }
+        given
+    }
+
     #[test]
     fn what_doesnt_fit_the_queue_is_counted_in_the_log() {
         let dir = temp_dir("skip");
         let path = dir.join("s.log");
         let target = Target { mode: Mode::Text, path: path.clone(), append: false, header: String::new() };
         let (mut log, thread) = SessionLog::start_with(target, 1, |_| {});
-        // 4 MB at once into a one-place queue: some doesn't fit.
-        let piece = vec![b'a'; 2048];
-        for _ in 0..2000 {
-            log.write(&piece);
-        }
+        let given = write_too_much(&mut log);
         // Once the thread has caught up, the next piece goes in after the note.
         std::thread::sleep(Duration::from_millis(300));
         log.write(b"\nend\n");
@@ -887,7 +897,7 @@ mod tests {
         thread.unwrap().join().unwrap();
         let written = fs::read_to_string(&path).unwrap();
         assert!(written.ends_with("of output not logged: the log file was too slow ===\n\nend\n"), "{}", &written[written.len().saturating_sub(200)..]);
-        assert!(written.len() < 2000 * 2048);
+        assert!(written.len() < given);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -897,10 +907,7 @@ mod tests {
         let path = dir.join("s.log");
         let target = Target { mode: Mode::All, path: path.clone(), append: false, header: String::new() };
         let (mut log, thread) = SessionLog::start_with(target, 1, |_| {});
-        let piece = vec![b'a'; 2048];
-        for _ in 0..2000 {
-            log.write(&piece);
-        }
+        write_too_much(&mut log);
         drop(log);
         thread.unwrap().join().unwrap();
         let written = fs::read_to_string(&path).unwrap();

@@ -11,7 +11,7 @@ import '@xterm/xterm/css/xterm.css';
 import { ClipboardPaste, Copy, KeyRound, TextSelect } from 'lucide-react';
 import { useIsNarrow } from '../hooks/useViewport';
 import { MobileKeyBar, ModifiersState, ModKey, SpecialKey } from './MobileKeyBar';
-import { useBroadcast } from '../ui/broadcast';
+import { takesPasteAsBlock, useBroadcast } from '../ui/broadcast';
 import HistorySearchOverlay from './HistorySearchOverlay';
 import { DEFAULT_FONT_STACK, fontFamilyCss, keepInPinchRange, pinchFontSize, readFontFamily, readFontSize, requestFontSize } from '../util/terminalFont';
 import { readScrollback } from '../util/terminalScrollback';
@@ -35,6 +35,7 @@ import { hardwareKeyboardAttached } from '../util/hardwareKeyboard';
 import { useConfirm } from '../ui/confirm';
 import { parseOsc1337, parseOsc7, type ShellFolder } from '../util/shellFolder';
 import { titleReporter, type TitleReporter } from '../util/terminalTitle';
+import { readCloseOnExit } from '../util/closeOnExit';
 import { tn, useT } from '../i18n';
 import { readClipboardText, copyText } from '../util/clipboard';
 import { copyFromServer, osc52Copies, parseOsc52, readServerCopy, takeServerCopyHint } from '../util/osc52';
@@ -44,16 +45,37 @@ import { exportTerminal, holdTerminalOutput, isLeaving, markLeaving, releaseTerm
 // prompt? Used to skip command-history capture so typed secrets (sudo, su,
 // mysql -p, ssh/gpg passphrase) aren't persisted into searchable history. At a
 // no-echo prompt the output still ENDS with the prompt text because the user's
-// keystrokes were never echoed back. We strip ANSI colour/OSC sequences first
-// and only match when the prompt is the trailing content.
+// keystrokes were never echoed back, or with a star for each (sudo's
+// pwfeedback) and "\b \b" for each one taken back. We strip ANSI colour/OSC
+// sequences first and only match when the prompt is the trailing content. What
+// it asks for may come with a colon of its own ("Password for
+// 'https://me@example.com': "), and in the server's language.
+const ASKS_FOR_SECRET = new RegExp(
+  "(?:pass ?word|pass ?phrase|passcode|verification code|one-time|\\b(?:pin|otp|secret|token)\\b"
+  + "|passwor[dt]|kennwort|mot de passe|phrase (?:de passe|secrète)|contraseña|frase de contraseña|senha|parola|wachtwoord|lösenord|adgangskode"
+  + "|passord|salasana|has[łl]o|heslo|jelszó|şifre|пароль|密[码碼]|口令|パスワード|パスフレーズ|암호|비밀번호|पासवर्ड|كلمة (?:السر|المرور)|گذرواژه|رمز عبور|סיסמה|mật khẩu)"
+  + "[^\\n]*[:：]$",
+  "i",
+);
+const plainOutput = (out: string): string => out
+  .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "") // OSC …BEL/ST
+  .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "")          // CSI …final
+  .replace(/[\r\n]+/g, "\n");
 const looksLikePasswordPrompt = (out: string): boolean => {
-  const clean = out
-    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "") // OSC …BEL/ST
-    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "")          // CSI …final
-    .replace(/[\r\n]+/g, "\n");
-  const tail = clean.slice(-160);
-  return /(?:password|passphrase)\b[^:\n]*:\s*$/i.test(tail);
+  const clean = plainOutput(out);
+  // Back to the prompt itself, past whatever stands for the typed keys: a
+  // corrected password leaves several characters for each of its own.
+  let end = clean.length;
+  while (end > 0 && /[\s*\x08]/.test(clean[end - 1])) end--;
+  return ASKS_FOR_SECRET.test(clean.slice(Math.max(0, end - 160), end));
 };
+// Does the output end with `typed`? Then the server showed it, and it is no
+// secret, whatever the words in it: "scp token.json web1:" reads like a prompt.
+const echoed = (out: string, typed: string): boolean =>
+  typed.trim() !== "" && plainOutput(out).trimEnd().endsWith(typed.trim());
+// Is there a prompt with nothing typed at it yet, for a saved password to go to?
+const awaitsPassword = (out: string, typed: string): boolean =>
+  looksLikePasswordPrompt(out) && !/[*\x08]\s*$/.test(plainOutput(out)) && !echoed(out, typed);
 
 // What the terminal says by itself, not what was typed: its answers to a
 // program's questions (device attributes, status, cursor position, a mode, a
@@ -289,6 +311,7 @@ const TerminalView = ({
   onFolder,
   onTitle,
   onClose,
+  onExited,
   onNewTerminal,
 }: {
   sessionId: string;
@@ -381,6 +404,9 @@ const TerminalView = ({
   onTitle?: (terminalId: string, title: string) => void;
   /// Closes the parent session tab.
   onClose?: () => void;
+  /// The shell was left (`exit`, Ctrl+D), Settings closes its terminal then
+  /// (util/closeOnExit), and its connection is still up: the parent closes it.
+  onExited?: () => void;
   /// Opens another terminal in the parent session.
   onNewTerminal?: () => void;
 }) => {
@@ -458,6 +484,8 @@ const TerminalView = ({
   // The xterm setup effect lives for the terminal's entire lifetime.
   // Keep the latest close callback available without rebuilding xterm.
   const onCloseRef = useRef(onClose);
+  const onExitedRef = useRef(onExited);
+  onExitedRef.current = onExited;
   onCloseRef.current = onClose;
 
   const onNewTerminalRef = useRef(onNewTerminal);
@@ -572,7 +600,7 @@ const TerminalView = ({
   // let the user broadcast to a single foreign session, which is
   // technically fine but almost always a footgun ("wait, why did that
   // command run there instead of here?"). 2+ makes the intent explicit.
-  const broadcastInput = (bytes: number[]) => {
+  const broadcastTargets = (): string[] => {
     const bcast = broadcastRef.current;
     // Fan out ONLY when the source session is itself one of the armed
     // targets. Without this guard, typing into an unrelated session (not in
@@ -580,15 +608,15 @@ const TerminalView = ({
     // for the focused server would silently execute on the broadcast group.
     // Requiring the source to be a member makes "this pane broadcasts to the
     // group" the explicit, safe model.
-    if (bcast.enabled && bcast.targetSessionIds.size >= 2 && bcast.targetSessionIds.has(sessionId)) {
-      for (const targetSid of bcast.targetSessionIds) {
-        if (targetSid === sessionId) continue; // skip source; already written
-        const targetTid = bcast.sessionTerminalMap[targetSid];
-        if (!targetTid) continue; // target has no live terminal — silently skip
-        // Fire-and-forget fan-out: a dead target just drops it.
-        writeTerminal(targetTid, bytes);
-      }
-    }
+    if (!bcast.enabled || bcast.targetSessionIds.size < 2 || !bcast.targetSessionIds.has(sessionId)) return [];
+    return [...bcast.targetSessionIds]
+      .filter((sid) => sid !== sessionId) // skip source; already written
+      .map((sid) => bcast.sessionTerminalMap[sid])
+      .filter(Boolean); // target has no live terminal — silently skip
+  };
+  // Fire-and-forget fan-out: a dead target just drops it.
+  const broadcastInput = (bytes: number[]) => {
+    for (const tid of broadcastTargets()) writeTerminal(tid, bytes);
   };
 
   // Buffer keystrokes locally so we can log "the command line the user
@@ -873,12 +901,22 @@ const TerminalView = ({
   // nowhere from here on, while everything else on screen still looks alive.
   // Not said for a connection that dropped: the banner and the badge do that.
   useEffect(() => {
+    let gone = false;
     const off = listen(`terminal-closed-${terminalId}`, (e: any) => {
       if (!e.payload?.shell_ended || frozenRef.current) return;
       shellEndedRef.current = true;
       xtermRef.current?.write("\r\n\x1b[33m" + t("── this shell has ended; + opens a new terminal ──") + "\x1b[0m\r\n");
+      if (e.payload.exited && !attachOnly && readCloseOnExit()) void closeWithShell();
     });
-    return () => { off.then((f) => f()); };
+    // A server that goes down ends its shells first and the connection right
+    // after: then the terminal stays, for the reconnect.
+    const closeWithShell = async () => {
+      await new Promise((r) => setTimeout(r, 300));
+      if (!localShell && !(await invoke<boolean>('session_link_up', { sessionId: shellConnRef.current }).catch(() => false))) return;
+      if (gone || !shellEndedRef.current || frozenRef.current) return;
+      onExitedRef.current?.();
+    };
+    return () => { gone = true; off.then((f) => f()); };
   }, [terminalId]);
 
   // Move keyboard focus into this terminal's xterm. Shared by the
@@ -1326,6 +1364,9 @@ const TerminalView = ({
 
     // Its shell is this view's (shellViews).
     if (!attachOnly) shellViews.set(terminalId, viewRef.current);
+    // For a paste that is broadcast to it from another terminal.
+    const pasteAsBlock = () => term.modes.bracketedPasteMode;
+    if (!attachOnly) takesPasteAsBlock.set(terminalId, pasteAsBlock);
     // Came from another window: its shell is open already, and it starts
     // with what it showed there, at the size it had there (the fit below
     // gives it this window's).
@@ -1499,7 +1540,8 @@ const TerminalView = ({
         bytes = Array.from(new TextEncoder().encode(data));
       }
       writeTerminal(terminalId, bytes);
-      if (!TERMINAL_REPLY.test(data)) broadcastInput(bytes);
+      // (A paste is wrapped for this program: pasteText sends it to the others.)
+      if (!TERMINAL_REPLY.test(data) && !pastingRef.current) broadcastInput(bytes);
 
       // ── Command history capture (best-effort) ────────────────────────────
       // Bufffer up bytes until we see a CR (Enter), then log the accumulated
@@ -1530,7 +1572,8 @@ const TerminalView = ({
           // prompt — otherwise sudo/su/mysql -p/gpg secrets land verbatim in
           // searchable history. The onData handler can't see the PTY echo
           // mode, so we infer it from the remote output tail.
-          if (!pasted && line.length >= 3 && !looksLikePasswordPrompt(recentOutputRef.current)) {
+          const out = recentOutputRef.current;
+          if (!pasted && line.length >= 3 && (!looksLikePasswordPrompt(out) || echoed(out, line))) {
             invoke('cmd_history_add', {
               serverId: serverId > 0 ? serverId : null,
               serverName: serverName || "",
@@ -1777,11 +1820,14 @@ const TerminalView = ({
     // lands, so this asks first and shows what would run. With the mode on,
     // the program takes the paste as one block and nothing runs by itself; a
     // single line with a trailing newline runs as one command, as anywhere.
-    const askLinesRun = (lines: string[], okLabel: string): Promise<boolean> => {
+    // `elsewhere`: it is so in a session the paste is broadcast to, not here.
+    const askLinesRun = (lines: string[], okLabel: string, elsewhere = false): Promise<boolean> => {
       const preview = lines.slice(0, 4).map((l) => (l.length > 70 ? `${l.slice(0, 70)}…` : l)).join('\n');
       return confirmRef.current({
         title: tn(lines.length, 'Paste {count} line?', 'Paste {count} lines?'),
-        message: t("The program here doesn't take a paste as one block, so each line runs as soon as it lands:\n\n{preview}", { preview }) + (lines.length > 4 ? `\n${t('… and {count} more', { count: lines.length - 4 })}` : ''),
+        message: (elsewhere
+          ? t("This also goes to a session whose program doesn't take a paste as one block, so there each line runs as soon as it lands:\n\n{preview}", { preview })
+          : t("The program here doesn't take a paste as one block, so each line runs as soon as it lands:\n\n{preview}", { preview })) + (lines.length > 4 ? `\n${t('… and {count} more', { count: lines.length - 4 })}` : ''),
         okLabel,
         safeDefault: true,
       });
@@ -1795,7 +1841,12 @@ const TerminalView = ({
       if (text !== raw) notify(t('Control characters left out of the paste'));
       if (!text) return;
       const lines = pasteLines(text);
-      if (lines.length > 1 && !term.modes.bracketedPasteMode && !(await askLinesRun(lines, t('Paste')))) return;
+      if (lines.length > 1) {
+        const here = term.modes.bracketedPasteMode;
+        const everywhere = here && broadcastTargets().every((tid) => takesPasteAsBlock.get(tid)?.());
+        if (!everywhere && !(await askLinesRun(lines, t('Paste'), here))) return;
+        if (disabledRef.current) return;
+      }
       // Hand the text to xterm's own paste path instead of writing it raw to
       // the PTY. xterm collapses CRLF / lone LF to a single CR (one Enter per
       // line break — a Windows clipboard's `\r\n` would otherwise be two) and,
@@ -1805,13 +1856,24 @@ const TerminalView = ({
       // vim treated every pasted line as typed input and auto-indented each
       // one on top of the previous (#56), and a shell ran each pasted line the
       // moment it arrived. Going through xterm also routes the paste through
-      // onData like every other input, so broadcast sees it like a keyboard
-      // paste; `pastingRef` keeps it out of history and the armed modifiers.
+      // onData like every other input; `pastingRef` keeps it out of history
+      // and the armed modifiers.
       pastingRef.current = true;
       try {
         term.paste(text);
       } finally {
         pastingRef.current = false;
+      }
+      // To the broadcast's other sessions the same way, each wrapped or not as
+      // the program there wants it: this one's markers would be typed text to
+      // a plain sh, and every line after them a command.
+      // One line that waits at the prompt here waits there too: a line break
+      // at its end would run it at once in a plain sh, with nothing asked.
+      const typed = text.replace(/\r?\n/g, '\r');
+      const waits = lines.length === 1 && term.modes.bracketedPasteMode;
+      for (const tid of broadcastTargets()) {
+        const data = takesPasteAsBlock.get(tid)?.() ? `\x1b[200~${typed}\x1b[201~` : waits ? typed.replace(/\r$/, '') : typed;
+        if (data) writeTerminal(tid, Array.from(new TextEncoder().encode(data)));
       }
       if (toast) notify(t('Pasted'));
     };
@@ -2615,7 +2677,7 @@ const TerminalView = ({
         const txt = new TextDecoder().decode(data.length > PROMPT_TAIL ? data.subarray(data.length - PROMPT_TAIL) : data);
         const combined = recentOutputRef.current + txt;
         recentOutputRef.current = combined.length > 512 ? combined.slice(-512) : combined;
-        showPasswordButton(looksLikePasswordPrompt(recentOutputRef.current));
+        showPasswordButton(awaitsPassword(recentOutputRef.current, commandBufRef.current));
       } catch { /* decode hiccup on a split multibyte chunk — ignore */ }
     });
     // What was held for it while it moved comes once it listens here.
@@ -2869,6 +2931,7 @@ const TerminalView = ({
         // once it's open (keepShell): the close below comes too early for it.
         releaseInputRef.current?.(false);
         if (shellViews.get(terminalId) === viewRef.current) shellViews.delete(terminalId);
+        if (takesPasteAsBlock.get(terminalId) === pasteAsBlock) takesPasteAsBlock.delete(terminalId);
         if (!moved) {
           invoke('close_terminal', { terminalId }).catch(console.error);
           closeOwn();

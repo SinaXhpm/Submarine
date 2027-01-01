@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Check, ChevronDown, Copy, Download, FileEdit, FileText, Folder, HelpCircle, ShieldAlert, Square, TerminalSquare, Trash2, Undo2, Upload, X, Pencil } from "lucide-react";
+import { Check, ChevronDown, Copy, Download, FileEdit, FileText, Folder, HelpCircle, Loader2, ShieldAlert, Square, TerminalSquare, Trash2, Undo2, Upload, X, Pencil } from "lucide-react";
 import { ExactSegments, ExactText, HiddenWarnings } from "./ExactText";
 import { LineDiff } from "./LineDiff";
 import { inspect, segments } from "../../util/hiddenChars";
@@ -91,6 +91,8 @@ interface Props {
   canAlways: boolean;
   onDecide: (answer: Answer) => Promise<void>;
   onStop?: () => void;
+  /** Stop was pressed; the command is still ending. */
+  stopping?: boolean;
   /** `path`: the file as the card shows it, which Undo checks against its log entry. */
   onUndo?: (actionId: number, path: string) => void;
   /** This change was undone: it can't be undone again. */
@@ -196,7 +198,7 @@ const LABELS: Record<string, string> = {
 /** A question is no call on a server: its own card, with no gate buttons. */
 export const ToolCard = (p: Props) => (p.call.tool === ASK_TOOL ? <QuestionCard call={p.call} live={p.live} onDecide={p.onDecide} /> : <ActCard {...p} />);
 
-const ActCard = ({ call, live, canAlways, onDecide, onStop, onUndo, undone, serverName }: Props) => {
+const ActCard = ({ call, live, canAlways, onDecide, onStop, stopping, onUndo, undone, serverName }: Props) => {
   const waiting = live && call.needs === "approval" && !call.how && !call.record;
   const running = live && !!call.how && !call.record;
   const r = call.record;
@@ -243,9 +245,17 @@ const ActCard = ({ call, live, canAlways, onDecide, onStop, onUndo, undone, serv
   const label = isCommand ? "Command" : LABELS[call.tool] ?? (isDelete ? "Delete file" : call.tool);
   const red = !!call.red && (waiting || mode === "again");
   const border = red ? "border-rose-500/50" : waiting ? "border-amber-500/40" : "border-white/10";
-  const output = stripAnsi(call.out + (call.err ? (call.out && !call.out.endsWith("\n") ? "\n" : "") + call.err : ""));
-  const lines = output.split("\n");
-  const shown = full ? output : lines.slice(0, 20).join("\n");
+  // Up to LIVE_CAP of text: worked out again only when it changed, not each
+  // time the card draws (twice a second while it runs).
+  const output = useMemo(
+    () => stripAnsi(call.out + (call.err ? (call.out && !call.out.endsWith("\n") ? "\n" : "") + call.err : "")),
+    [call.out, call.err],
+  );
+  const { outputLines, head } = useMemo(() => {
+    const lines = output.split("\n");
+    return { outputLines: lines.length, head: lines.slice(0, 20).join("\n") };
+  }, [output]);
+  const shown = full ? output : head;
   const state = r?.state;
   const stateText = !r ? null : state === "done" ? null : state === "denied" ? "denied" : state === "refused" ? "refused" : state === "skipped" ? "skipped" : state === "stopped" ? "stopped" : state === "interrupted" ? "interrupted" : "failed";
 
@@ -384,7 +394,7 @@ const ActCard = ({ call, live, canAlways, onDecide, onStop, onUndo, undone, serv
             <span>Running · {call.started ? Math.floor((now - call.started) / 1000) : 0} s{isCopy && progress ? ` · ${progress}` : ""}</span>
             {onStop && (
               <button type="button" onClick={onStop} className="ml-auto h-10 sm:h-8 px-2.5 rounded-lg text-[11.5px] font-semibold border border-rose-500/40 text-rose-300 hover:bg-rose-500/10 flex items-center gap-1">
-                <Square size={10} fill="currentColor" /> Stop
+                {stopping ? <><Loader2 size={11} className="animate-spin" /> Stopping…</> : <><Square size={10} fill="currentColor" /> Stop</>}
               </button>
             )}
           </div>
@@ -397,9 +407,9 @@ const ActCard = ({ call, live, canAlways, onDecide, onStop, onUndo, undone, serv
               <div className="relative">
                 <pre className="max-h-80 overflow-auto rounded-lg bg-black/30 border border-white/5 px-2 py-1.5 font-mono text-[11.5px] text-zinc-300 whitespace-pre-wrap break-all" dir="ltr">{shown}</pre>
                 <div className="flex items-center gap-2 mt-1">
-                  {lines.length > 20 && (
+                  {outputLines > 20 && (
                     <button type="button" onClick={() => setFull((f) => !f)} className="min-h-10 sm:min-h-0 text-[11px] text-zinc-500 hover:text-zinc-300">
-                      {full ? "Show less" : `Show all ${lines.length} lines`}
+                      {full ? "Show less" : `Show all ${outputLines} lines`}
                     </button>
                   )}
                   <button type="button" onClick={() => void copyText(output).catch(() => {})} className="ml-auto min-h-10 sm:min-h-0 text-[11px] text-zinc-500 hover:text-zinc-300 flex items-center gap-1">

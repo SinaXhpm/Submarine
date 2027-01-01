@@ -87,3 +87,70 @@ async fn valid_modes_and_persistent_compression_preserve_pixels() {
         assert_eq!(pixels, expected);
     }
 }
+
+/// A `width`x1 update of raw tiles.
+fn raw_row(width: u16) -> Vec<u8> {
+    let (mut data, mut n) = (Vec::new(), 0u32);
+    for x in 0..width {
+        if x % 64 == 0 {
+            data.push(0);
+        }
+        n = n.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        data.extend_from_slice(&[(n >> 16) as u8, (n >> 24) as u8, 7]);
+    }
+    data
+}
+
+fn packet(compressor: &mut flate2::Compress, data: &[u8]) -> Vec<u8> {
+    let mut output = Vec::with_capacity(data.len() * 2 + 1024);
+    compressor
+        .compress_vec(data, &mut output, flate2::FlushCompress::Sync)
+        .unwrap();
+    let mut packet = (output.len() as u32).to_be_bytes().to_vec();
+    packet.extend(output);
+    packet
+}
+
+async fn row(decoder: &mut Decoder, mut packet: &[u8], width: u16) -> Result<Vec<u8>, VncError> {
+    let pixels = Mutex::new(Vec::new());
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        width,
+        height: 1,
+    };
+    decoder
+        .decode(&PixelFormat::rgba(), &rect, &mut packet, &|event| {
+            if let VncEvent::RawImage(_, tile) = event {
+                pixels.lock().unwrap().extend(tile);
+            }
+            async { Ok(()) }
+        })
+        .await?;
+    Ok(pixels.into_inner().unwrap())
+}
+
+#[tokio::test]
+async fn updates_of_every_length_leave_the_stream_in_step() {
+    let mut compressor = flate2::Compress::new(flate2::Compression::fast(), true);
+    let mut decoder = Decoder::new();
+    // Around the 16 KiB the decoder inflates at a time, with a tile's first
+    // byte in every 64 pixels of three, and past it.
+    for width in (1..=64).chain(5400..5520).chain([8192]) {
+        let data = raw_row(width);
+        let packet = packet(&mut compressor, &data);
+        let pixels = row(&mut decoder, &packet, width).await;
+        let pixels = pixels.unwrap_or_else(|e| panic!("{width}: {e}"));
+        let expected: Vec<u8> = data
+            .chunks(1 + 64 * 3)
+            .flat_map(|tile| tile[1..].chunks(3))
+            .flat_map(|p| [p[0], p[1], p[2], 255])
+            .collect();
+        assert!(pixels == expected, "{width}");
+    }
+    // A byte more than the picture takes would be read as the next one's start.
+    let mut data = raw_row(8);
+    data.push(0);
+    let packet = packet(&mut compressor, &data);
+    assert!(row(&mut decoder, &packet, 8).await.is_err());
+}

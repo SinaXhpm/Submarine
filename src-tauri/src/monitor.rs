@@ -2105,7 +2105,8 @@ mod probe_tests {
         let out = sh.wait_with_output().unwrap();
         let text = String::from_utf8_lossy(&out.stdout);
         let snap = parse_probe(&text, "u", &customs, false).unwrap();
-        assert!(snap.load1 >= 0.0 && text.contains("\nLOAD "), "{text}");
+        // (With nothing after it where there is no /proc, as on macOS.)
+        assert!(snap.load1 >= 0.0 && text.contains("\nLOAD"), "{text}");
         assert_eq!(snap.custom_text.get("bad").map(String::as_str), Some(""), "{text}");
         assert_eq!(snap.custom_text["comment"], "7");
         assert_eq!(snap.custom_text["stdin"], "read");

@@ -27,13 +27,15 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::process::{ChildStdin, ChildStdout};
 
 /// Lines of standard error shown in the connect log; more are counted, not shown.
 const MAX_LOGGED_LINES: usize = 40;
 /// The longest standard-error line kept.
 const MAX_LINE_CHARS: usize = 300;
+/// The most of its standard error read as one line.
+const MAX_LINE_BYTES: u64 = 8 * 1024;
 /// Lines kept for the failure reason.
 const TAIL_LINES: usize = 4;
 
@@ -212,11 +214,21 @@ pub(crate) fn spawn(
         let outcome = Arc::clone(&outcome);
         let program = program.clone();
         tokio::spawn(async move {
-            let mut lines = tokio::io::BufReader::new(stderr).lines();
+            let mut stderr = tokio::io::BufReader::new(stderr);
             let mut shown = 0usize;
             let mut hidden = 0usize;
-            while let Ok(Some(line)) = lines.next_line().await {
-                let line: String = line.trim_end().chars().take(MAX_LINE_CHARS).collect();
+            // Read to its end whatever it says: once nobody reads it, a program
+            // that goes on writing there stops, and the connection with it. So
+            // no line needs to be UTF-8 (a Windows program writes its language's
+            // code page), nor to end (a progress bar): each piece is a line.
+            let mut raw = Vec::new();
+            loop {
+                raw.clear();
+                match (&mut stderr).take(MAX_LINE_BYTES).read_until(b'\n', &mut raw).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                let line: String = String::from_utf8_lossy(&raw).trim_end().chars().take(MAX_LINE_CHARS).collect();
                 if line.is_empty() {
                     continue;
                 }
@@ -497,6 +509,28 @@ mod tests {
         let d = watch.describe().expect("it ended");
         assert!(d.contains("hello from stderr"), "{d}");
         assert!(watch.outcome.lock().unwrap().exit.is_some(), "the process was stopped");
+    }
+
+    // What it writes to standard error needs to be neither UTF-8 nor lines, and
+    // however much it is, it is read, so the program goes on.
+    #[tokio::test]
+    async fn standard_error_that_is_no_text_does_not_stop_the_command() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let noisy = if cfg!(windows) {
+            "powershell -NoProfile -Command \"$b=[byte[]](,0xE9*300000); $e=[Console]::OpenStandardError(); $e.Write($b,0,$b.Length); $e.Write([byte[]](10,111,107,10),0,4); $i=[Console]::OpenStandardInput(); $o=[Console]::OpenStandardOutput(); $i.CopyTo($o)\""
+        } else {
+            "sh -c 'head -c 300000 /dev/zero | tr \"\\000\" \"\\351\" >&2; echo >&2; echo ok >&2; cat'"
+        };
+        let logged = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&logged);
+        let (mut stream, _watch) = spawn(noisy, move |l| sink.lock().unwrap().push(l)).expect("starts");
+        stream.write_all(b"hello").await.unwrap();
+        stream.flush().await.unwrap();
+        let mut buf = [0u8; 5];
+        tokio::time::timeout(std::time::Duration::from_secs(20), stream.read_exact(&mut buf)).await.unwrap().unwrap();
+        assert_eq!(&buf, b"hello");
+        let logged = logged.lock().unwrap();
+        assert!(!logged.is_empty() && logged.iter().all(|l| l.chars().count() < MAX_LINE_CHARS + 100), "{}", logged.len());
     }
 
     // Windows can't start it at all; on Unix the shell starts and says so as

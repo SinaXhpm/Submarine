@@ -14,7 +14,7 @@ const RELEASES_URL = `${REPO_URL}/releases`;
 const APP_STORE_URL = "https://apps.apple.com/app/id6825098521";
 const ISSUES_URL = `${REPO_URL}/issues`;
 const ECHOES = "https://echoes.sinaxhpm.com";
-const POLICY_DATE = "2026-12-10";
+const POLICY_DATE = "2027-01-01";
 // The date at the top of the terms of use.
 const TERMS_DATE = "2026-11-14";
 
@@ -489,7 +489,7 @@ ${site.translationNote(lang, "delete", t)}
 
 > ${stripTags(fill(t.home.description, v, "llms"))}
 
-Submarine is a free, open-source (MIT) remote-access client by Sina Xhpm: SSH terminal, two-pane SFTP, FTP and FTPS, port forwarding, folder mirror, a built-in RDP client, VNC and Telnet, and from version 0.5 an optional AI assistant that uses your own AI provider (Anthropic, OpenAI, OpenAI-compatible services, Ollama, LM Studio) and access for AI agents such as Claude Code over MCP. For Windows 10/11, macOS (Apple Silicon; Intel too from version 0.5), Linux and Android 7.0+, and for iPhone and iPad (iOS 15+); iPhone, iPad and Mac also from the App Store (${APP_STORE_URL}). From version 0.5 the app is in ${appLangs.length} languages (${appLangs.map((a) => a.name).join(", ")}). Built with Rust and Tauri. No ads, no analytics, no paid plan; the optional encrypted sync service is free within limits (${FACTS.limitMb} MB of encrypted data, ${FACTS.limitItems.toLocaleString("en")} items and ${FACTS.limitProfiles} profiles per account).
+Submarine is a free, open-source (MIT) remote-access client by Sina Xhpm: SSH terminal, two-pane SFTP, FTP and FTPS, port forwarding, folder mirror, a built-in RDP client, VNC and Telnet, and from version 0.5 an optional AI assistant that uses your own AI provider (your ChatGPT plan, Anthropic, OpenAI, OpenAI-compatible services, Ollama, LM Studio) and access for AI agents such as Claude Code over MCP. For Windows 10/11, macOS (Apple Silicon; Intel too from version 0.5), Linux and Android 7.0+, and for iPhone and iPad (iOS 15+); iPhone, iPad and Mac also from the App Store (${APP_STORE_URL}). From version 0.5 the app is in ${appLangs.length} languages (${appLangs.map((a) => a.name).join(", ")}). Built with Rust and Tauri. No ads, no analytics, no paid plan; the optional encrypted sync service is free within limits (${FACTS.limitMb} MB of encrypted data, ${FACTS.limitItems.toLocaleString("en")} items and ${FACTS.limitProfiles} profiles per account).
 
 ## Features
 

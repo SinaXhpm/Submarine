@@ -31,14 +31,14 @@
 - **Serial consoles** — a USB serial adapter or a console (rollover) cable to a switch or router opens in a terminal tab, with the speed, parity and flow control you set and a Send break button (Windows, macOS, Linux)
 - **In 15 languages** — English, Deutsch, Español, Français, Italiano, Polski, Português (Brasil), Türkçe, Русский, Українська, हिन्दी, 日本語, 한국어, 中文（简体）and 中文（繁體）; it follows the system's language, or pick one in Settings → Language
 - **One window, many tools per server** — terminal, SFTP, tunnels, folder mirror, Docker, live server info and a command library, all around the same session
-- **An AI assistant, if you want one** — chat about a server in its AI tab with your own AI provider (Anthropic, OpenAI, an OpenAI-compatible service or a model on your own machine); it reads and edits files and runs commands at the permission level you pick, and its file changes can be undone
+- **An AI assistant, if you want one** — chat about a server in its AI tab with your own AI provider (your ChatGPT plan, Anthropic, OpenAI, an OpenAI-compatible service or a model on your own machine); it reads and edits files and runs commands at the permission level you pick, and its file changes can be undone
 - **Access for AI agents** — an agent on your computer, such as Claude Code, can work on your servers through Submarine over MCP: you approve each access, and it never gets a password, a key or the server's address
 - **Watch many servers at once** — split view for two sessions, a **Wall** pinboard for any terminals across hosts, and **broadcast input** to several sessions at once
 - **Works with your existing SSH setup** — reads `~/.ssh/config` (Include, Match, ProxyJump, ProxyCommand, IdentityFile, certificates), logs in with keys from **ssh-agent / Pageant / the Windows OpenSSH agent**, trusts your `known_hosts`
 - **Native and cross-platform** — Windows, macOS (one app for Apple Silicon and Intel, also on the [Mac App Store](https://apps.apple.com/app/id6825098521?platform=mac)), Linux (`.deb` / `.rpm` / Arch / AppImage) and Android, plus iPhone and iPad from the [App Store](https://apps.apple.com/app/id6825098521), and the same encrypted vault on all of them
 - **Encrypted profiles** — Argon2id + AES-256-GCM on your device; open a profile with **Windows Hello** or an **Android fingerprint** if you turn that on
 - **Optional cloud sync** — records are encrypted before upload; use the hosted server, or [point Submarine at your own](#cloud-sync-optional)
-- **Import from anywhere** — Termius (straight from the app on your computer), PuTTY `.reg`, MobaXterm `.mxtsessions`, FileZilla, OpenSSH config and Submarine JSON exports
+- **Import from anywhere** — Termius (straight from the app on your computer), PuTTY `.reg`, MobaXterm `.mxtsessions`, FileZilla, WinSCP, MTPuTTY, OpenSSH config and Submarine JSON exports
 - **Honest about risk** — Telnet, plain FTP and plain VNC are labelled *not encrypted*, and the built-in RDP client is marked *experimental*
 
 ## Screenshots
@@ -168,12 +168,14 @@ Most SSH clients feel like they were built a decade ago and never updated. Subma
 - **Five server types**: SSH, FTP and FTPS, Telnet, VNC and RDP — one list, one vault
 - **Cards or a list**: each server shows its kind of connection, its login and port, and a dot when its tab is open
 - **Jump hosts and proxies** per server: another saved server as a jump host (reached through its own proxy, if it has one), or a SOCKS5 or HTTP proxy
-- **Import** from Termius, PuTTY `.reg`, MobaXterm `.mxtsessions`, an OpenSSH config, or a Submarine JSON export; **generate a key** right from the server form
+- **Import** from Termius, PuTTY `.reg`, MobaXterm `.mxtsessions`, WinSCP and MTPuTTY (with their saved passwords), an OpenSSH config, or a Submarine JSON export; **generate a key** right from the server form
 - **Import from Termius**: Termius has no export, so Submarine reads the hosts from the Termius app on your computer (Windows, macOS, Linux) with their logins, passwords, keys, groups (as folders), proxies and port forwards (saved stopped), plus the host keys Termius already trusts and your snippets (into the Library), using the key Termius keeps in your system's keychain; nothing is written anywhere but your encrypted vault. On a phone, or from the Mac App Store version, paste a CSV in Termius's import-template columns instead
 - **Quick connect** for a host you haven't saved yet — it is added to your root folder (with what you typed, password or key included), so remove it afterwards if you don't want it kept
 - **Autostart**: flag a server and it opens and connects when the app launches
+- **Open a server from a terminal, a shortcut or a script** (on a computer): `submarine --connect "my server"`, with the server's name or address. It opens in the Submarine that is already running, else Submarine starts; a locked profile asks for its password first. If your terminal doesn't find the program, give its full path: `submarine.exe` in the install folder, or `/Applications/Submarine.app/Contents/MacOS/submarine` on a Mac
 - **Per-server notes** and **per-server commands** (or commands for all servers); a command can be **secret** (hidden until you show it, and run, never pasted) and carry **tags**
 - **Folders in the Library**: a tag is a folder, and `Web/Nginx` is a folder in another one. Search in one folder or in all of them, drag a command onto a folder, rename a folder with everything in it, give a folder a colour and an icon
+- **Variables in commands**: `systemctl restart {{service:nginx}}` asks for `service` when you run or paste it, with `nginx` filled in, and shows the finished command before it is sent; `{{service}}` has no default
 - **Import and export commands** as CSV or JSON, with their titles, tags and folders; commands you already have aren't added twice, and secret ones are only written to a file when you tick them
 
 ### Login methods
@@ -210,7 +212,7 @@ Most SSH clients feel like they were built a decade ago and never updated. Subma
 - **Compare** the local and the remote folder by name, size and time
 - Drag and drop between panes, from your file manager, and onto folders; **multi-select** with Ctrl/Shift-click, Select-All and Ctrl+A
 - **Archive** a selection and **extract** zip or tar files, in both panes
-- **Live edit** — double-click a remote file to open it in your editor; saves upload back automatically
+- **Live edit** — double-click a remote file to open it in your editor; saves upload back automatically, and an edit that couldn't be uploaded is kept on this computer
 - **Overwrite confirmation** for uploads and downloads, with "apply to all" for batches
 - Per-pane filter with `*` and `?` wildcards, folder **bookmarks per server**, a **start folder** for each side in the server's settings (or the folder you used last), columns you can drag wider or narrower, an **Owner** column, a path bar with clickable parts, chmod / chown (permissions grid)
 - **Root mode through sudo** for file operations
@@ -232,7 +234,7 @@ Pick a local folder, pick a remote folder, and Submarine keeps them in sync.
 - **Two-way initial sync** that compares size and content hash, not just timestamps
 - **Live watcher** — every save, create, rename or delete on the local folder reaches the server
 - **Conflict resolution per mirror**: **Local wins** (default), **Remote wins** or **Newer wins**; **excludes** such as `node_modules` and `*.log`
-- **Soft delete** — removed files move to `.submarine-trash/` on the server
+- **Soft delete** — removed files move to `.submarine-trash/` on the server, where what was deleted together is in one folder and keeps its path
 - A mirrored folder that goes away deletes nothing on the server, and a dry-run preview calls out what would be overwritten before each start
 
 ### Port forwarding
@@ -243,7 +245,7 @@ Pick a local folder, pick a remote folder, and Submarine keeps them in sync.
 
 ### Remote desktops: VNC, RDP and Telnet
 
-- **VNC** opens as the remote screen in the tab, directly or through an SSH server, on the PC and on the phone (touch, zoom, a keyboard button). Tight, ZRLE, TRLE, CopyRect and Raw encodings; the desktop takes the tab's size where the server allows it. **Speed and quality** per server on this device: the encoding, the colours (full, 16 or 8 bits), the most updates a second and the resolution, with quick choices (Standard, Less data, Least data). The **clipboard** is shared both ways, as plain ASCII text (links, commands): classic VNC carries no more. Plain VNC is **not encrypted**, and the form, the list and the tab say so.
+- **VNC** opens as the remote screen in the tab, directly or through an SSH server, on the PC and on the phone (touch, zoom, a keyboard button). Tight, ZRLE, CopyRect and Raw encodings; the desktop takes the tab's size where the server allows it. **Speed and quality** per server on this device: the encoding, the colours (full, 16 or 8 bits), the most updates a second and the resolution, with quick choices (Standard, Less data, Least data). The **clipboard** is shared both ways, as plain ASCII text (links, commands): classic VNC carries no more. Plain VNC is **not encrypted**, and the form, the list and the tab say so.
 - **RDP** opens in **this computer's RDP app** by default (Windows Remote Desktop Connection, Remmina or FreeRDP's SDL client on Linux, the system handler on macOS), with per-server full-screen, window size, clipboard and drive-sharing options kept on this device. Through an SSH server it gets the same loopback address every time, and Remote Desktop Connection on Windows gets the saved password (encrypted with DPAPI in its `.rdp` file, which is deleted once read). The **built-in RDP client** (in the tab, on the PC and the phone) is **experimental** and opt-in; its certificate is pinned like an SSH host key and checked before anything secret is sent. It also needs **NLA** (the server proves it knows the password before the client sends it): a server that answers "TLS only" is refused with nothing sent, unless you allow that one server ("Allow without NLA"). It shares the **clipboard** (text, both ways) and, on the PC, **files**: a folder or a whole drive, read only or not, which the server sees as `\\tsclient\<name>`; on a Windows server, **Open it on the server** in the tab's Files panel types its address into Run. **Speed and quality** per server: colours (32, 24 or 16 bits), desktop effects, the network's speed, RemoteFX and the resolution, with quick choices (Best picture, Balanced, Less data).
 - **Both remote screens** have a **connection mark** in the tab's bar (Good, Fair, Weak or Not answering, with the round trip, the data rates and the session's bytes; on a weak link it offers to use less data), change their speed and quality from the tab, and **pause while the tab is hidden** (on by default), so a tab nobody looks at sends no picture.
 - **Telnet** opens in a terminal tab, directly or through an SSH server, with proper option negotiation. It is **not encrypted** and says so.
@@ -266,7 +268,7 @@ A read-only inspection pane for the active session — no terminal commands need
 
 Off until you set it up in Settings → AI assistant.
 
-- **Your own provider**: Anthropic, OpenAI, another OpenAI-compatible service (OpenRouter, DeepSeek, Groq, Google Gemini and others) or a model on your own machine (Ollama, LM Studio). Keys and chats are kept in the profile, encrypted, and requests go straight from the app to the provider — nothing goes through a service of Submarine's
+- **Your own provider**: Anthropic, OpenAI, another OpenAI-compatible service (OpenRouter, DeepSeek, Groq, Google Gemini and others) or a model on your own machine (Ollama, LM Studio). On a computer, *Continue with ChatGPT* uses your ChatGPT Plus or Pro plan instead of an API key. Keys, sign-ins and chats are kept in the profile, encrypted, and requests go straight from the app to the provider — nothing goes through a service of Submarine's
 - **Where**: an **AI tab** in each SSH and FTP session, and an **AI page** with all chats. A chat can change model or provider midway
 - **What it can do**: read files and folders, write and edit files (the diff is shown first) and, on SSH servers, run commands. The **AI terminal** shows each command and its output as it runs. On an FTP server it works with files only
 - **Permission levels, per server**: Suggest only, Ask for every command, **Ask** (the default: commands it can prove only read run by themselves), Auto, and Full access (never saved; its "I'm sure" button waits 5 seconds before it can be pressed). Every file change is listed in **Activity** and can be undone there
@@ -383,7 +385,7 @@ Built for Android 7.0 (API 24) and newer, on phones, tablets and Android-on-Chro
 
 **The AI assistant and AI agents (optional)**
 
-- The assistant sends a chat to the AI provider you added, and nowhere else: your messages, and what it reads and does on the server in that chat. The app asks before the first message goes out, and removes private keys from what is sent. Providers, keys and chats stay in the profile, encrypted.
+- The assistant sends a chat to the AI provider you added, and nowhere else: your messages, and what it reads and does on the server in that chat. The app asks before the first message goes out, and removes private keys from what is sent. Providers, keys, sign-ins and chats stay in the profile, encrypted.
 - AI agents on your computer reach Submarine through a pipe or socket that only your user account can open, never over the network. Each access needs your approval in Submarine's window, lasts 8 hours at most, and ends when you revoke it, lock the profile or close the app. An agent never receives passwords, keys or the server's address.
 - The details, including what is kept on your device, are in the [privacy policy](PRIVACY.md).
 
@@ -392,7 +394,7 @@ Built for Android 7.0 (API 24) and newer, on phones, tablets and Android-on-Chro
 - No analytics SDK, no crash reporter and no advertising calls.
 - When the profile page opens, Submarine makes **one anonymous request to the GitHub releases API** to see whether a newer version exists (the request carries the app name and version, nothing else). There is a button to run the same check by hand.
 - If you sign in to cloud sync, it talks to the sync server (`submarine.sinaxhpm.com`, or the one you chose).
-- If you add an AI provider and use the assistant, it talks to that provider.
+- If you add an AI provider and use the assistant, it talks to that provider. Signing in with ChatGPT opens OpenAI's page in your browser, and the app talks to OpenAI's sign-in service (`auth.openai.com`).
 
 **Other defences:** a strict Content Security Policy, a minimal Tauri permission ACL, and no shell or filesystem plugin exposed to the UI. The Windows build is not code-signed (see [Install](#install)); the Android APK is signed, and the App Store builds are signed by Apple's process.
 
@@ -426,7 +428,7 @@ Yes, from version 0.5: an FTP server opens in a tab with the same file browser a
 
 ### Does Submarine have an AI assistant?
 
-Yes, from version 0.5, and it's off until you set it up in Settings → AI assistant. It uses your own AI provider — Anthropic, OpenAI, an OpenAI-compatible service, or a local model through Ollama or LM Studio — and works on a server from that session's AI tab, at the permission level you choose. Nothing goes to a provider until you add one and send a message.
+Yes, from version 0.5, and it's off until you set it up in Settings → AI assistant. It uses your own AI provider — your ChatGPT plan, Anthropic, OpenAI, an OpenAI-compatible service, or a local model through Ollama or LM Studio — and works on a server from that session's AI tab, at the permission level you choose. Nothing goes to a provider until you add one and send a message.
 
 ### Can Claude Code or another AI agent use my servers through Submarine?
 

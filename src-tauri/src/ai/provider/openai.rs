@@ -11,8 +11,12 @@
 //! every output item is sent back as it came, in order: the model keeps its
 //! reasoning across tool calls. A reasoning item that came without it can't
 //! go back, and is left out.
+//!
+//! The same API answers on a ChatGPT plan (`chatgpt.rs`), with rules of its
+//! own: tools come in a namespace, the output limit isn't taken, and the model
+//! list has another shape.
 
-use super::{n, plain_header, s, secret_header, Endpoint, Ev, HttpRequest, ModelInfo, ProviderError, Reply, Request, Stop, Usage, MAX_REPLY_TEXT};
+use super::{n, plain_header, s, secret_header, Endpoint, Ev, HttpRequest, Kind, ModelInfo, ProviderError, Reply, Request, Stop, Usage, MAX_REPLY_TEXT};
 use crate::ai::canon::{Block, Role, Turn};
 use crate::ai::sse;
 use serde_json::{json, Map, Value};
@@ -22,12 +26,17 @@ pub const DROPPABLE: &[(&str, &str)] = &[
     ("summary", "reasoning.summary"),
     // An organization that isn't verified: "…to generate reasoning summaries".
     ("reasoning summaries", "reasoning.summary"),
-    // A model that doesn't reason refuses the encrypted reasoning asked for.
-    // It is left out for that model only (`include_key`).
-    ("encrypted content is not supported", "include"),
+    // A model that doesn't reason refuses the encrypted reasoning asked for,
+    // and another account's can't be read. It is left out for that model only
+    // (`include_key`).
+    ("encrypted content", "include"),
     ("reasoning", "reasoning"),
     ("max_output_tokens", "max_output_tokens"),
 ];
+
+/// The namespace the tools are in on a ChatGPT plan, which takes none
+/// outside one.
+pub const NAMESPACE: &str = "submarine";
 
 /// What a refused `include` is remembered by. One model refuses it, not the
 /// provider: its other models still need it.
@@ -58,8 +67,17 @@ pub fn build(ep: &Endpoint, req: &Request) -> Result<HttpRequest, String> {
     if include {
         body.insert("include".into(), json!(["reasoning.encrypted_content"]));
     }
+    let plan = ep.kind == Kind::ChatGpt;
     if let Some(tools) = req.tools {
-        body.insert("tools".into(), tools_for(tools));
+        let list = tools_for(tools);
+        body.insert(
+            "tools".into(),
+            if plan {
+                json!([{"type": "namespace", "name": NAMESPACE, "description": "Submarine's tools: the user's servers and files, and questions to the user.", "tools": list}])
+            } else {
+                list
+            },
+        );
         body.insert("tool_choice".into(), json!("auto"));
     }
     let effort = req.settings.effort.as_deref().filter(|e| !e.is_empty());
@@ -76,7 +94,7 @@ pub fn build(ep: &Endpoint, req: &Request) -> Result<HttpRequest, String> {
         }
     }
     if let Some(max) = req.settings.max_tokens {
-        if !dropped("max_output_tokens") {
+        if !plan && !dropped("max_output_tokens") {
             body.insert("max_output_tokens".into(), json!(max));
         }
     }
@@ -234,6 +252,24 @@ pub fn model_info(m: &Value) -> Option<ModelInfo> {
     Some(ModelInfo { id: id.to_string(), name: None, context: None, max_output: None, efforts: vec![] })
 }
 
+/// A model in a ChatGPT plan's list, when it is one to offer. The context
+/// size and the effort levels are read where the list has them; OpenAI's
+/// guide promises only the names.
+pub fn plan_model_info(m: &Value) -> Option<ModelInfo> {
+    let id = m.get("slug")?.as_str().filter(|s| !s.is_empty())?;
+    if m.get("visibility").and_then(Value::as_str) != Some("list") {
+        return None;
+    }
+    let efforts = m.get("supported_reasoning_levels").and_then(Value::as_array).into_iter().flatten().filter_map(|l| l.as_str().or_else(|| l.get("effort")?.as_str()));
+    Some(ModelInfo {
+        id: id.to_string(),
+        name: m.get("display_name").and_then(Value::as_str).filter(|n| !n.is_empty()).map(str::to_string),
+        context: m.get("context_window").and_then(Value::as_u64),
+        max_output: None,
+        efforts: efforts.map(str::to_string).collect(),
+    })
+}
+
 pub fn models_headers(ep: &Endpoint) -> Result<Vec<(&'static str, reqwest::header::HeaderValue)>, String> {
     let key = ep.key.as_ref().ok_or("[AI] NO_KEY: this provider has no API key")?;
     Ok(vec![("authorization", secret_header(&format!("Bearer {}", key.as_str()))?), ("accept", plain_header("application/json"))])
@@ -242,7 +278,7 @@ pub fn models_headers(ep: &Endpoint) -> Result<Vec<(&'static str, reqwest::heade
 #[cfg(test)]
 mod tests {
     use super::super::profile::Profile;
-    use super::super::{drop_key, parse_error, Kind, Settings};
+    use super::super::{drop_key, parse_error, Settings};
     use super::*;
     use std::collections::HashSet;
 
@@ -268,6 +304,40 @@ mod tests {
     }
 
     #[test]
+    fn a_chatgpt_plan_gets_namespaced_tools_and_no_output_limit() {
+        let st = Settings { model: "gpt-6.1-sol".into(), effort: Some("high".into()), max_tokens: Some(9000), show_reasoning: true, fallback: true };
+        let dropped = HashSet::new();
+        let tools = json!([{"name": "read_file", "description": "d", "input_schema": {"type": "object"}}]);
+        let req = Request { system: "sys", tools: Some(&tools), history: vec![json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]})], settings: &st, caps: None, dropped: &dropped };
+        let b = build(&Endpoint { kind: Kind::ChatGpt, ..ep() }, &req).unwrap().body;
+        assert_eq!((b["tools"].as_array().unwrap().len(), &b["tools"][0]["type"], &b["tools"][0]["name"]), (1, &json!("namespace"), &json!(NAMESPACE)));
+        assert_eq!(b["tools"][0]["tools"][0], json!({"type": "function", "name": "read_file", "description": "d", "parameters": {"type": "object"}}));
+        assert_eq!((&b["store"], &b["stream"], &b["instructions"]), (&json!(false), &json!(true), &json!("sys")));
+        assert!(b["input"].is_array());
+        // What OpenAI's guide says this route refuses.
+        for field in ["background", "conversation", "max_output_tokens", "max_tool_calls", "metadata", "moderation", "previous_response_id", "prompt", "prompt_cache_retention", "safety_identifier", "temperature", "top_logprobs", "top_p", "truncation", "user"] {
+            assert!(b.get(field).is_none(), "{field}");
+        }
+        // Signed out there is nothing to send it with.
+        assert!(build(&Endpoint { kind: Kind::ChatGpt, key: None, ..ep() }, &req).is_err());
+    }
+
+    #[test]
+    fn a_plans_models_are_the_ones_openai_shows() {
+        let list = json!([
+            {"slug": "gpt-6.1-sol", "display_name": "GPT-6.1 Sol", "visibility": "list", "context_window": 400000, "supported_reasoning_levels": [{"effort": "low"}, {"effort": "high"}]},
+            {"slug": "gpt-old", "visibility": "list"},
+            {"slug": "internal", "display_name": "x", "visibility": "hide"},
+            {"id": "gpt-6.1"}
+        ]);
+        let got: Vec<ModelInfo> = list.as_array().unwrap().iter().filter_map(plan_model_info).collect();
+        assert_eq!(got.len(), 2);
+        assert_eq!((got[0].id.as_str(), got[0].name.as_deref(), got[0].context), ("gpt-6.1-sol", Some("GPT-6.1 Sol"), Some(400000)));
+        assert_eq!(got[0].efforts, ["low", "high"]);
+        assert_eq!((got[1].id.as_str(), got[1].name.as_deref(), got[1].efforts.len()), ("gpt-old", None, 0));
+    }
+
+    #[test]
     fn a_refused_include_is_left_out_for_that_model_only() {
         let body = |model: &str, dropped: &HashSet<String>| {
             let st = Settings { model: model.into(), effort: Some("high".into()), max_tokens: None, show_reasoning: true, fallback: true };
@@ -278,6 +348,9 @@ mod tests {
         let e = parse_error(400, r#"{"error":{"message":"Encrypted content is not supported with this model.","type":"invalid_request_error","param":"include"}}"#, None, None);
         let field = e.droppable_field(DROPPABLE).unwrap();
         assert_eq!(field, "include");
+        // Reasoning written on another account.
+        let other = parse_error(400, r#"{"error":{"message":"The encrypted content for item rs_1 could not be verified.","code":"invalid_encrypted_content"}}"#, None, None);
+        assert_eq!(other.droppable_field(DROPPABLE).as_deref(), Some("include"));
         let dropped: HashSet<String> = [drop_key(field, "gpt-4.1")].into();
         assert_eq!(drop_key("reasoning".into(), "gpt-4.1"), "reasoning", "the rest are kept for the provider");
         let b = body("gpt-4.1", &dropped);

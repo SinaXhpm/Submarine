@@ -18,10 +18,12 @@ import PasswordField from "./components/PasswordField";
 import type { QuickAuth, QuickSaved } from "./components/QuickConnectModal";
 import { fromWorkspace, loadWorkspace, workspaceNow } from "./workspaceLoader";
 import SecretTextarea from "./components/SecretTextarea";
+import { VARIABLE_EXAMPLE } from "./util/commandVars";
 import { tagsProblem } from "./util/commandTags";
 import { commandFolders } from "./util/commandFolders";
 import { LibraryCommands } from "./components/LibraryCommands";
 import { useConfirm, useTextPrompt } from "./ui/confirm";
+import { useSharingUnlock } from "./hooks/useSharingUnlock";
 import { useSlideOverFocus } from "./ui/slideOverFocus";
 import { RenameInput } from "./ui/renameInput";
 import { forgetServerBookmarks } from "./util/sftpBookmarks";
@@ -44,6 +46,7 @@ import {
 } from "./util/terminalTheme";
 import { USE_LOCAL_SHELL_KEY, readUseLocalShell } from "./util/terminalShell";
 import { SHOW_TERMINAL_TITLES_KEY, readShowTerminalTitles } from "./util/terminalTitle";
+import { CLOSE_ON_EXIT_KEY, readCloseOnExit } from "./util/closeOnExit";
 import { SERVER_COPY_KEY, readServerCopy } from "./util/osc52";
 import { USE_SSH_AGENT_KEY, readUseSshAgent } from "./util/sshAgent";
 import { type LogChoice, forgetServerLogChoice, readServerLogChoice, writeServerLogChoice } from "./util/sessionLog";
@@ -76,11 +79,13 @@ import { normalizeMirror, normalizeTunnel, parseObjectList } from "./util/server
 import { tk, tn, tx, useT } from "./i18n";
 import { joinSentences } from "./util/sentences";
 import { heldAsShown, heldChanged, isMove, movedOnTheWay, shareGoneFrom, type ShareGone } from "./util/held";
+import { useAppLocked } from "./util/appLock";
+import { serversCalled } from "./util/openRequest";
 import { sameServerFields } from "./util/serverRow";
 import { useWindowNote } from "./components/WindowNote";
 import {
-  AI_PAGE_ASKED, CAN_DETACH, FONT_SIZE_ASKED, MAIN_WINDOW, TAB_DRAGGING, TAB_ENDED, TAB_LOG, TAB_RENAMED, TAB_RETURNED, TAB_STATE, TERM_NEW_ASKED, WINDOW_LOST,
-  freezeSession, isSessionPackage, moveToNewWindow, relayWindowEvents, sessionBlocked, setArrivals, thawSession,
+  AI_PAGE_ASKED, CAN_DETACH, FONT_SIZE_ASKED, MAIN_WINDOW, TAB_DRAGGING, TAB_ENDED, TAB_LOG, TAB_NOT_UPLOADED, TAB_RENAMED, TAB_RETURNED, TAB_STATE, TERM_NEW_ASKED, WINDOW_LOST,
+  askForAttention, freezeSession, isSessionPackage, moveToNewWindow, relayWindowEvents, sessionBlocked, setArrivals, thawSession,
   type Returned, type SessionPackage, type TabDragging, type TabState,
 } from "./util/detach";
 
@@ -137,6 +142,10 @@ const SESSION_STATUS: Record<string, string> = {
 type Session = { id: string; serverId: number; serverName: string; serverUuid?: string | null; protocol?: ServerProtocol; mirrors?: string; startDir?: string; runOnConnect?: string; runOnConnectEvery?: boolean; runOnConnectHeld?: boolean; quickAuth?: QuickAuth | null; openOnly?: boolean; local?: LocalTab };
 // A tab with a shell on this computer (#442, LocalSessionView): no server behind it.
 type LocalTab = { id: string; name: string; kind: string };
+
+// What a cloud sync did (lib.rs). With `trouble` it broke off half-way, and the
+// rest is what it did until then.
+type SyncReport = { pushed: number; pulled: number; key_change: boolean; removed?: number; emptied?: number; backup?: string | null; trouble?: string | null };
 
 // A saved server's tab, as a click on it opens it.
 function sessionOf(server: any): Session {
@@ -674,6 +683,9 @@ function DesktopApp() {
     // On by default: tabs show the title a program sets after their name. See
     // util/terminalTitle.
     showTerminalTitles: readShowTerminalTitles(),
+    // Off by default: a terminal left with `exit` or Ctrl+D closes. See
+    // util/closeOnExit.
+    closeOnExit: readCloseOnExit(),
     // Off by default: a program on the server may put what it copies on this
     // device's clipboard (OSC 52). See util/osc52.
     serverCopy: readServerCopy(),
@@ -719,6 +731,7 @@ function DesktopApp() {
     localStorage.setItem(MIN_CONTRAST_KEY, appSettings.terminalMinContrast ? 'on' : 'off');
     localStorage.setItem(USE_LOCAL_SHELL_KEY, appSettings.useLocalShell ? 'on' : 'off');
     localStorage.setItem(SHOW_TERMINAL_TITLES_KEY, appSettings.showTerminalTitles === false ? 'off' : 'on');
+    localStorage.setItem(CLOSE_ON_EXIT_KEY, appSettings.closeOnExit ? 'on' : 'off');
     localStorage.setItem(SERVER_COPY_KEY, appSettings.serverCopy ? 'on' : 'off');
     localStorage.setItem(USE_SSH_AGENT_KEY, appSettings.useSshAgent ? 'on' : 'off');
     // Monitoring reads it at each connect, in the background. A phone or
@@ -823,7 +836,7 @@ function DesktopApp() {
   // another device, or by whoever sent the server's answer) says so, and where
   // the profile as it was is kept. Renaming that file back isn't enough: the
   // next sync would do the same again, so the way back is the picker's.
-  const logRemoved = useCallback((report: { removed?: number; emptied?: number; backup?: string | null }) => {
+  const logRemoved = useCallback((report: SyncReport) => {
     const removed = report.removed ?? 0;
     const emptied = report.emptied ?? 0;
     if (removed <= 0 && emptied <= 0) return;
@@ -936,7 +949,8 @@ function DesktopApp() {
   // (until it's accepted a sync only pulls, see note_share_key), a grant the
   // sync couldn't open ("locked" while sharing is, "checking" until a sync has
   // tried it since, "unreadable" if that didn't open it; see note_share_grant),
-  // and deletions someone else's sync would have made here (see HeldDeletions).
+  // and what sync would have deleted or replaced here (see HeldDeletions; a
+  // personal profile can have that too).
   const [shareKeyChange, setShareKeyChange] = useState<string | null>(null);
   const [shareGrant, setShareGrant] = useState<"locked" | "checking" | "unreadable" | null>(null);
   // The server says this device isn't in the share any more (`removed`), or
@@ -964,21 +978,8 @@ function DesktopApp() {
   // without the server ever decrypting anything. A guard prevents overlapping
   // runs; on success we reload all local lists so a pulled change shows at once.
   const handleCloudSync = useCallback(async () => {
-    setCloudSyncing(true);
-    try {
-      const report = await invoke<{ pushed: number; pulled: number; key_change: boolean; removed?: number; emptied?: number; backup?: string | null }>("sync_now");
-      setShareGone(null);
-      await refreshAll();
-      refreshSharedState();
-      setLastSyncLabel(t("Last synced {time}", { time: new Date().toLocaleTimeString() }));
-      addLog(t("Cloud sync complete — pushed {pushed}, pulled {pulled}.", { pushed: report.pushed, pulled: report.pulled }), "success");
-      logRemoved(report);
-      if (report.key_change) {
-        addLog(t("This shared profile's key has changed. Your changes aren't uploaded until you deal with the notice in Servers."), "info");
-      }
-    } catch (e) {
-      const msg = String(e);
-      setShareGone(shareGoneFrom(e));
+    const failed = (msg: string) => {
+      setShareGone(shareGoneFrom(msg));
       if (/NO_TOKEN|invalid_token|Missing auth|401/i.test(msg)) {
         addLog(t("Cloud sync: not signed in. Open the Cloud panel from the profile picker and sign in first."), "error");
       } else if (/NO_PROFILE_OPEN|DB_NOT_OPEN|NO_KEY|NO_HLC/i.test(msg)) {
@@ -986,6 +987,25 @@ function DesktopApp() {
       } else {
         addLog(t("Cloud sync failed: {error}", { error: msg }), "error");
       }
+    };
+    setCloudSyncing(true);
+    try {
+      const report = await invoke<SyncReport>("sync_now");
+      setShareGone(null);
+      await refreshAll();
+      refreshSharedState();
+      if (report.trouble) {
+        failed(report.trouble);
+      } else {
+        setLastSyncLabel(t("Last synced {time}", { time: new Date().toLocaleTimeString() }));
+        addLog(t("Cloud sync complete — pushed {pushed}, pulled {pulled}.", { pushed: report.pushed, pulled: report.pulled }), "success");
+      }
+      logRemoved(report);
+      if (report.key_change) {
+        addLog(t("This shared profile's key has changed. Your changes aren't uploaded until you deal with the notice in Servers."), "info");
+      }
+    } catch (e) {
+      failed(String(e));
     } finally {
       setCloudSyncing(false);
     }
@@ -1044,11 +1064,11 @@ function DesktopApp() {
     autoSyncBusy.current = true;
     setCloudSyncing(true);
     try {
-      const report = await invoke<{ pushed: number; pulled: number; key_change: boolean; removed?: number; emptied?: number; backup?: string | null }>("sync_now");
-      setShareGone(null);
+      const report = await invoke<SyncReport>("sync_now");
+      setShareGone(shareGoneFrom(report.trouble));
       if (report.pulled > 0) await refreshAllRef.current();
       refreshSharedState();
-      setLastSyncLabel(t("Last synced {time}", { time: new Date().toLocaleTimeString() }));
+      if (!report.trouble) setLastSyncLabel(t("Last synced {time}", { time: new Date().toLocaleTimeString() }));
       logRemoved(report);
     } catch (e) {
       // Silent by design — not signed in, offline, or a viewer with nothing to
@@ -1068,19 +1088,21 @@ function DesktopApp() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // The user's call on deletions held in a shared profile (HeldDeletions):
-  // kept rows go out with the sync that follows, which brings them back for
-  // everyone (a viewer's stay on this device).
-  const resolveHeldDeletions = useCallback(async (deleteThem: boolean) => {
+  // The user's call on what is held (HeldDeletions). The sync that follows
+  // sends kept rows, which brings them back for everyone (a viewer's stay on
+  // this device), and deletions nothing had confirmed until now: this device
+  // confirms them, so the others needn't ask.
+  const resolveHeldDeletions = useCallback(async (deleteThem: boolean, shown: HeldDeletion[]) => {
     try {
-      const n = await invoke<number>("resolve_held_deletions", { deleteThem });
-      addLog(deleteThem ? tn(n, "Done here too: {count} item.", "Done here too: {count} items.") : tn(n, "Kept {count} item.", "Kept {count} items."), "success");
+      const n = await invoke<number>("resolve_held_deletions", { items: shown.map((i) => [i.uuid, i.at]), deleteThem });
+      // None: something newer came for all of them, and is asked about now.
+      if (n > 0) addLog(deleteThem ? tn(n, "Done here too: {count} item.", "Done here too: {count} items.") : tn(n, "Kept {count} item.", "Kept {count} items."), "success");
     } catch (e) {
       addLog(`HELD_DELETIONS: ${e}`, "error");
     }
     await refreshAllRef.current();
     await refreshSharedState();
-    if (!deleteThem) await handleCloudSync();
+    await handleCloudSync();
   }, [addLog, handleCloudSync, refreshSharedState]);
 
   // After-edit push, debounced so a burst of edits collapses into one sync a few
@@ -1316,11 +1338,16 @@ function DesktopApp() {
     }
   };
 
+  // The servers set to open at startup are open: one asked for by name
+  // (below) comes after them, so its tab is the one shown.
+  const [startupDone, setStartupDone] = useState(false);
+
   // ProfileSelectPage handles the entire profile pick + password + create
   // flow on a single screen. By the time it fires `onUnlocked`, the
   // backend has both selected the profile AND decrypted the DB — we just
   // flip the UI and refresh data.
   const handleProfileUnlocked = async (name: string) => {
+    setStartupDone(false);
     setActiveProfile(name);
     setIsUnlocked(true);
     addLog(t('Profile "{name}" unlocked.', { name }), "success");
@@ -1372,11 +1399,67 @@ function DesktopApp() {
       if (opened > 0) addLog(tn(opened, "Opened {count} tab without connecting.", "Opened {count} tabs without connecting."), "info");
     } catch (e) {
       addLog(`AUTOSTART_LOAD_FAILED: ${e}`, "error");
+    } finally {
+      setStartupDone(true);
     }
   };
 
   const confirm = useConfirm();
   const textPrompt = useTextPrompt();
+
+  // Edits of server files that never got there (live_edit.rs): the backend
+  // keeps the edited files, and here the user hears where. Mostly it finds them
+  // as their tab closes, when the tab's own view is gone, or as the app does:
+  // then this hears of it at the next start. Whatever comes back is shown, also
+  // after this went, for the backend gives it only once.
+  useEffect(() => {
+    if (IS_MOBILE) return;
+    const tell = async () => {
+      const { kept, failed } = await invoke<{ kept: string[]; failed: string[] }>("take_unsent_edits");
+      const said: string[] = [];
+      const say = (text: string, list: string[], type: string) => {
+        if (list.length === 0) return;
+        said.push(`${text}\n\n${list.join("\n")}`);
+        addLog(`${text} ${list.join(", ")}`, type);
+      };
+      say(t("Some edits never reached the server. Submarine kept the edited files here:"), kept, "warn");
+      say(t("Some edits never reached the server, and Submarine couldn't move the edited files to a safe place. Copy them soon, as the temporary folder they are in gets cleared:"), failed, "error");
+      if (said.length === 0) return;
+      const open = await confirm({
+        title: t("Changes not uploaded"),
+        message: said.join("\n\n"),
+        ...(kept.length > 0 ? { okLabel: t("Open the folder"), cancelLabel: t("Close") } : { justTell: true }),
+      });
+      if (open && kept.length > 0) await invoke("open_unsent_edits");
+    };
+    const telling = () => { tell().catch((e) => addLog(`UNSENT_EDITS: ${e}`, "error")); };
+    let unlisten: (() => void) | undefined;
+    let gone = false;
+    // Asked for once it listens, so that none falls in between.
+    listen("unsent-edits", telling).then((fn) => { if (gone) fn(); else { unlisten = fn; telling(); } });
+    return () => { gone = true; unlisten?.(); };
+  }, [addLog, confirm]);
+
+  // A save of such a file that didn't reach the server, or a file that isn't
+  // watched any more. The user is in another program just then, so it stays up
+  // until it is read, in the window its tab is in.
+  useEffect(() => {
+    const sub = listen<{ sessionId: string; message: string }>("live-edit-trouble", (e) => {
+      const { sessionId, message } = e.payload;
+      addLog(message, "error");
+      const away = detachedTabOf(sessionId);
+      if (away) {
+        void emitTo(away.label, TAB_NOT_UPLOADED, { label: away.label, message }).catch(() => {});
+        return;
+      }
+      askForAttention();
+      void confirm({ title: t("Changes not uploaded"), message, justTell: true });
+    });
+    return () => { void sub.then((fn) => fn()); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [addLog, confirm]);
+
+  const unlockSharingWith = useSharingUnlock();
   // The unlocked app's chunk (workspace.ts): fetched once the picker is up
   // and the page is idle, so it is in by the time a password is typed. The
   // slide-overs that stay mounted render once it is in (`workspaceIn`, also
@@ -1400,18 +1483,16 @@ function DesktopApp() {
   // grant. A key that did change then waits for the user's OK as usual. The
   // same passphrase as ever, so no rule for it here but that it's there.
   const unlockSharing = async () => {
-    const pass = await textPrompt({
-      title: t("Unlock sharing"),
-      message: t("This shared profile's key may have changed. Enter your sharing passphrase to check. Until then this device can't read what's new, and your changes aren't uploaded. The passphrase never leaves this device."),
-      placeholder: t("Sharing passphrase"),
-      password: true,
-      okLabel: t("Unlock"),
-      validate: (v) => (v.length < 1 ? t("Enter your sharing passphrase") : null),
-    });
-    if (!pass) return;
     try {
-      await invoke("setup_identity", { encPassphrase: pass });
-      addLog(t("Sharing unlocked."), "success");
+      const got = await unlockSharingWith({
+        title: t("Unlock sharing"),
+        message: t("This shared profile's key may have changed. Enter your sharing passphrase to check. Until then this device can't read what's new, and your changes aren't uploaded. The passphrase never leaves this device."),
+        placeholder: t("Sharing passphrase"),
+        okLabel: t("Unlock"),
+        validate: (v) => (v.length < 1 ? t("Enter your sharing passphrase") : null),
+      });
+      if (!got) return;
+      addLog(got === "reset" ? t("Sharing key reset. Profiles shared with you need new invitations from their owners.") : t("Sharing unlocked."), "success");
     } catch (e) {
       addLog(t("Couldn't unlock sharing: {error}", { error: String(e).replace(/^\[[A-Z_]+\]\s*/, "") }), "error");
       return;
@@ -1604,8 +1685,9 @@ function DesktopApp() {
   };
 
   /** `stay`: the tab opens (and connects) behind the view that asked, as a
-   *  chat with several servers asks for its servers. */
-  const openServer = async (server: any, stay = false) => {
+   *  chat with several servers asks for its servers. `connect`: a tab that is
+   *  there but lost its connection connects again. */
+  const openServer = async (server: any, stay = false, connect = false) => {
     const sessionId = `session-${server.id}`;
     // Its tab is in a window of its own: that window comes to the front (a
     // second tab here would have the same session).
@@ -1640,9 +1722,10 @@ function DesktopApp() {
     }
     if (!existing) {
       setSessions((prev: Session[]) => prev.some((s) => s.id === sessionId) ? prev : [...prev, sessionOf(server)]);
-    } else if (allowedNow || (existing.openOnly && status === "idle")) {
+    } else if (allowedNow || (existing.openOnly && status === "idle") || (connect && (status === "failed" || status === "disconnected"))) {
       // Its tab opened at startup and waits: opening the server connects it,
-      // as Connect in the tab does (hooks/useWaitToConnect).
+      // as Connect in the tab does (hooks/useWaitToConnect). Or it lost its
+      // connection, and was asked for to be connected.
       window.dispatchEvent(new CustomEvent(`session-reconnect-${sessionId}`));
     }
 
@@ -1683,6 +1766,52 @@ function DesktopApp() {
       window.removeEventListener(AI_CONNECT_EVENT, connectForAi);
     };
   }, []);
+
+  // Servers asked for by name, with `submarine --connect "my server"`: this
+  // copy was started so, or another was and told this one (open_request.rs).
+  // They wait there until a profile is open and the lock screen is gone.
+  const openAsked = async () => {
+    try {
+      const names = await invoke<string[]>("take_open_requests");
+      if (names.length === 0) return;
+      const list = await invoke<any[]>("get_servers");
+      // openServer looks here for who moved the servers on the way.
+      setServers(list);
+      serversRef.current = list;
+      for (const name of names) {
+        const found = serversCalled(list, name);
+        if (found.length === 1) {
+          await openServerRef.current(found[0], false, true);
+        } else if (await confirm({
+          title: found.length === 0 ? t('No server called "{name}"', { name }) : t('More than one server called "{name}"', { name }),
+          message: found.length === 0
+            ? t("This profile has no server with this name or address.")
+            : t("Open the one you want from the list, or give each a name of its own."),
+          okLabel: t("Show servers"),
+          cancelLabel: t("Close"),
+        })) {
+          setActiveView("nodes");
+        }
+      }
+    } catch (e) {
+      addLog(`OPEN_REQUEST: ${e}`, "error");
+    }
+  };
+  const openAskedRef = useRef(openAsked);
+  openAskedRef.current = openAsked;
+  const locked = useAppLocked();
+  useEffect(() => {
+    if (IS_MOBILE || !isUnlocked || !startupDone || locked) return;
+    let over = false;
+    const look = () => { if (!over) void openAskedRef.current(); };
+    const listening = listen("open-request", look);
+    // Only then the first look: a name that comes in between isn't missed.
+    listening.then(look, look);
+    return () => {
+      over = true;
+      listening.then((stop) => stop()).catch(() => {});
+    };
+  }, [isUnlocked, startupDone, locked]);
 
   // The connected SSH or FTP session of each saved server: a server's chat on the AI
   // page acts through it, as in the session's AI tab.
@@ -4695,6 +4824,7 @@ function DesktopApp() {
               ) : (
                 <textarea className="w-full flex-1 bg-black rounded-lg p-3 text-[13px] text-zinc-300 font-mono border border-white/10 outline-none focus:border-primary/50 focus:bg-zinc-900/50 transition-all shadow-inner custom-scrollbar resize-none" placeholder="sudo apt update && sudo apt upgrade -y" value={editCommandData.content} onChange={e => setEditCommandData({ ...editCommandData, content: e.target.value })} />
               )}
+              <p className="text-[11px] text-zinc-500 ml-1 leading-snug">{t("{example} asks for a value when you run or paste the command. The text after the colon is the default and can be left out.", { example: VARIABLE_EXAMPLE })}</p>
             </div>
             <div className="space-y-1.5">
               <label className="text-[12px] font-bold text-zinc-400 ml-1">{t("Tags")}</label>

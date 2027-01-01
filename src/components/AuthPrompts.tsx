@@ -1,11 +1,18 @@
-import { useEffect, useState, type Dispatch, type MutableRefObject, type SetStateAction } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type Dispatch, type KeyboardEvent, type MouseEvent, type MutableRefObject, type SetStateAction } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Check, X, ShieldAlert, KeyRound } from "lucide-react";
 import { useT, tx } from "../i18n";
+import { sentenceGap } from "../util/sentences";
 
 // The host-key and keyboard-interactive (2FA / password) prompts of a
 // connection, as an SSH tab and an RDP tab (issue #3, its SSH server) show
 // them. State and answers stay with the tab; this only draws them.
+
+/// An Enter this soon after the fingerprint box came up was meant for what the
+/// user did before it.
+const TOO_SOON_MS = 500;
+const FOCUS_RING = "outline-none focus:outline focus:outline-2 focus:outline-offset-2 focus:outline-primary";
+
 export function AuthPrompts({
   fingerprintPrompt,
   kbiPrompt,
@@ -17,6 +24,7 @@ export function AuthPrompts({
   handleKbiCancel,
   serverName,
   displayName,
+  active,
 }: {
   fingerprintPrompt: any;
   kbiPrompt: any;
@@ -28,8 +36,30 @@ export function AuthPrompts({
   handleKbiCancel: () => void;
   serverName: string;
   displayName?: string;
+  /// Its tab is the one in front: the fingerprint box takes the keyboard.
+  active: boolean;
 }) {
   const t = useT();
+  // The fingerprint box takes the keyboard when it comes up, or when its tab
+  // comes to the front, as the code box does (its tab does that): Enter
+  // accepts a server seen for the first time (#524), Tab goes to the other
+  // button. For a key that changed Enter aborts: accepting that one is not to
+  // happen in passing.
+  const fingerprintRef = useRef<HTMLButtonElement>(null);
+  const fingerprintAt = useRef(0);
+  const fingerprintNonce = fingerprintPrompt?.nonce;
+  useLayoutEffect(() => {
+    if (!fingerprintNonce || !active) return;
+    fingerprintAt.current = performance.now();
+    fingerprintRef.current?.focus();
+  }, [fingerprintNonce, active]);
+  const answerFingerprint = (accepted: boolean) => (e: MouseEvent) => {
+    // A key's click has no count. One that was on its way is left out.
+    if (e.detail === 0 && performance.now() - fingerprintAt.current < TOO_SOON_MS) return;
+    handleFingerprintResponse(accepted);
+  };
+  // Nor does a key held since before the box answer it.
+  const noRepeat = (e: KeyboardEvent) => { if (e.repeat && e.key !== "Tab") e.preventDefault(); };
   // A password prompt may offer "Save password" (the backend says so, and
   // saves it once the login with it worked); ticked to start with unless the
   // backend says otherwise (a login that also tried keys).
@@ -85,6 +115,13 @@ export function AuthPrompts({
             ) : (
               <p className="text-zinc-400 mt-2 mb-4 leading-relaxed">
                 {t("The authenticity of host '{host}' can't be established.", { host: fingerprintPrompt.host })}<br/>
+                {/* OpenSSH says so here too: with a key of another kind on file, this isn't quite a first visit. */}
+                {fingerprintPrompt.otherKindListed && (
+                  <span className="block my-2 text-amber-300 text-[12px]">
+                    {t("The known_hosts file on this device has only another kind of key for this host, and the server didn't show that one. It got new keys, or this is another server.")}{sentenceGap()}
+                    {t("Verify the new fingerprint out-of-band (call the admin, check the server console) before accepting.")}
+                  </span>
+                )}
                 {isCert
                   ? tx("{keyType} fingerprint is {fingerprint}.", { keyType: fingerprintPrompt.keyType, fingerprint: <span className="text-white font-bold break-all">{fingerprintPrompt.fingerprint}</span> })
                   : tx("{keyType} key fingerprint is {fingerprint}.", { keyType: fingerprintPrompt.keyType, fingerprint: <span className="text-white font-bold break-all">{fingerprintPrompt.fingerprint}</span> })}<br/>
@@ -95,14 +132,18 @@ export function AuthPrompts({
                 when they don't fit — never a label broken over two lines. */}
             <div className="flex flex-wrap gap-2 sm:gap-3">
               <button
-                onClick={() => handleFingerprintResponse(true)}
-                className={`flex-1 sm:flex-none px-4 sm:px-6 py-2 ${acceptBtn} font-semibold text-xs whitespace-nowrap rounded-lg transition-colors flex items-center justify-center gap-2`}
+                ref={isMismatch ? undefined : fingerprintRef}
+                onClick={answerFingerprint(true)}
+                onKeyDown={noRepeat}
+                className={`flex-1 sm:flex-none px-4 sm:px-6 py-2 ${acceptBtn} ${FOCUS_RING} font-semibold text-xs whitespace-nowrap rounded-lg transition-colors flex items-center justify-center gap-2`}
               >
                 <Check size={14} /> {isMismatch ? (isCert ? t("Accept new certificate") : t("Accept new key")) : t("Accept & save")}
               </button>
               <button
-                onClick={() => handleFingerprintResponse(false)}
-                className="flex-1 sm:flex-none px-4 sm:px-6 py-2 bg-white/5 text-zinc-300 font-semibold text-xs whitespace-nowrap rounded-lg hover:bg-white/10 transition-colors flex items-center justify-center gap-2"
+                ref={isMismatch ? fingerprintRef : undefined}
+                onClick={answerFingerprint(false)}
+                onKeyDown={noRepeat}
+                className={`flex-1 sm:flex-none px-4 sm:px-6 py-2 bg-white/5 text-zinc-300 ${FOCUS_RING} font-semibold text-xs whitespace-nowrap rounded-lg hover:bg-white/10 transition-colors flex items-center justify-center gap-2`}
               >
                 <X size={14} /> {isMismatch ? t("Abort") : t("Reject")}
               </button>

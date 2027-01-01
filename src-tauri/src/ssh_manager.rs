@@ -925,7 +925,7 @@ fn skipped_note(bytes: u64) -> String {
 /// tab: output → coalesced `terminal-output-{id}` events, keystrokes /
 /// resizes → the channel, then `terminal-closed-{id}`, whose `shell_ended` says
 /// the server ended it (`exit`), as against a closed terminal or a lost
-/// connection. See `pty_pump`. `log` is the terminal's session log, if it
+/// connection, and whose `exited` is `left_by_exit`. See `pty_pump`. `log` is the terminal's session log, if it
 /// has one (session_log.rs).
 pub async fn run_pty_pump(
     app: AppHandle,
@@ -936,16 +936,40 @@ pub async fn run_pty_pump(
     resize_rx: tokio::sync::watch::Receiver<PtySize>,
 ) {
     let page = page_start(&terminal_id);
-    let shell_ended = pty_pump(channel, log, rx, resize_rx, Arc::clone(&page), |buf| emit_terminal_batch(&app, &terminal_id, buf)).await;
+    let opened = std::time::Instant::now();
+    let end = pty_pump(channel, log, rx, resize_rx, Arc::clone(&page), |buf| emit_terminal_batch(&app, &terminal_id, buf)).await;
     page_end(&terminal_id, &page);
-    emit_terminal_closed(&app, &terminal_id, serde_json::json!({ "shell_ended": shell_ended }));
+    let exited = left_by_exit(end.with_status, opened.elapsed());
+    emit_terminal_closed(&app, &terminal_id, serde_json::json!({ "shell_ended": end.by_server, "exited": exited }));
+}
+
+/// How a terminal's channel ended.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PtyEnd {
+    /// The server ended it: not this side, nor a lost connection.
+    by_server: bool,
+    /// It said the shell's exit status. A shell that was killed has none (a
+    /// signal's name comes instead), nor has one a server takes down with it.
+    with_status: bool,
+}
+
+/// A shell that ended sooner than this never got to be used.
+const SHELL_USED: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Whether a shell was left (`exit`, Ctrl+D), so that its terminal may close
+/// with it (Settings → Terminal → "Close a terminal when its shell ends"). One
+/// that ended as soon as it opened says why in the terminal (an account that
+/// may not log in, a container without a shell), so that stays to be read.
+/// The status itself doesn't matter: `exit` gives the last command's.
+pub fn left_by_exit(with_status: bool, lasted: std::time::Duration) -> bool {
+    with_status && lasted >= SHELL_USED
 }
 
 /// The pump behind `run_pty_pump`, with the output sink abstracted (`flush`
 /// gets each coalesced batch and must leave the buffer empty, as
 /// `emit_terminal_batch` does) so tests can run it against a real connection.
 /// `page` is what the page has drawn: what it hasn't stays bounded (Outflow).
-/// Returns whether the server ended the channel. `log` gets all the output as
+/// Returns how the channel ended. `log` gets all the output as
 /// it comes, before the filter and the page's limits.
 ///
 /// The channel is SPLIT so its read side is drained continuously, whatever the
@@ -966,7 +990,7 @@ async fn pty_pump<F>(
     mut resize_rx: tokio::sync::watch::Receiver<PtySize>,
     page: Arc<PageDrawn>,
     mut flush: F,
-) -> bool
+) -> PtyEnd
 where
     F: FnMut(&mut Vec<u8>),
 {
@@ -983,36 +1007,61 @@ where
     let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
     let writer_page = Arc::clone(&page);
     let writer = tokio::spawn(async move {
-        loop {
+        // `changed().await` resolves on every Sender::send(). We then read the
+        // LATEST value, so coalesced bursts collapse to one window_change call.
+        // While the connection has no room (a network that stalls), that call
+        // waits, and a key typed ends the wait: the size stays `unsent`, and
+        // goes out the next time. false: all senders are dropped, the tab closed.
+        async fn resized(
+            sizes: &mut tokio::sync::watch::Receiver<PtySize>,
+            unsent: &mut bool,
+            to: &russh::ChannelWriteHalf<client::Msg>,
+        ) -> bool {
+            if !*unsent {
+                if sizes.changed().await.is_err() {
+                    return false;
+                }
+                *unsent = true;
+            }
+            let size = *sizes.borrow_and_update();
+            let _ = to.window_change(size.cols, size.rows, 0, 0).await;
+            *unsent = false;
+            true
+        }
+        let mut unsent = false;
+        let tab_closed = 'open: loop {
             tokio::select! {
                 opt_cmd = rx.recv() => match opt_cmd {
                     Some(TerminalCommand::Data(data)) => {
                         writer_page.keys(&data);
-                        if write_half.data_bytes(data).await.is_err() {
-                            break;
+                        // While the program there reads nothing (a stopped
+                        // one), a long paste waits here for room, for as long
+                        // as that takes. The size goes out all the same, and
+                        // the tab closing ends the wait.
+                        let sending = write_half.data_bytes(data);
+                        tokio::pin!(sending);
+                        loop {
+                            tokio::select! {
+                                sent = &mut sending => {
+                                    if sent.is_err() {
+                                        break 'open false;
+                                    }
+                                    break;
+                                }
+                                open = resized(&mut resize_rx, &mut unsent, &write_half) => if !open { break 'open true },
+                            }
                         }
                     }
-                    None => {
-                        let _ = write_half.close().await;
-                        break;
-                    }
+                    None => break true,
                 },
-                // `changed().await` resolves on every Sender::send(). We then
-                // read the LATEST value with .borrow() so coalesced bursts
-                // collapse to one window_change call.
-                changed = resize_rx.changed() => {
-                    if changed.is_err() {
-                        // All senders dropped: the tab closed. `close_terminal`
-                        // drops the data sender too, so either arm may be the
-                        // one that sees it, and a dropped half closes nothing:
-                        // the shell would stay on the server.
-                        let _ = write_half.close().await;
-                        break;
-                    }
-                    let size = *resize_rx.borrow();
-                    let _ = write_half.window_change(size.cols, size.rows, 0, 0).await;
-                }
+                open = resized(&mut resize_rx, &mut unsent, &write_half) => if !open { break true },
             }
+        };
+        // `close_terminal` drops both senders, so any of the arms may be the
+        // one that sees it, and a dropped half closes nothing: the shell would
+        // stay on the server.
+        if tab_closed {
+            let _ = write_half.close().await;
         }
         let _ = stop_tx.send(());
     });
@@ -1026,6 +1075,8 @@ where
     // for interactive echo.
     const FLUSH_CAP: usize = 256 * 1024;
     const FLUSH_WINDOW: std::time::Duration = std::time::Duration::from_millis(8);
+    /// How long a shell's exit status may come after the end of its output.
+    const STATUS_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
     let mut out_buf: Vec<u8> = Vec::new();
     // What the page shows is cut down first: numbers in control sequences
     // can freeze the page (term_filter.rs).
@@ -1044,7 +1095,7 @@ where
     // interrupt key ends, or guards a page that draws none (PAGE_STALL). The
     // channel is drained all along.
     let mut flow = Outflow::default();
-    let mut server_ended = false;
+    let mut end = PtyEnd { by_server: false, with_status: false };
     loop {
         tokio::select! {
             msg_opt = read_half.wait() => match msg_opt {
@@ -1067,11 +1118,26 @@ where
                 // Flush whatever's buffered before the terminal goes away so
                 // the last screenful isn't lost. The server ended it, unless
                 // that's its answer to the writer having closed it.
-                Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) => {
+                Some(last @ (ChannelMsg::Eof | ChannelMsg::Close)) => {
                     flow.finish(&mut out_buf, &page, &mut flush);
-                    server_ended = stop_rx.try_recv().is_err();
+                    end.by_server = stop_rx.try_recv().is_err();
+                    // The status may come after the output's end (OpenSSH sends
+                    // them in either order), and is given a moment to.
+                    if end.by_server && !end.with_status && matches!(last, ChannelMsg::Eof) {
+                        let status = async {
+                            loop {
+                                match read_half.wait().await {
+                                    Some(ChannelMsg::ExitStatus { .. }) => return true,
+                                    Some(ChannelMsg::Close) | None => return false,
+                                    Some(_) => {}
+                                }
+                            }
+                        };
+                        end.with_status = tokio::time::timeout(STATUS_WAIT, status).await.unwrap_or(false);
+                    }
                     break;
                 }
+                Some(ChannelMsg::ExitStatus { .. }) => end.with_status = true,
                 // `None` = channel gone (e.g. after disconnect_session).
                 None => {
                     flow.finish(&mut out_buf, &page, &mut flush);
@@ -1110,7 +1176,7 @@ where
     // Reader done: stop the writer too. Dropping its `rx` makes later
     // write_terminal_data calls silent no-ops, as before.
     writer.abort();
-    server_ended
+    end
 }
 
 /// Why a live-edit watcher is told to end (`SshState::live_edits`).
@@ -1121,9 +1187,21 @@ pub enum LiveEditEnd {
     Replaced,
 }
 
-/// The `SshState::live_edits` key of a session's remote file.
-pub fn live_edit_key(session_id: &str, remote_path: &str) -> String {
-    format!("{session_id}\u{0}{remote_path}")
+/// The `SshState::live_edits` key of a session's remote file. `target` is the
+/// server it is on (`SshState::targets`): a tab keeps its id when it connects
+/// again, and what is open from another server is another file.
+pub fn live_edit_key(session_id: &str, target: &str, remote_path: &str) -> String {
+    format!("{}{target}\u{0}{remote_path}", live_edit_prefix(session_id))
+}
+
+/// What every `live_edit_key` of a session starts with.
+pub fn live_edit_prefix(session_id: &str) -> String {
+    format!("{session_id}\u{0}")
+}
+
+/// The session a `live_edit_key` is of.
+pub fn live_edit_session(key: &str) -> &str {
+    key.split('\u{0}').next().unwrap_or(key)
 }
 
 pub struct SshState {
@@ -1142,6 +1220,14 @@ pub struct SshState {
     /// open waits on its own reply, so channels open side by side, and a slow
     /// one (a tunnel's target that never answers) holds no one else up.
     pub connections: Arc<Mutex<HashMap<String, Arc<RwLock<client::Handle<ClientHandler>>>>>>,
+    /// When the server of each was last heard from. Set before the connection;
+    /// the handler that stamps it went into the connection.
+    pub heard: Arc<Mutex<HashMap<String, LastHeard>>>,
+    /// Which server each of those is to, by what way and as whom. A tab keeps
+    /// its id when it connects again, and the server's address may have been
+    /// changed since: what was fetched before must not go back to another one.
+    /// Set before the connection, and read after it.
+    pub targets: Arc<Mutex<HashMap<String, String>>>,
     /// ProxyJump bastion handles, keyed by the TARGET session_id. Each target
     /// session that routes through a jump host stows the jump's live `Handle`
     /// here purely to keep it (and thus the direct-tcpip channel carrying the
@@ -1173,7 +1259,7 @@ pub struct SshState {
     /// open — including ad-hoc ones not in the saved server row.
     pub session_tunnel_specs: Arc<Mutex<HashMap<String, Vec<crate::tunnel::TunnelSpec>>>>,
     /// One per live-edit watcher (`sftp_open_remote_file`), keyed by
-    /// `live_edit_key(session, remote path)`. Opening the same file again
+    /// `live_edit_key(session, server, remote path)`. Opening the same file again
     /// sends `Replaced` to the watcher it replaces; dropping an entry (the
     /// tab's Disconnect, the profile closing) ends its watcher.
     pub live_edits: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<LiveEditEnd>>>>,
@@ -1252,6 +1338,8 @@ impl SshState {
             fp_txs: Arc::new(Mutex::new(HashMap::new())),
             kbi_txs: Arc::new(Mutex::new(HashMap::new())),
             connections: Arc::new(Mutex::new(HashMap::new())),
+            heard: Arc::new(Mutex::new(HashMap::new())),
+            targets: Arc::new(Mutex::new(HashMap::new())),
             jump_connections: Arc::new(Mutex::new(HashMap::new())),
             terminal_txs: Arc::new(Mutex::new(HashMap::new())),
             resize_txs: Arc::new(Mutex::new(HashMap::new())),
@@ -1482,7 +1570,7 @@ impl client::Handler for ClientHandler {
         if let HostKeyCheck::Trusted { note: Some(note), .. } | HostKeyCheck::Ask { note: Some(note), .. } = &check {
             log(note, "warn");
         }
-        let (mismatch, prior_fingerprints) = match check {
+        let (mismatch, prior_fingerprints, other_kind_listed) = match check {
             HostKeyCheck::Trusted { why, .. } => {
                 log(&why, "success");
                 // No prompt was shown, and the connect driver knows the host
@@ -1499,7 +1587,10 @@ impl client::Handler for ClientHandler {
                 self.fp_outcome.store(0, std::sync::atomic::Ordering::SeqCst);
                 return Ok(false);
             }
-            HostKeyCheck::Ask { changed, prior, .. } => (changed, prior),
+            // A note on a host that isn't a changed one: known_hosts has keys
+            // for it, none of this kind. Asked for those first (`key_families`),
+            // the server showed another, which a first-time prompt has to say.
+            HostKeyCheck::Ask { changed, prior, note } => (changed, prior, !changed && note.is_some()),
         };
         // A certificate is trusted or refused above, never asked about.
         let Some((key_type, fp_str)) = shown else { return Ok(false) };
@@ -1554,6 +1645,7 @@ impl client::Handler for ClientHandler {
             "fingerprint": fp_str,
             "mismatch": mismatch,
             "priorFingerprints": prior_fingerprints,
+            "otherKindListed": other_kind_listed,
             // Frontend MUST echo this back via verify_fingerprint_response.
             // Without it the response is rejected. Defeats stale-channel /
             // session-id-guessing attacks against the TOFU prompt.
@@ -1833,11 +1925,14 @@ mod tests {
     // session-10's don't start with session-1's.
     #[test]
     fn a_live_edit_key_names_its_session_alone() {
-        let prefix = live_edit_key("session-1", "");
-        assert!(live_edit_key("session-1", "/etc/hosts").starts_with(&prefix));
-        assert!(!live_edit_key("session-10", "/etc/hosts").starts_with(&prefix));
-        assert!(!live_edit_key("session-1::sftp", "/etc/hosts").starts_with(&prefix));
-        assert_ne!(live_edit_key("session-1", "/a"), live_edit_key("session-1", "/b"));
+        let prefix = live_edit_prefix("session-1");
+        assert!(live_edit_key("session-1", "me web", "/etc/hosts").starts_with(&prefix));
+        assert!(!live_edit_key("session-10", "me web", "/etc/hosts").starts_with(&prefix));
+        assert_eq!(live_edit_session(&live_edit_key("session-1::sftp", "me web", "/etc/hosts")), "session-1::sftp");
+        assert!(!live_edit_key("session-1::sftp", "me web", "/etc/hosts").starts_with(&prefix));
+        assert_ne!(live_edit_key("session-1", "me web", "/a"), live_edit_key("session-1", "me web", "/b"));
+        // The tab connected again, to another server.
+        assert_ne!(live_edit_key("session-1", "me web", "/a"), live_edit_key("session-1", "me db", "/a"));
     }
 
     fn sink(got: &std::cell::RefCell<Vec<u8>>) -> impl FnMut(&mut Vec<u8>) + '_ {
@@ -2520,7 +2615,7 @@ mod tests {
         let ended = tokio::time::timeout(Duration::from_secs(10), pty_pump(channel, None, rx, resize_rx, page, |buf: &mut Vec<u8>| buf.clear()))
             .await
             .expect("the pump ends with the shell");
-        assert!(ended, "the server ended this one");
+        assert!(ended.by_server, "the server ended this one");
 
         // This one is closed from here (the tab went, or a reconnect replaced it).
         let channel = session.channel_open_session().await.unwrap();
@@ -2532,7 +2627,47 @@ mod tests {
         let ended = tokio::time::timeout(Duration::from_secs(10), pty_pump(channel, None, rx, resize_rx, page, |buf: &mut Vec<u8>| buf.clear()))
             .await
             .expect("the pump ends once the terminal is closed");
-        assert!(!ended, "this side closed that one");
+        assert!(!ended.by_server, "this side closed that one");
+    }
+
+    /// A terminal may close with its shell only when the server gave an exit
+    /// status, whichever of it and the output's end comes first.
+    #[tokio::test]
+    async fn pty_pump_tells_a_shell_that_exited_from_one_that_was_killed() {
+        use crate::ssh_test_server::{connect, TestServer};
+        use std::time::Duration;
+
+        let session = connect(TestServer::default(), |_| {}, crate::build_ssh_client_config())
+            .await
+            .expect("in-process SSH connection");
+        for (how, with_status) in [
+            ("end status eof close", true),
+            ("end eof status close", true),
+            ("end status close", true),
+            ("end signal eof close", false),
+            ("end eof signal close", false),
+            ("end eof close", false),
+            ("end close", false),
+            // Never closed: not waited for long.
+            ("end eof", false),
+        ] {
+            let channel = session.channel_open_session().await.unwrap();
+            channel.exec(false, how).await.unwrap();
+            let (_tx, rx) = mpsc::channel::<TerminalCommand>(32);
+            let (_resize_tx, resize_rx) = tokio::sync::watch::channel(PtySize { cols: 80, rows: 24 });
+            let pump = pty_pump(channel, None, rx, resize_rx, Arc::new(PageDrawn::default()), |buf: &mut Vec<u8>| buf.clear());
+            let ended = tokio::time::timeout(Duration::from_secs(10), pump).await.expect("the pump ends with the shell");
+            assert_eq!(ended, PtyEnd { by_server: true, with_status }, "{how}");
+        }
+    }
+
+    /// One that ends as it opens keeps its terminal, to show why.
+    #[test]
+    fn a_shell_that_ends_at_once_was_not_left() {
+        use std::time::Duration;
+        assert!(left_by_exit(true, Duration::from_secs(60)));
+        assert!(!left_by_exit(true, Duration::from_millis(300)));
+        assert!(!left_by_exit(false, Duration::from_secs(60)));
     }
 
     /// A page that stops drawing doesn't stop the channel being drained: what
@@ -2634,6 +2769,85 @@ mod tests {
         })
         .await
         .unwrap_or_else(|_| panic!("only {} of {TERMINALS} channels were closed", closed.load(Ordering::SeqCst)));
+    }
+
+    /// A long paste waits for room while the program there reads nothing. A
+    /// new size still reaches the server meanwhile, and closing the tab ends
+    /// the wait and closes the channel, or the shell stays on the server.
+    #[tokio::test]
+    async fn closing_a_terminal_ends_a_paste_that_nobody_reads() {
+        use crate::ssh_test_server::{connect, TestServer};
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
+        let server = TestServer::not_reading();
+        let (closed, received, sizes) = (Arc::clone(&server.closed), Arc::clone(&server.received), Arc::clone(&server.sizes));
+        let session = connect(server, |c| c.window_size = 4096, crate::build_ssh_client_config())
+            .await
+            .expect("in-process SSH connection");
+        let channel = session.channel_open_session().await.unwrap();
+        let (tx, rx) = mpsc::channel::<TerminalCommand>(32);
+        let (resize_tx, resize_rx) = tokio::sync::watch::channel(PtySize { cols: 80, rows: 24 });
+        let pump = tokio::spawn(pty_pump(channel, None, rx, resize_rx, Arc::new(PageDrawn::default()), |buf: &mut Vec<u8>| buf.clear()));
+        tx.send(TerminalCommand::Data(vec![b'x'; 100_000])).await.unwrap();
+        async fn comes(done: impl Fn() -> bool) {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !done() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("it comes");
+        }
+        comes(|| received.load(Ordering::SeqCst) >= 4096).await;
+        resize_tx.send(PtySize { cols: 120, rows: 40 }).unwrap();
+        comes(|| *sizes.lock().unwrap() == [(120, 40)]).await;
+        assert!(received.load(Ordering::SeqCst) < 100_000, "the paste still waits");
+        drop(tx);
+        drop(resize_tx);
+        tokio::time::timeout(Duration::from_secs(10), pump).await.expect("the pump stops").unwrap();
+        comes(|| closed.load(Ordering::SeqCst) == 1).await;
+    }
+
+    /// While the network stalls, a new size waits for room in the connection's
+    /// queue. A key typed meanwhile must not end that wait for good: the
+    /// program there would go on drawing for the old size.
+    #[tokio::test(start_paused = true)]
+    async fn a_new_size_goes_out_after_a_stall_whatever_was_typed() {
+        use crate::ssh_test_server::{client_over, serve, TestClient, TestServer};
+        use std::time::Duration;
+
+        // The paused clock only moves once there is nothing left to do.
+        async fn idle() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let server = TestServer::default();
+        let (stall, sizes) = (Arc::clone(&server.stall), Arc::clone(&server.sizes));
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        serve(server, |c| c.window_size = 64 * 1024 * 1024, server_io);
+        let session = client_over(client_io, crate::build_ssh_client_config(), TestClient::default())
+            .await
+            .expect("in-process SSH connection");
+        let channel = session.channel_open_session().await.unwrap();
+        let (tx, rx) = mpsc::channel::<TerminalCommand>(32);
+        let (resize_tx, resize_rx) = tokio::sync::watch::channel(PtySize { cols: 80, rows: 24 });
+        let pump = tokio::spawn(pty_pump(channel, None, rx, resize_rx, Arc::new(PageDrawn::default()), |buf: &mut Vec<u8>| buf.clear()));
+        // More than once: which of two things that are ready goes first is left
+        // to chance.
+        for cols in 101..=110 {
+            let stalled = stall.lock().await;
+            while tx.capacity() == tx.max_capacity() {
+                tx.send(TerminalCommand::Data(vec![b'x'; 16 * 1024])).await.unwrap();
+                idle().await;
+            }
+            resize_tx.send(PtySize { cols, rows: 40 }).unwrap();
+            idle().await;
+            drop(stalled);
+            idle().await;
+            assert_eq!(sizes.lock().unwrap().last(), Some(&(cols, 40)));
+        }
+        drop((tx, resize_tx));
+        pump.await.unwrap();
     }
 
     /// The count of a control sequence is cut to the terminal's size as it is

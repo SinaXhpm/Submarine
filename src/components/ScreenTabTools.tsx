@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Signal, SignalHigh, SignalLow, SignalMedium, SignalZero, X } from "lucide-react";
 import { SwitchRow } from "./FormRows";
-import { RdpShareFields, RdpSpeedFields } from "./RdpOptionFields";
+import { RdpShareFields, RdpSpeedFields, RdpWindowsKeyField } from "./RdpOptionFields";
 import { VncSpeedFields } from "./VncOptionFields";
 import { formatBytes, formatRate, GOOD_BELOW_MS, LINK_WORDS, linkQuality, WEAK_FROM_MS, type LinkQuality, type LinkStats } from "../util/screenLink";
 import type { RdpOptions } from "../util/rdpOptions";
@@ -221,6 +221,7 @@ export function RdpSettingsPanel({ o, set, reconnect }: { o: RdpOptions; set: (p
         checked={o.clipboard}
         onChange={(clipboard) => set({ clipboard })}
       />
+      <RdpWindowsKeyField o={o} set={set} />
       {reconnect && <ReconnectBar onReconnect={reconnect} />}
       {kept()}
     </>

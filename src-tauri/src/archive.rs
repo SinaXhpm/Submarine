@@ -793,7 +793,7 @@ fn check_staged_policy(stage: &Path, dest: &Path) -> Result<(), String> {
     for entry in std::fs::read_dir(stage).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         let to = dest.join(entry.file_name());
-        crate::check_local_path_policy(to.clone())?;
+        crate::check_incoming_path(&to)?;
         let meta = std::fs::symlink_metadata(entry.path()).map_err(|e| e.to_string())?;
         if meta.is_dir() && !is_link(&meta) {
             check_staged_policy(&entry.path(), &to)?;
@@ -956,39 +956,52 @@ fn sh_quote(value: &str) -> String {
 /// What every remote job script starts with. The script reaches `sh -s` on
 /// the channel's stdin, and that stdin then stays open until the job ends; it
 /// closing (a cancel, or the connection going away) is the signal to stop.
-/// `run` starts a tool in the background, with a watcher on that stdin that
-/// signals the script's shell when it closes; the shell then stops the tool,
-/// its own child, so that pid can't have been handed to anything else. The
-/// tool's exit code is left in `rc`, 130 when it was stopped. `run_to` does
-/// the same with the tool's output going to a file.
+/// `job_init` starts a watcher on that stdin that signals the script's shell
+/// when it closes, and `job_end` ends the watcher and the script. There is one
+/// for the whole job. Each step had its own, but under Cygwin and Git Bash no
+/// other can read that stdin once the first was killed: it looked closed, and
+/// the second step took that for a cancel.
+///
+/// `run` starts a tool in the background and waits for it. At the signal the
+/// shell stops the tool, its own child, so that pid can't have been handed to
+/// anything else. The tool's exit code is left in `rc`, 130 when it was
+/// stopped. `run_to` does the same with the tool's output going to a file.
+/// Both leave fd 3 open for the tool, which has no use for it: closing it there
+/// makes bash 3.2, the sh of macOS, free the script's input twice, and it ended
+/// every tool with "Abort trap" before it ran.
 const JOB_FNS: &str = r#"job_init() {
   exec 3<&0
   stop=0
-  trap 'stop=1' USR1
+  pid=
+  trap 'stop=1; [ -z "$pid" ] || kill "$pid" 2>/dev/null' USR1
+  ( while read -r line; do :; done; kill -USR1 $$ ) <&3 3<&- >/dev/null 2>&1 &
+  dog=$!
+}
+job_end() {
+  kill "$dog" 2>/dev/null
+  wait "$dog" 2>/dev/null
+  exit "$1"
 }
 watch_job() {
   pid=$!
-  ( while read -r line; do :; done; kill -USR1 $$ ) <&3 3<&- >/dev/null 2>&1 &
-  dog=$!
+  [ "$stop" -eq 0 ] || kill "$pid" 2>/dev/null
   wait "$pid"
   rc=$?
   if [ "$stop" -eq 1 ]; then
-    kill "$pid" 2>/dev/null
     wait "$pid" 2>/dev/null
     rc=130
   fi
-  kill "$dog" 2>/dev/null
-  wait "$dog" 2>/dev/null
+  pid=
   return 0
 }
 run() {
-  "$@" </dev/null 3<&- &
+  "$@" </dev/null &
   watch_job
 }
 run_to() {
   out=$1
   shift
-  "$@" </dev/null >"$out" 3<&- &
+  "$@" </dev/null >"$out" &
   watch_job
 }
 need() {
@@ -1012,7 +1025,9 @@ need() {
 ///
 /// GNU tar's exit code 1 means a file changed while it was read, and zip's 18
 /// that a file could not be read. The archive is still made, and the tool's
-/// messages come back as a warning.
+/// messages come back as a warning. Other tars (macOS, FreeBSD, busybox) exit 1
+/// for everything, a full disk too: what they made then must not take the place
+/// of an archive that is whole.
 const ARCHIVE_FN: &str = r#"archive_main() {
   job_init
   cd -- "$1" || return 1
@@ -1044,7 +1059,11 @@ const ARCHIVE_FN: &str = r#"archive_main() {
   esac
   warn=0
   case $format/$rc in
-    zip/18|tar/1|tar.gz/1) warn=1; rc=0 ;;
+    zip/18) warn=1; rc=0 ;;
+    tar/1|tar.gz/1)
+      case $(tar --version </dev/null 2>/dev/null) in
+        *"GNU tar"*) warn=1; rc=0 ;;
+      esac ;;
   esac
   if [ "$rc" -eq 0 ] && [ "$stop" -eq 1 ]; then
     rc=130
@@ -1222,7 +1241,7 @@ fn archive_script(dir: &str, names: &[String], name: &str, format: Format, overw
         Format::Tar | Format::TarGz => names.iter().map(|n| sh_quote(n)).collect(),
     };
     format!(
-        "{}{}archive_main {} {} {} {} {}; exit $?\n",
+        "{}{}archive_main {} {} {} {} {}; job_end $?\n",
         JOB_FNS,
         ARCHIVE_FN,
         sh_quote(dir),
@@ -1235,7 +1254,7 @@ fn archive_script(dir: &str, names: &[String], name: &str, format: Format, overw
 
 fn extract_script(dir: &str, name: &str, folder: Option<&str>, format: Format) -> String {
     format!(
-        "{}{}extract_main {} {} {} {}; exit $?\n",
+        "{}{}extract_main {} {} {} {}; job_end $?\n",
         JOB_FNS,
         EXTRACT_FNS,
         sh_quote(dir),
@@ -2198,13 +2217,13 @@ mod tests {
     fn scripts_quote_every_value() {
         let names = strings(&["it's", "-rf"]);
         let tar = archive_script("/srv/my dir", &names, "o.tar.gz", Format::TarGz, false);
-        assert!(tar.ends_with("archive_main '/srv/my dir' 'o.tar.gz' 0 tar.gz 'it'\\''s' '-rf'; exit $?\n"), "{}", tar);
+        assert!(tar.ends_with("archive_main '/srv/my dir' 'o.tar.gz' 0 tar.gz 'it'\\''s' '-rf'; job_end $?\n"), "{}", tar);
         let zip = archive_script("/srv", &names, "o.zip", Format::Zip, true);
-        assert!(zip.ends_with("archive_main '/srv' 'o.zip' 1 zip './it'\\''s' './-rf'; exit $?\n"), "{}", zip);
+        assert!(zip.ends_with("archive_main '/srv' 'o.zip' 1 zip './it'\\''s' './-rf'; job_end $?\n"), "{}", zip);
         let unzip = extract_script("/srv/a b", "it's.zip", Some("-x y"), Format::Zip);
-        assert!(unzip.ends_with("extract_main '/srv/a b' 'it'\\''s.zip' '-x y' zip; exit $?\n"), "{}", unzip);
+        assert!(unzip.ends_with("extract_main '/srv/a b' 'it'\\''s.zip' '-x y' zip; job_end $?\n"), "{}", unzip);
         let here = extract_script("/srv", "a.tar", None, Format::Tar);
-        assert!(here.ends_with("extract_main '/srv' 'a.tar' '' tar; exit $?\n"), "{}", here);
+        assert!(here.ends_with("extract_main '/srv' 'a.tar' '' tar; job_end $?\n"), "{}", here);
     }
 
     #[cfg(unix)]
@@ -2621,12 +2640,24 @@ mod tests {
         fn tar_exit_1_is_a_warning() {
             let root = temp_root("warn");
             let bin = root.join("bin");
-            fake_tool(&bin, "tar", "while [ $# -gt 0 ]; do case $1 in -czf|-cf) f=$2; shift;; esac; shift; done; echo data > \"$f\"; echo 'tar: a.log: file changed as we read it' >&2; exit 1");
+            let tar = |version: &str, says: &str| {
+                let body = format!("[ \"$1\" = --version ] && {{ echo '{version}'; exit 0; }}; while [ $# -gt 0 ]; do case $1 in -czf|-cf) f=$2; shift;; esac; shift; done; echo data > \"$f\"; echo 'tar: {says}' >&2; exit 1");
+                fake_tool(&bin, "tar", &body);
+            };
+            tar("tar (GNU tar) 1.34", "a.log: file changed as we read it");
             std::fs::write(root.join("a.log"), b"x").unwrap();
             let (code, out) = sh_job(&root, &archive_script(".", &strings(&["a.log"]), "o.tar.gz", Format::TarGz, false), Some(&bin), None);
             assert_eq!(code, 0, "{}", out);
             assert!(out.contains(WARN_MARKER) && out.contains("file changed as we read it"), "{}", out);
             assert!(root.join("o.tar.gz").is_file());
+            // From any other tar it can be a full disk: the archive there stays.
+            std::fs::write(root.join("o.tar.gz"), b"whole").unwrap();
+            for version in ["bsdtar 3.5.3 - libarchive 3.7.4", "tar (busybox) 1.36.1"] {
+                tar(version, "Write error");
+                let (code, out) = sh_job(&root, &archive_script(".", &strings(&["a.log"]), "o.tar.gz", Format::TarGz, true), Some(&bin), None);
+                assert!(code == 1 && out.contains("Write error") && !out.contains(WARN_MARKER), "{} {}", code, out);
+                assert_eq!(std::fs::read(root.join("o.tar.gz")).unwrap(), b"whole");
+            }
             no_staging_left(&root);
             let _ = std::fs::remove_dir_all(&root);
         }
@@ -2657,6 +2688,23 @@ mod tests {
             let (code, out) = sh_job(&root, &extract_script(".", "x.tar", None, Format::Tar), Some(&bin), Some(std::time::Duration::from_millis(800)));
             assert_eq!(code, 130, "{}", out);
             no_staging_left(&root);
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        // With one for each step, a cancel that came as a step began was only
+        // noticed at its end.
+        #[test]
+        fn one_watcher_lasts_for_the_whole_job() {
+            let root = temp_root("watcher");
+            let job = |work: &str| format!("{JOB_FNS}work() {{\n  job_init\n{work}\n}}\nwork; job_end 5\n");
+            let steps = "a=$dog; run true; b=$rc; run_to list echo x; c=$rc; run false; [ $a = $dog ] && echo same $b $c $rc";
+            assert_eq!(sh_job(&root, &job(steps), None, None), (5, "same 0 0 1\n".to_string()));
+            let started = std::time::Instant::now();
+            let between = "while [ $stop = 0 ]; do sleep 0.1; done; run sleep 60; echo $rc";
+            let (code, out) = sh_job(&root, &job(between), None, Some(std::time::Duration::from_millis(300)));
+            // dash also says "Terminated".
+            assert!(code == 5 && out.starts_with("130\n"), "{} {}", code, out);
+            assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
             let _ = std::fs::remove_dir_all(&root);
         }
 

@@ -28,9 +28,9 @@ import { clearTerminal } from "./util/pasteText";
 import { errText, AI_CHATS_DELETED_EVENT, AI_LEVEL_EVENT, AI_OPEN_EVENT } from "./util/aiApi";
 import { joinSentences } from "./util/sentences";
 import {
-  AI_PAGE_ASKED, FONT_SIZE_ASKED, MAIN_WINDOW, TAB_DRAGGING, TAB_ENDED, TAB_LOG, TAB_RENAMED, TAB_RETURNED, TAB_STATE,
+  AI_PAGE_ASKED, FONT_SIZE_ASKED, MAIN_WINDOW, TAB_DRAGGING, TAB_ENDED, TAB_LOG, TAB_NOT_UPLOADED, TAB_RENAMED, TAB_RETURNED, TAB_STATE,
   TERM_COME_BACK, TERM_ENDED, TERM_NEW_ASKED, TERM_STATE, TERM_STATE_ASKED, WINDOW_LOST,
-  freezeSession, freezeTerminals, isSessionPackage, isTerminalPackage, ownConnOf, relayWindowEvents, sessionBlocked,
+  askForAttention, freezeSession, freezeTerminals, isSessionPackage, isTerminalPackage, ownConnOf, relayWindowEvents, sessionBlocked,
   setArrivals, setTerminalArrival, terminalBlocked, thawSession, thawTerminals, windowLabel,
   type Package, type Returned, type ReturnTo, type SessionPackage, type TabDragging, type TabState, type TermEnded,
   type TermState, type TerminalPackage,
@@ -212,6 +212,9 @@ function DetachedWindow() {
     if (s) void emit(TERM_NEW_ASKED, { sessionId: s.sessionId }).catch(() => {});
   }, []);
 
+  // Its shell was left with `exit` and Settings closes it then.
+  const exitedRef = useRef(false);
+
   // It ends here (its Close, or the window closed while it couldn't go
   // back): a server tab disconnected, a terminal closed; the window it came
   // from told, and this window closed.
@@ -233,7 +236,7 @@ function DetachedWindow() {
       const { sessionId, terminalId } = tp.state;
       await invoke("close_terminal", { terminalId }).catch(() => {});
       if (tp.ownLogin) await invoke("disconnect_session", { sessionId: ownConnOf(sessionId, terminalId) }).catch(() => {});
-      const gone: TermEnded = { sessionId, terminalId, label: ME };
+      const gone: TermEnded = { sessionId, terminalId, label: ME, exited: exitedRef.current };
       await emit(TERM_ENDED, gone).catch(() => {});
     }
     await invoke("detach_close", { labels: [ME] }).catch(() => appWindow.destroy());
@@ -428,6 +431,17 @@ function DetachedWindow() {
     return () => { void off.then((f) => f()).catch(() => {}); };
   }, []);
 
+  // A save in another program that didn't reach the server: the main window
+  // hears of it and knows where the tab is.
+  useEffect(() => {
+    const off = listen<{ label: string; message: string }>(TAB_NOT_UPLOADED, (e) => {
+      if (e.payload?.label !== ME || typeof e.payload.message !== "string") return;
+      askForAttention();
+      void confirm({ title: t("Changes not uploaded"), message: e.payload.message, justTell: true });
+    });
+    return () => { void off.then((f) => f()).catch(() => {}); };
+  }, [confirm, t]);
+
   // The maximize button's icon follows the window, however it changed.
   useEffect(() => {
     let off: (() => void) | null = null;
@@ -532,6 +546,7 @@ function DetachedWindow() {
         quickAuth={term.quickAuth}
         onTitle={onTermTitle}
         onClose={endHere}
+        onExited={() => { exitedRef.current = true; void endHere(); }}
         onNewTerminal={askNewTerminal}
       />
     ) : !session ? null

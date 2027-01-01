@@ -199,11 +199,13 @@ fn query_path(path: &str) -> Result<DirectoryQueryPath, NtStatus> {
             .map_or(("", path), |(directory, pattern)| (directory, pattern))
     };
     let directory = RelativePath::parse(directory).map_err(from_path_policy)?;
+    // `<`, `>` and `"` are wildcards here: Windows puts them in the place of others before it asks (`<.txt` for
+    // `*.txt`, `a>` for `a?`). The pattern is only matched against names, so they can't lead anywhere.
     if pattern.is_empty()
         || matches!(pattern, "." | "..")
         || pattern
             .chars()
-            .any(|character| character <= '\u{1F}' || matches!(character, ':' | '/' | '"' | '<' | '>' | '|'))
+            .any(|character| character <= '\u{1F}' || matches!(character, ':' | '/' | '|'))
     {
         return Err(NtStatus::OBJECT_NAME_INVALID);
     }
@@ -417,6 +419,32 @@ mod tests {
             assert!(returned_entries < 16, "bounded directory must reach its end");
         }
         assert!(returned_entries > 0);
+    }
+
+    #[test]
+    fn patterns_as_windows_sends_them_are_matched() {
+        let temporary_directory = TemporaryDirectory::create();
+        for name in ["a.txt", "b.TXT", "c.log"] {
+            std::fs::write(temporary_directory.0.join(name), b"content").expect("create directory entry");
+        }
+        let drive = RedirectedDrive::new(1, "Test", temporary_directory.0.clone(), false).expect("valid redirected folder");
+        let mut backend = WindowsRdpdrBackend::from_active_drive(drive);
+        let (file_id, _) = create_inner(&mut backend, &directory_create_request(r"\")).expect("open redirected root");
+
+        for (pattern, expected) in [("<.txt", vec!["a.txt", "b.TXT"]), (">.log", vec!["c.log"]), ("a\"*", vec!["a.txt"])] {
+            let mut request = query_request(file_id, FileInformationClassLevel::FILE_NAMES_INFORMATION);
+            request.path = format!(r"\{pattern}");
+            let mut names = Vec::new();
+            let end = loop {
+                match query_information_inner(&mut backend, &request) {
+                    Ok(information) => names.push(file_name(&information).to_owned()),
+                    Err(status) => break status,
+                }
+                request.initial_query = 0;
+            };
+            names.sort();
+            assert_eq!((names, end), (expected.into_iter().map(str::to_owned).collect(), NtStatus::NO_MORE_FILES), "{pattern}");
+        }
     }
 
     #[test]

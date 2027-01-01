@@ -360,14 +360,16 @@ const SftpWorkspace = ({ sessionId, disabled = false, serverId = 0, mirrorsConfi
   const [elevBusy, setElevBusy] = useState(false);
   const [elevError, setElevError] = useState<string | null>(null);
 
+  // Asked again once the tab is connected again: Disconnect ends root mode, and
+  // the badge stayed on over files handled as the login user.
   useEffect(() => {
-    if (ftp) return;
+    if (disabled || ftp) return;
     let cancelled = false;
     invoke<ElevationStatus>("sftp_elevation_status", { sessionId })
       .then((s) => { if (!cancelled) setElevation(s); })
       .catch(() => {});
     return () => { cancelled = true; };
-  }, [sessionId]);
+  }, [sessionId, disabled]);
 
   useEffect(() => {
     if (disabled || ftp) return;

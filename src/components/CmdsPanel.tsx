@@ -2,8 +2,10 @@ import { Fragment, useState, useEffect, useMemo, useRef, type ReactNode } from "
 import { parseCommandScope, scopeMatches, scopeToJson, serverScopeIds } from "../util/commandScope";
 import { invoke } from "@tauri-apps/api/core";
 import { Play, Plus, RefreshCw, Search, X, Terminal, StickyNote, ClipboardCopy, ChevronDown, ChevronRight, Pencil, Check, Server, Lock, Folder, FileCode2 } from "lucide-react";
-import { useConfirm } from "../ui/confirm";
+import { useConfirm, useVariablesPrompt } from "../ui/confirm";
 import { writeToTerminal } from "../util/pasteText";
+import { VARIABLE_EXAMPLE, commandVars, fillCommand } from "../util/commandVars";
+import { stripHidden } from "../util/hiddenChars";
 import SecretTextarea from "./SecretTextarea";
 import { splitTags, tagsProblem } from "../util/commandTags";
 import { commandFolders, inFolder } from "../util/commandFolders";
@@ -63,6 +65,7 @@ const cutOnCard = (button: HTMLElement) => {
 export const CmdsPanel = ({ activeTab, onClose, headerActions, serverId, serverName, sessionId, connected = false }: { activeTab: string; onClose: () => void; headerActions?: React.ReactNode; serverId?: number; serverName?: string; sessionId?: string; connected?: boolean }) => {
   const t = useT();
   const confirm = useConfirm();
+  const askVariables = useVariablesPrompt();
   const looks = useFolderLooks();
   const [tab, setTab] = useState<Tab>("commands");
   const [commands, setCommands] = useState<CommandItem[]>([]);
@@ -392,6 +395,26 @@ export const CmdsPanel = ({ activeTab, onClose, headerActions, serverId, serverN
   const toTerminal = (text: string, execute: boolean, cut = false, secret = false) =>
     void writeToTerminal({ terminalId: activeTab, text, enter: execute, cut, confirm, secret });
 
+  // Run or Paste of a command. One with variables (util/commandVars) asks for
+  // their values first and shows the whole line with them in it, so it no
+  // longer counts as cut short. More than one line, a long run of blanks and
+  // a secret are still asked about after that, as for any command. The hidden
+  // characters go first, as they do on the way to the terminal: one inside a
+  // variable would keep it from being seen as one here.
+  const sendCommand = async (c: CommandItem, execute: boolean, cut = false) => {
+    const secret = !!c.is_secret;
+    const text = stripHidden(c.content);
+    const vars = commandVars(text);
+    if (vars.length === 0) { toTerminal(c.content, execute, cut, secret); return; }
+    const values = await askVariables({
+      title: t("Values for \"{title}\"", { title: c.title || t("Untitled") }),
+      vars,
+      preview: secret ? null : (v) => stripHidden(fillCommand(text, v)),
+      okLabel: execute ? t("Run") : t("Paste"),
+    });
+    if (values) toTerminal(fillCommand(text, values), execute, false, secret);
+  };
+
   const copyToClipboard = async (text: string) => {
     try { await copyText(text); }
     catch (e) { console.error("Clipboard write failed:", e); }
@@ -476,6 +499,7 @@ export const CmdsPanel = ({ activeTab, onClose, headerActions, serverId, serverN
           className="w-full p-2 bg-black/40 border border-white/10 rounded font-mono text-[11px] text-zinc-200 placeholder-zinc-600 leading-relaxed resize-y focus:outline-none focus:border-primary/50 custom-scrollbar"
         />
       )}
+      <p className="text-[10px] text-zinc-500 leading-snug">{t("{example} asks for a value when you run or paste the command. The text after the colon is the default and can be left out.", { example: VARIABLE_EXAMPLE })}</p>
       <div className="flex items-center gap-2">
         {/* A toggle: its name stays "Secret", and aria-pressed says
             whether it is on (a label that turned into "Standard" left it
@@ -528,6 +552,7 @@ export const CmdsPanel = ({ activeTab, onClose, headerActions, serverId, serverN
         <button
           onClick={saveEdit}
           disabled={saving || !isDirty(target)}
+          data-unsaved={isDirty(target) || undefined}
           className="flex-1 h-7 rounded-lg bg-primary/10 text-primary border border-primary/20 hover:bg-primary hover:text-zinc-950 hover:border-primary flex items-center justify-center gap-1.5 text-[10px] font-bold transition-all disabled:opacity-40 disabled:cursor-not-allowed"
           title={isNew ? t("Add command") : t("Save (Ctrl+Enter)")}
         >
@@ -587,6 +612,7 @@ export const CmdsPanel = ({ activeTab, onClose, headerActions, serverId, serverN
         <button
           onClick={saveEdit}
           disabled={saving || !isDirty(target)}
+          data-unsaved={isDirty(target) || undefined}
           className="flex-1 h-7 min-w-[64px] rounded-lg bg-primary/10 text-primary border border-primary/20 hover:bg-primary hover:text-zinc-950 hover:border-primary flex items-center justify-center gap-1.5 text-[10px] font-bold transition-all disabled:opacity-40 disabled:cursor-not-allowed"
           title={isNew ? t("Add note") : (isDirty(target) ? t("Save changes (Ctrl+Enter)") : t("No unsaved changes"))}
         >
@@ -851,7 +877,7 @@ export const CmdsPanel = ({ activeTab, onClose, headerActions, serverId, serverN
                       </div>
                       <div className="flex gap-1.5 mt-2">
                         <button
-                          onClick={(e) => toTerminal(c.content, true, cutOnCard(e.currentTarget), !!c.is_secret)}
+                          onClick={(e) => void sendCommand(c, true, cutOnCard(e.currentTarget))}
                           className="flex-1 h-7 rounded-lg bg-primary/10 text-primary border border-primary/20 hover:bg-primary hover:text-zinc-950 hover:border-primary flex items-center justify-center gap-1.5 text-[10px] font-bold transition-all"
                           title={t("Run in active terminal (writes + Enter)")}
                         >
@@ -859,7 +885,7 @@ export const CmdsPanel = ({ activeTab, onClose, headerActions, serverId, serverN
                         </button>
                         {!c.is_secret && (
                           <button
-                            onClick={() => toTerminal(c.content, false)}
+                            onClick={() => void sendCommand(c, false)}
                             className="flex-1 h-7 rounded-lg bg-white/[0.04] border border-white/10 hover:bg-white/10 hover:border-white/20 text-zinc-300 hover:text-white flex items-center justify-center gap-1.5 text-[10px] font-bold transition-all"
                             title={t("Paste into active terminal (no Enter)")}
                           >

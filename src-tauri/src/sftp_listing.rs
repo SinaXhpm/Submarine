@@ -20,8 +20,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{ready, Context, Poll};
 use std::time::Duration;
 
+use futures::stream::{FuturesUnordered, StreamExt};
 use russh_sftp::client::error::Error as SftpError;
-use russh_sftp::client::fs::ReadDir;
+use russh_sftp::client::fs::{Metadata, ReadDir};
 use russh_sftp::client::SftpSession;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -198,6 +199,62 @@ pub(crate) async fn read_dir(sftp: &SftpSession, path: &str) -> Result<ReadDir, 
 /// (`started` was the count just before it), and any begun since.
 fn side_by_side(running: u64, started: u64, started_now: u64) -> u64 {
     (running + started_now.saturating_sub(started)).clamp(1, MOST_SIDE_BY_SIDE)
+}
+
+/// How many of `ask_each`'s questions are on their way at a time.
+const ASKED_AT_ONCE: usize = 16;
+
+/// What the server says about each of `paths`, in their order; with `follow`,
+/// about what a link leads to. For what a listing leaves open: where its links
+/// lead, and the type of an entry, which a server may leave out. One after the
+/// other, 500 links at 100 ms take 50 seconds.
+pub(crate) async fn ask_each(sftp: &SftpSession, paths: Vec<String>, follow: bool) -> Vec<Result<Metadata, SftpError>> {
+    let mut answers: Vec<Option<Result<Metadata, SftpError>>> = Vec::new();
+    answers.resize_with(paths.len(), || None);
+    let mut left = paths.into_iter().enumerate();
+    let mut asked = FuturesUnordered::new();
+    loop {
+        while asked.len() < ASKED_AT_ONCE {
+            let Some((i, path)) = left.next() else { break };
+            asked.push(async move {
+                let answer = if follow { sftp.metadata(path).await } else { sftp.symlink_metadata(path).await };
+                (i, answer)
+            });
+        }
+        let Some((i, answer)) = asked.next().await else { break };
+        answers[i] = Some(answer);
+    }
+    // Each has its answer by now.
+    answers.into_iter().flatten().collect()
+}
+
+/// A walk through the server's folders that looks into several at a time.
+pub(crate) struct Walk<Look, Looking> {
+    /// What it does in a folder, given its path and how deep it is.
+    look: Look,
+    at_once: usize,
+    left: Vec<(String, usize)>,
+    looking: FuturesUnordered<Looking>,
+}
+
+impl<Look: Fn(String, usize) -> Looking, Looking: std::future::Future> Walk<Look, Looking> {
+    pub(crate) fn new(top: &str, at_once: usize, look: Look) -> Self {
+        Walk { look, at_once, left: vec![(top.to_string(), 0)], looking: FuturesUnordered::new() }
+    }
+
+    /// Goes into this folder as well.
+    pub(crate) fn add(&mut self, folder: String, depth: usize) {
+        self.left.push((folder, depth));
+    }
+
+    /// What came of the next folder it is through with. `None`: that was all.
+    pub(crate) async fn next(&mut self) -> Option<Looking::Output> {
+        while self.looking.len() < self.at_once.max(1) {
+            let Some((folder, depth)) = self.left.pop() else { break };
+            self.looking.push((self.look)(folder, depth));
+        }
+        self.looking.next().await
+    }
 }
 
 struct Running<'a>(&'a Seen);

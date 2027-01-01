@@ -62,13 +62,24 @@ const lineFor = (tool: string, input: Record<string, unknown>, path: string | nu
 /**
  * The server's output as the terminal shows it. Colours and cursor moves
  * stay; what could act outside the view (titles, links, clipboard, mouse and
- * screen modes) goes. Line breaks become CR LF. One filter per stream: output
- * comes in pieces, and a sequence split between two of them is still caught,
- * while an unfinished one never reaches the terminal. A sequence that goes
- * leaves a CAN in its place: xterm ends any sequence on it and draws nothing,
- * so what is kept on either side can't join into a new one. A scan, not a
- * regex, so text full of unended sequences costs one pass.
+ * screen modes) goes, and so do a full reset and a cleared scrollback, which
+ * would take the commands before them along. Line breaks become CR LF. One
+ * filter per stream: output comes in pieces, and a sequence split between two
+ * of them is still caught, while an unfinished one never reaches the terminal.
+ * A sequence that goes leaves a CAN in its place: xterm ends any sequence on
+ * it and draws nothing, so what is kept on either side can't join into a new
+ * one. A scan, not a regex, so text full of unended sequences costs one pass.
+ *
+ * xterm repeats some sequences once per unit of the number in them (insert and
+ * delete lines, scroll, tabs, repeat the last character), and one number from
+ * the server could hold up the whole window. A session's own terminals have
+ * these cut down in the backend (term_filter.rs, which says what each costs);
+ * here it is done the same way: a count goes no further than the screen, and
+ * lines come out of a budget that every character and millisecond earn back.
  */
+const REPEATED = "LMSTIZb"; // the final characters of those sequences
+const WORK_MAX = 16 * 1024; // lines a stream may spend at once
+const REPEATS_PER_LINE = 64; // how many repeated characters cost a line
 const STRING_START = "]P_^X"; // after ESC: OSC, DCS, APC, PM, SOS
 const C1_STRING = new Set([0x90, 0x98, 0x9d, 0x9e, 0x9f]);
 const C1_CSI = 0x9b; // ESC [ as one character
@@ -84,10 +95,31 @@ const skipInside = (s: string, j: number) => {
   }
   return j;
 };
-const outputFilter = () => {
+type Size = () => { cols: number; rows: number };
+const outputFilter = (size: Size) => {
   let held = ""; // the start of a sequence the last piece ended in
   let dropping = false; // inside a string sequence, up to its end
+  let work = 0; // lines spent and not yet earned back
+  let lastPiece = performance.now();
+  const earn = (n: number) => { work = Math.max(0, work - n); };
+  const spend = (lines: number) => {
+    const n = Math.min(lines, Math.max(0, Math.floor(WORK_MAX - work)));
+    work += n;
+    return n;
+  };
+  /** How often xterm may repeat a sequence ending in `final` that asks for `wanted`. */
+  const allowed = (final: string, wanted: number) => {
+    const { cols, rows } = size();
+    if (final === "I" || final === "Z") return Math.min(wanted, cols);
+    if (final !== "b") return Math.max(1, spend(Math.min(wanted, rows)));
+    const n = Math.min(wanted, cols * rows);
+    return Math.max(1, Math.min(n, spend(Math.ceil(n / REPEATS_PER_LINE)) * REPEATS_PER_LINE));
+  };
   return (piece: string): string => {
+    const now = performance.now();
+    earn(now - lastPiece);
+    lastPiece = now;
+    let earned = held.length; // up to where this piece's characters are counted
     const s = held + piece;
     held = "";
     const kept: string[] = [];
@@ -140,27 +172,59 @@ const outputFilter = () => {
           dropping = true;
           continue;
         }
+        if (s[j] === "c") { drop(j + 1); continue; }
         if (s[j] !== "[") { i++; continue; }
         j = skipInside(s, j + 1);
       }
-      // A CSI. Of these only the private modes go: ESC [ ? … h, l, s or r.
+      // A CSI. Of these only the private modes go, ESC [ ? … h, l, s or r, and
+      // what clears the scrollback, ESC [ 3 J or ESC [ ? 3 J.
       if (j >= s.length) { hold(); continue; }
-      if (s[j] !== "?") { i++; continue; }
+      // The first number is the one a counted sequence reads, or an erasing one.
+      let count = 0;
+      let first = true;
+      const param = (c: number) => {
+        const digit = c - 0x30;
+        if (digit > 9) first = false;
+        else if (first) count = Math.min(count * 10 + digit, 1e6);
+      };
+      if (s[j] !== "?") {
+        while (j < s.length && isParam(s.charCodeAt(j))) {
+          param(s.charCodeAt(j));
+          j = skipInside(s, j + 1);
+        }
+        if (j >= s.length) { hold(); continue; }
+        if (s[j] === "J" && count === 3) { drop(j + 1); continue; }
+        if (REPEATED.includes(s[j])) {
+          earn(j - earned);
+          earned = j;
+          const wanted = Math.max(1, count);
+          const n = allowed(s[j], wanted);
+          if (n < wanted) {
+            keep(i);
+            kept.push(`\x1b[${n}${s[j]}`);
+            start = j + 1;
+          }
+          j++;
+        }
+        i = j;
+        continue;
+      }
       j++;
-      while (j < s.length && isParam(s.charCodeAt(j))) j++;
+      while (j < s.length && isParam(s.charCodeAt(j))) param(s.charCodeAt(j++));
       if (j >= s.length) hold();
-      else if ("hlsr".includes(s[j])) drop(j + 1);
+      else if ("hlsr".includes(s[j]) || (s[j] === "J" && count === 3)) drop(j + 1);
       // Cut off before its final byte, by an ESC or a control say: the start
       // goes, and what cut it off is looked at.
       else if (!isFinal(s.charCodeAt(j))) drop(j);
       else i = j + 1;
     }
     keep(s.length);
+    earn(s.length - earned);
     return kept.join("").replace(/\r?\n/g, "\r\n");
   };
 };
 /** Output that is complete, such as a stored record's. */
-const forTerminal = (s: string) => outputFilter()(s);
+const forTerminal = (s: string, size: Size) => outputFilter(size)(s);
 
 interface Props {
   feed: AiFeed;
@@ -200,10 +264,11 @@ export const AiTerminal = ({ feed, active, onStop }: Props) => {
     const shown = new Map<string, { line: string; waiting: boolean }>();
     // The output filter of each call's stream while it runs.
     const filters = new Map<string, (piece: string) => string>();
+    const size = () => ({ cols: term.cols, rows: term.rows });
     const filterFor = (callId: string, stream: string) => {
       const key = `${callId} ${stream}`;
       let f = filters.get(key);
-      if (!f) filters.set(key, (f = outputFilter()));
+      if (!f) filters.set(key, (f = outputFilter(size)));
       return f;
     };
     const writeRecord = (r: CallRecord) => {
@@ -211,8 +276,8 @@ export const AiTerminal = ({ feed, active, onStop }: Props) => {
       const how = r.how ? `  ${DIM(`[${HOW[r.how] ?? r.how}]`)}` : "";
       term.write(`${PROMPT}${line}${how}\r\n`);
       if (r.command) term.write(`${DIM("changed by you to:")} ${exactLines(r.command)}\r\n`);
-      if (r.out) term.write(forTerminal(r.out));
-      if (r.err) term.write(`\x1b[31m${forTerminal(r.err)}\x1b[0m`);
+      if (r.out) term.write(forTerminal(r.out, size));
+      if (r.err) term.write(`\x1b[31m${forTerminal(r.err, size)}\x1b[0m`);
       if ((r.out || r.err) && !(r.err || r.out || "").endsWith("\n")) term.write("\r\n");
       term.write(`${DIM(`[${exactLine(r.summary || r.state)}]`)}\r\n`);
     };
