@@ -7,7 +7,7 @@ import { useT } from "../i18n";
 // a 360px-wide viewport. The parent in DesktopApp uses `flex-col-reverse` on
 // mobile so this component visually lands at the bottom while staying first
 // in DOM order (keyboard tab-order stays intuitive).
-export const Sidebar = ({ activeTab, setActiveTab, isMobile, onLogout, profileName, syncing, agentsOn, agentsWaiting = 0 }: any) => {
+export const Sidebar = ({ activeTab, setActiveTab, isMobile, onLogout, profileName, syncing, syncTrouble, agentsOn, agentsWaiting = 0 }: any) => {
   const t = useT();
   // The profile rail is deliberately apart from the content rails below. Those
   // switch what you're looking at INSIDE the open profile; this one is about the
@@ -22,12 +22,15 @@ export const Sidebar = ({ activeTab, setActiveTab, isMobile, onLogout, profileNa
           ? 'text-primary bg-primary/10 shadow-[0_0_20px_rgba(var(--primary),0.15)]'
           : 'text-zinc-500 hover:text-zinc-200 hover:bg-white/5'
       }`}
-      title={profileName ? t("Profile — {name}", { name: profileName }) : t("Profile")}
+      title={[profileName ? t("Profile — {name}", { name: profileName }) : t("Profile"), syncTrouble && t("Cloud sync isn't working: {reason}", { reason: syncTrouble })].filter(Boolean).join("\n")}
     >
       <UserCircle size={20} className={activeTab === 'profile' ? "drop-shadow-[0_0_8px_rgba(var(--primary),0.5)]" : ""} />
       {/* Sync moved into the panel, so the rail carries the only cue that it's
-          running — otherwise a background sync would be completely invisible. */}
-      {syncing && <span className="absolute top-1 right-1 h-1.5 w-1.5 rounded-full bg-primary animate-pulse-brief" />}
+          running — otherwise a background sync would be completely invisible.
+          And that the last one failed: the panel says why. */}
+      {syncing
+        ? <span className="absolute top-1 right-1 h-1.5 w-1.5 rounded-full bg-primary animate-pulse-brief" />
+        : syncTrouble && <span role="img" aria-label={t("Cloud sync isn't working: {reason}", { reason: syncTrouble })} className="absolute top-1 right-1 h-2 w-2 rounded-full bg-rose-500" />}
     </button>
   );
 

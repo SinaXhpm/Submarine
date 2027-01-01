@@ -68,6 +68,12 @@ pub fn server_id(server: &str) -> &str {
 /// Filename for the persisted bearer token under `app_data_dir`.
 const TOKEN_FILENAME: &str = "cloud_token.json";
 
+/// How long one sync exchange may take, both ways: a whole profile over a slow
+/// line or through a proxy takes longer than a sign-in, and one cut off at the
+/// limit starts over from nothing with the next sync. A server that is down is
+/// noticed long before (`cloud_config::CONNECT_TIMEOUT`).
+const SYNC_TIMEOUT: Duration = Duration::from_secs(150);
+
 /// How long a sign-out waits for the server to revoke the token. The token is
 /// forgotten here either way; this only bounds how long the UI waits for a
 /// server that doesn't answer.
@@ -1044,12 +1050,12 @@ async fn post_json_authed<T: Serialize>(
     value: &T,
 ) -> Result<reqwest::Response, String> {
     let (request, gzipped) = json_body(&session.endpoint, session.http().post(session.url(path)), value, true)?;
-    let resp = request.header(AUTH_HEADER, &session.token).send().await.map_err(network)?;
+    let resp = request.header(AUTH_HEADER, &session.token).timeout(SYNC_TIMEOUT).send().await.map_err(network)?;
     if !(gzipped && matches!(resp.status().as_u16(), 400 | 411 | 415)) {
         return check_authed(app, state, session, resp).await;
     }
     let (request, _) = json_body(&session.endpoint, session.http().post(session.url(path)), value, false)?;
-    let retry = send_authed(app, state, session, request).await;
+    let retry = send_authed(app, state, session, request.timeout(SYNC_TIMEOUT)).await;
     if retry.is_ok() {
         session.endpoint.request_gzip.store(false, Ordering::Relaxed);
     }

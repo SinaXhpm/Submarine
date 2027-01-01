@@ -16,6 +16,7 @@ import { AgentSettings } from "./agents/AgentSettings";
 import { ShortcutSettings } from "./ShortcutSettings";
 import { useIsNarrow } from "../hooks/useViewport";
 import FontPicker from "./FontPicker";
+import SyncProxySetting from "./SyncProxySetting";
 import { loadInstalledFonts } from "../util/systemFonts";
 import { MAX_SCROLLBACK, MIN_SCROLLBACK, clampScrollback } from "../util/terminalScrollback";
 import {
@@ -1076,7 +1077,7 @@ function LanguageSetting() {
   );
 }
 
-const SettingsPanel = ({ settings, setSettings, onOpenLogs, onOpenAiChats, onOpenAgents, servers = [] }: any) => {
+const SettingsPanel = ({ settings, setSettings, onOpenLogs, onOpenAiChats, onOpenAgents, onSyncProxySaved, servers = [] }: any) => {
   const t = useT();
   const narrow = useIsNarrow();
   const accentColors = [
@@ -1342,6 +1343,10 @@ const SettingsPanel = ({ settings, setSettings, onOpenLogs, onOpenAiChats, onOpe
               >
                 <span className={`absolute top-0.5 h-5 w-5 rounded-full bg-knob transition-all ${settings.autoSync !== false ? 'left-[22px]' : 'left-0.5'}`} />
               </button>
+            </div>
+
+            <div className="border-t border-white/5 pt-4">
+              <SyncProxySetting onSaved={onSyncProxySaved} />
             </div>
 
             {settings.autoSync !== false && (

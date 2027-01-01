@@ -1070,7 +1070,8 @@ pub fn clear_foreign_schema(conn: &Connection) -> Result<(), String> {
     }
     conn.execute_batch(
         "DROP TABLE IF EXISTS held_approvals; DROP TABLE IF EXISTS held_scripts; DROP TABLE IF EXISTS lost_links;
-         DROP TABLE IF EXISTS held_wipes; DROP TABLE IF EXISTS held_deletions;",
+         DROP TABLE IF EXISTS held_wipes; DROP TABLE IF EXISTS held_deletions;
+         DROP TABLE IF EXISTS sync_base;",
     )
     .map_err(|e| format!("[VAULT] FOREIGN_SCHEMA: {e}"))
 }

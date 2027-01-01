@@ -34,6 +34,8 @@ import { SHOW_RECENT_KEY, forgetAllRecent, readPinned, readRecent, readShowRecen
 import { setFolderLooksProfile } from "./util/commandFolderLooks";
 import { SHOW_THIS_PC_KEY, listLocalShells, localShellLabel, readShowThisPc, type LocalShell } from "./util/localShells";
 import { useIsNarrow } from "./hooks/useViewport";
+import { useCloudSync } from "./hooks/useCloudSync";
+import { syncProblemHint, syncProblemKind, syncProblemText, syncTrouble, type SyncReport, type SyncRun } from "./util/syncStatus";
 import { appLocked, closeAskedWhileLocked } from "./util/appLock";
 import { IS_IOS, IS_MOBILE } from "./util/platform";
 import { FONT_FAMILY_KEY, FONT_SIZE_KEY, FONT_SIZE_REQUEST, readFontFamily, readFontSize, requestedFontSize } from "./util/terminalFont";
@@ -145,7 +147,6 @@ type LocalTab = { id: string; name: string; kind: string };
 
 // What a cloud sync did (lib.rs). With `trouble` it broke off half-way, and the
 // rest is what it did until then.
-type SyncReport = { pushed: number; pulled: number; key_change: boolean; removed?: number; emptied?: number; backup?: string | null; trouble?: string | null };
 
 // A saved server's tab, as a click on it opens it.
 function sessionOf(server: any): Session {
@@ -183,10 +184,8 @@ function DesktopApp() {
   // until ProfileSelectPage's onUnlocked fires, at which point the app
   // flips straight into the main view — no intermediate state.
   const [activeProfile, setActiveProfile] = useState<string | null>(null);
-  // Per-entity cloud sync of the OPEN profile (the new Last-Write-Wins model).
-  // `cloudSyncing` gates the sidebar button; `lastSyncLabel` feeds its tooltip.
-  const [cloudSyncing, setCloudSyncing] = useState(false);
-  const [lastSyncLabel, setLastSyncLabel] = useState<string | null>(null);
+  // The profile is about to close, and what was changed last goes up first.
+  const [sendingLast, setSendingLast] = useState(false);
   const [activeView, setActiveView] = useState<string>("nodes");
   const [sessions, setSessions] = useState<Session[]>([]);
   // Tracks the live status of each open session ('connecting' | 'connected'
@@ -973,58 +972,49 @@ function DesktopApp() {
     }
   }, []);
 
-  // Per-entity cloud sync of the currently-open profile. Pushes every locally
-  // changed record and merges back the server's view (Last-Write-Wins by HLC),
-  // without the server ever decrypting anything. A guard prevents overlapping
-  // runs; on success we reload all local lists so a pulled change shows at once.
-  const handleCloudSync = useCallback(async () => {
-    const failed = (msg: string) => {
-      setShareGone(shareGoneFrom(msg));
-      if (/NO_TOKEN|invalid_token|Missing auth|401/i.test(msg)) {
-        addLog(t("Cloud sync: not signed in. Open the Cloud panel from the profile picker and sign in first."), "error");
-      } else if (/NO_PROFILE_OPEN|DB_NOT_OPEN|NO_KEY|NO_HLC/i.test(msg)) {
-        addLog(t("Cloud sync: no profile open — unlock a profile first."), "error");
-      } else {
-        addLog(t("Cloud sync failed: {error}", { error: msg }), "error");
-      }
-    };
-    setCloudSyncing(true);
-    try {
-      const report = await invoke<SyncReport>("sync_now");
-      setShareGone(null);
-      await refreshAll();
+  // Cloud sync of the open profile: the button, after an edit and by the clock
+  // (hooks/useCloudSync.ts). What each one did stands on the Profile page.
+  // refreshAll is new on every render, and the hook always calls the last one.
+  const refreshAllRef = useRef(refreshAll);
+  refreshAllRef.current = refreshAll;
+  const onSyncDone = useCallback(async (run: SyncRun, before: SyncRun | undefined) => {
+    const { report, error, source } = run;
+    const byHand = source === "button";
+    const gone = shareGoneFrom(error);
+    if (report || gone) setShareGone(gone);
+    if (report) {
+      if (byHand || report.pulled + report.combined > 0) await refreshAllRef.current();
       refreshSharedState();
-      if (report.trouble) {
-        failed(report.trouble);
-      } else {
-        setLastSyncLabel(t("Last synced {time}", { time: new Date().toLocaleTimeString() }));
-        addLog(t("Cloud sync complete — pushed {pushed}, pulled {pulled}.", { pushed: report.pushed, pulled: report.pulled }), "success");
-      }
       logRemoved(report);
-      if (report.key_change) {
-        addLog(t("This shared profile's key has changed. Your changes aren't uploaded until you deal with the notice in Servers."), "info");
-      }
-    } catch (e) {
-      failed(String(e));
-    } finally {
-      setCloudSyncing(false);
     }
-    // refreshAll closes over stable setters; addLog is memoised. Intentionally
-    // excluded to keep this handler identity stable across renders.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [addLog, logRemoved]);
+    // One in the background says so once, not at every try.
+    if (error && (byHand || !before?.error || syncProblemKind(before.error) !== syncProblemKind(error))) {
+      const known = syncProblemKind(error) !== "other";
+      addLog(t("Cloud sync failed: {error}", { error: joinSentences(syncProblemText(error), syncProblemHint(error), known && error) }), "error");
+    } else if (!error && byHand && report) {
+      addLog(t("Cloud sync complete — pushed {pushed}, pulled {pulled}.", { pushed: report.pushed, pulled: report.pulled }), "success");
+    }
+    if (report?.key_change && byHand) {
+      addLog(t("This shared profile's key has changed. Your changes aren't uploaded until you deal with the notice in Servers."), "info");
+    }
+  }, [addLog, logRemoved, refreshSharedState]);
+  const cloudSync = useCloudSync({
+    unlocked: isUnlocked,
+    autoSync: appSettings.autoSync !== false,
+    intervalMin: appSettings.syncIntervalMin,
+    onDone: onSyncDone,
+  });
+  const { syncNow: handleCloudSync, bump: bumpSync, flush: sendWaiting, wouldFlush } = cloudSync;
+  const syncFailure = syncTrouble(cloudSync.state.runs);
+  // Before the profile closes: an edit from a few seconds ago would stay on
+  // this device until the profile is opened here again. Not for long, though.
+  const sendLastEdits = useCallback(async () => {
+    if (!wouldFlush()) return;
+    setSendingLast(true);
+    try { await sendWaiting(3000); }
+    finally { setSendingLast(false); }
+  }, [sendWaiting, wouldFlush]);
 
-  // ---- Auto-sync (hybrid: after-edit debounce + window focus + interval) ----
-  //
-  // A quiet counterpart to handleCloudSync: it never toasts. Cloud sync is a
-  // background convenience, so a transient network blip or a not-signed-in state
-  // must not spew errors while the user is doing something else. Overlap is
-  // guarded by a ref (React state is too laggy for timer/event callbacks that
-  // fire between renders). Only the OUTCOME that matters — a pull that changed
-  // local data — refreshes the UI.
-  const autoSyncBusy = useRef(false);
-  const isUnlockedRef = useRef(isUnlocked);
-  useEffect(() => { isUnlockedRef.current = isUnlocked; }, [isUnlocked]);
   // What a shared profile still waits on from an earlier session shows on unlock.
   useEffect(() => {
     if (isUnlocked) refreshSharedState();
@@ -1042,52 +1032,6 @@ function DesktopApp() {
     }
     await handleCloudSync();
   }, [addLog, handleCloudSync]);
-  // Mirror cloudSyncing into a ref so quietSync can see a manual sync in flight
-  // WITHOUT depending on the state — otherwise every sync would toggle
-  // cloudSyncing, change quietSync's identity, and tear down + restart the
-  // interval effect, resetting the periodic timer so it might never fire.
-  const cloudSyncingRef = useRef(cloudSyncing);
-  useEffect(() => { cloudSyncingRef.current = cloudSyncing; }, [cloudSyncing]);
-
-  // When the last background sync actually ran. The focus trigger reads this so
-  // it can't out-pace the cadence the user configured — see the interval effect.
-  const lastSyncAt = useRef(0);
-  // refreshAll is redefined every render, so quietSync (which is deliberately
-  // identity-stable) would otherwise capture the very first one forever and
-  // repopulate the lists through stale handlers after a pull.
-  const refreshAllRef = useRef(refreshAll);
-  refreshAllRef.current = refreshAll;
-
-  const quietSync = useCallback(async () => {
-    if (autoSyncBusy.current || cloudSyncingRef.current) return;
-    if (!isUnlockedRef.current) return;
-    autoSyncBusy.current = true;
-    setCloudSyncing(true);
-    try {
-      const report = await invoke<SyncReport>("sync_now");
-      setShareGone(shareGoneFrom(report.trouble));
-      if (report.pulled > 0) await refreshAllRef.current();
-      refreshSharedState();
-      if (!report.trouble) setLastSyncLabel(t("Last synced {time}", { time: new Date().toLocaleTimeString() }));
-      logRemoved(report);
-    } catch (e) {
-      // Silent by design — not signed in, offline, or a viewer with nothing to
-      // push. The manual Sync-now button is where errors surface loudly. Being
-      // out of a share isn't one that passes: the Servers page says so.
-      const gone = shareGoneFrom(e);
-      if (gone) setShareGone(gone);
-    } finally {
-      // Stamped even on failure: a server that's down shouldn't turn every
-      // window focus into a fresh retry storm.
-      lastSyncAt.current = Date.now();
-      autoSyncBusy.current = false;
-      setCloudSyncing(false);
-    }
-    // All refs/setters are stable — quietSync keeps a fixed identity so the
-    // interval effect isn't rebuilt on every sync.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
   // The user's call on what is held (HeldDeletions). The sync that follows
   // sends kept rows, which brings them back for everyone (a viewer's stay on
   // this device), and deletions nothing had confirmed until now: this device
@@ -1105,15 +1049,6 @@ function DesktopApp() {
     await handleCloudSync();
   }, [addLog, handleCloudSync, refreshSharedState]);
 
-  // After-edit push, debounced so a burst of edits collapses into one sync a few
-  // seconds after the user stops. Mutation handlers call this.
-  const bumpTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const bumpSync = useCallback(() => {
-    if (!appSettings.autoSync) return;
-    if (bumpTimer.current) clearTimeout(bumpTimer.current);
-    bumpTimer.current = setTimeout(() => { quietSync(); }, 6000);
-  }, [appSettings.autoSync, quietSync]);
-
   // A password typed into a connect prompt with "Save password" ticked was
   // saved once its login worked: the servers changed, and the change syncs.
   useEffect(() => {
@@ -1125,52 +1060,6 @@ function DesktopApp() {
     }).then((fn) => { if (gone) fn(); else unlisten = fn; });
     return () => { gone = true; if (unlisten) unlisten(); };
   }, [refreshServers, bumpSync]);
-
-  // Turning auto-sync off has to cancel a push that's already armed. The check
-  // above only runs when the timer is SCHEDULED, so editing something and then
-  // switching auto-sync off within the six-second window still fired the sync —
-  // which is precisely the moment someone reaching for that switch (metered
-  // connection, about to go offline) most wants it not to.
-  useEffect(() => {
-    if (appSettings.autoSync) return;
-    if (bumpTimer.current) {
-      clearTimeout(bumpTimer.current);
-      bumpTimer.current = null;
-    }
-  }, [appSettings.autoSync]);
-
-  // Interval (pulls collaborators' changes on shared profiles) + on-focus fresh
-  // pull. Both are no-ops until a profile is unlocked and auto-sync is enabled.
-  useEffect(() => {
-    if (!isUnlocked || !appSettings.autoSync) return;
-    const INTERVAL_MS = Math.max(1, appSettings.syncIntervalMin || 5) * 60 * 1000;
-    // Pull once shortly after unlock so the app opens on fresh data (a delay so
-    // the unlock's own refresh + autostart settle first).
-    const initial = setTimeout(() => { quietSync(); }, 4000);
-    const id = setInterval(() => { quietSync(); }, INTERVAL_MS);
-    let focusTimer: ReturnType<typeof setTimeout> | null = null;
-    // Coming back to the window is a good moment to be fresh, but it used to be
-    // an UNCONDITIONAL sync — and on a desktop app you alt-tab back constantly,
-    // so this fired far more often than the interval ever did. The cadence the
-    // user picked was effectively decoration: set it to 30 minutes and you'd
-    // still sync every time you switched windows. Now focus only pulls when the
-    // interval is already due, so the setting means what it says.
-    const onFocus = () => {
-      if (document.visibilityState === "hidden") return;
-      if (Date.now() - lastSyncAt.current < INTERVAL_MS) return;
-      if (focusTimer) clearTimeout(focusTimer);
-      focusTimer = setTimeout(() => { quietSync(); }, 1500);
-    };
-    window.addEventListener("focus", onFocus);
-    document.addEventListener("visibilitychange", onFocus);
-    return () => {
-      clearTimeout(initial);
-      clearInterval(id);
-      if (focusTimer) clearTimeout(focusTimer);
-      window.removeEventListener("focus", onFocus);
-      document.removeEventListener("visibilitychange", onFocus);
-    };
-  }, [isUnlocked, appSettings.autoSync, appSettings.syncIntervalMin, quietSync]);
 
   // The servers this device connected to last (the Recent row on the Servers
   // page): a server goes first each time a tab of it reaches "connected".
@@ -1519,10 +1408,20 @@ function DesktopApp() {
   // `close()` again here would loop us straight back into the same prompt.
   useEffect(() => {
     let unlisten: (() => void) | null = null;
+    let closing = false;
     appWindow.onCloseRequested(async (event) => {
       // The tabs in windows of their own close with this one too.
       const n = sessionsRef.current.length + Object.keys(detachedRef.current).length;
-      if (n === 0) return; // nothing to lose — let the close proceed
+      // Asked again while the last edits go up: then without them.
+      if (closing) return;
+      if (n === 0) {
+        if (!wouldFlush()) return; // nothing to lose — let the close proceed
+        event.preventDefault();
+        closing = true;
+        await sendLastEdits().catch(() => {});
+        await appWindow.destroy();
+        return;
+      }
       event.preventDefault();
       // The question below would come up behind the lock screen.
       if (appLocked()) { closeAskedWhileLocked(n); return; }
@@ -1534,11 +1433,13 @@ function DesktopApp() {
         destructive: true,
       });
       if (ok) {
+        closing = true;
+        await sendLastEdits().catch(() => {});
         await appWindow.destroy();
       }
     }).then((fn) => { unlisten = fn; });
     return () => { if (unlisten) unlisten(); };
-  }, [confirm]);
+  }, [confirm, sendLastEdits, wouldFlush]);
   // Commands typed since the last save are only in memory. The backend saves
   // them on exit; a phone's app has no exit to speak of, swiped away in the
   // background it just ends, so they are saved as it goes there. The
@@ -1549,10 +1450,12 @@ function DesktopApp() {
       if (!e.payload) {
         invoke("persist_vault").catch(() => {});
         ai.persist().catch(() => {});
+        // The system lets it run for a few seconds more.
+        void sendWaiting(5000);
       }
     });
     return () => { off.then((f) => f()); };
-  }, []);
+  }, [sendWaiting]);
 
   // A Library panel saves what is being typed as it closes, and at a Lock that
   // comes after the profile has closed, too late. So the open panels are asked
@@ -1590,6 +1493,7 @@ function DesktopApp() {
       });
       if (!lockAnyway) return;
     }
+    await sendLastEdits();
     // The last save, before anything is torn down. If it fails (a stick
     // pulled, a full disk), what changed since the last good save is only in
     // memory, and locking throws that away: the user's call.
@@ -1673,7 +1577,6 @@ function DesktopApp() {
     setSessionTerminals({});
     setSessionActiveTerm({});
     setPromptSessions(new Set());
-    setLastSyncLabel(null);
     setActiveFolderId(null);
     // And no revealed secret stays behind in a form.
     setNewNode(defaultNode);
@@ -2109,10 +2012,12 @@ function DesktopApp() {
       // below failed) and nothing was typed in its place: null keeps the saved
       // one, so renaming a login can't wipe its password. An empty one clears
       // it, which is "ask when connecting" again — as a key login always does,
-      // since it has no password of its own.
+      // since it has no password of its own. One that is still what the form
+      // opened with isn't sent either: a sync may have brought a newer one
+      // since, and a rename would put the old one back.
       const isKey = editCredData.auth_type === "key";
       const typed = isKey ? "" : (editCredData.password || "");
-      const keepSaved = !isKey && !typed && !!editCredData.password_unread;
+      const keepSaved = !isKey && !!editCredData.id && typed === (editCredData.password_loaded ?? "");
       const payload = {
         name: editCredData.name,
         authType: editCredData.auth_type || "password",
@@ -3434,7 +3339,7 @@ function DesktopApp() {
         // (terminal gains the ~50px the vertical rail used to eat).
         <Suspense fallback={null}>
         <div inert={overlayOpen ? "" : undefined} className={`flex-1 flex ${isMobile ? 'flex-col-reverse' : ''} overflow-hidden pt-10`}>
-          <Sidebar activeTab={activeView.startsWith('session-') ? 'nodes' : activeView} setActiveTab={setActiveView} isMobile={isMobile} onLogout={handleLogout} profileName={activeProfile} syncing={cloudSyncing} agentsOn={agentsState.enabled} agentsWaiting={agentsState.waiting} />
+          <Sidebar activeTab={activeView.startsWith('session-') ? 'nodes' : activeView} setActiveTab={setActiveView} isMobile={isMobile} onLogout={handleLogout} profileName={activeProfile} syncing={!!cloudSync.state.running} syncTrouble={syncFailure && syncProblemText(syncFailure)} agentsOn={agentsState.enabled} agentsWaiting={agentsState.waiting} />
 
           <main className="flex-1 flex flex-col min-w-0 min-h-0 bg-transparent relative">
             {activeView === "nodes" && (
@@ -3502,8 +3407,8 @@ function DesktopApp() {
                 <ProfilePanel
                   onSync={handleCloudSync}
                   onShareLeft={() => { setShareGone(null); refreshSharedState(); }}
-                  syncing={cloudSyncing}
-                  lastSyncLabel={lastSyncLabel}
+                  sync={cloudSync.state}
+                  held={heldDeletions.length}
                   autoSync={appSettings.autoSync}
                   syncIntervalMin={appSettings.syncIntervalMin}
                   onSetInterval={(m: number) => setAppSettings((s: any) => ({ ...s, syncIntervalMin: m }))}
@@ -3522,6 +3427,7 @@ function DesktopApp() {
                   onOpenLogs={() => setActiveView("logs")}
                   onOpenAiChats={() => setActiveView("ai")}
                   onOpenAgents={() => setActiveView("agents")}
+                  onSyncProxySaved={() => { if (isUnlocked && cloudSync.state.runs[0]?.error) void handleCloudSync(); }}
                 />
               </ErrorBoundary>
             )}
@@ -3591,12 +3497,11 @@ function DesktopApp() {
                                   // A password the form couldn't read is left
                                   // as it is when the login is saved, rather
                                   // than wiped by the blank box (saveCred).
-                                  let unread = false;
                                   if (c.has_password) {
                                     try { pw = (await invoke<string | null>("reveal_credential_password", { id: c.id })) || ""; }
-                                    catch (e) { unread = true; addLog(`REVEAL_CRED_FAILED: ${e}`, "error"); }
+                                    catch (e) { addLog(`REVEAL_CRED_FAILED: ${e}`, "error"); }
                                   }
-                                  setEditCredData({ ...c, password: pw, password_unread: unread });
+                                  setEditCredData({ ...c, password: pw, password_loaded: pw });
                                   setIsCredPanelOpen(true);
                                 }} className="text-zinc-500 hover:text-white"><Edit2 size={14} /></button>
                                 <button aria-label={t("Delete {name}", { name: c.name })} onClick={async () => {
@@ -5048,6 +4953,14 @@ function DesktopApp() {
       </div>
       )} /></ErrorBoundary>
       {windowNote}
+      {/* On the way out (sendLastEdits): over everything, for a few seconds at most. */}
+      {sendingLast && (
+        <div role="status" className="fixed inset-0 z-[95] bg-black/50 flex items-center justify-center">
+          <span className="flex items-center gap-2 px-4 py-2.5 rounded-xl text-[13px] border bg-shade-121215 border-white/10 text-zinc-100 shadow-xl">
+            <RefreshCw size={14} className="animate-spin text-primary" /> {t("Sending your changes…")}
+          </span>
+        </div>
+      )}
       {/* A tab on its way into a window of its own, or back from one. */}
       {dropHint && <div aria-hidden className="fixed inset-0 z-[89] pointer-events-none ring-2 ring-inset ring-primary/50" />}
       {(dropHint || (tabOut && draggingTab)) && (

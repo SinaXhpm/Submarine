@@ -12,6 +12,8 @@ import FolderCopyCard from "./FolderCopyCard";
 import { IS_MOBILE } from "../util/platform";
 import { RoleBadge, roleBlurb } from "./shareRoles";
 import { hostOf } from "./SyncServerSetting";
+import SyncStatus from "./SyncStatus";
+import { syncTrouble, type SyncState } from "../util/syncStatus";
 import { t, tk, tn, tx, useT } from "../i18n";
 import { joinSentences } from "../util/sentences";
 import { shareGoneFrom } from "../util/held";
@@ -67,6 +69,8 @@ interface ShareStatus {
   custom_server: boolean;
   /** Deleted from the cloud on this device: it isn't uploaded until the user says so. */
   cloud_deleted: boolean;
+  /** It has synced before on this device. */
+  has_synced: boolean;
 }
 
 interface MemberInfo { user_id: number; email: string; role: string; status: string; }
@@ -99,16 +103,19 @@ type Props = {
   onSync: () => Promise<void> | void;
   /** The profile left its share, or ended it: what the Servers page says about that share goes. */
   onShareLeft: () => void;
-  syncing: boolean;
-  lastSyncLabel: string | null;
+  /** The running sync and the ones before it. */
+  sync: SyncState;
+  /** Changes that wait for the user's OK in Servers. */
+  held: number;
   autoSync: boolean;
   syncIntervalMin: number;
   onSetInterval: (m: number) => void;
   onToggleAutoSync: () => void;
 };
 
-export default function ProfilePanel({ onSync, onShareLeft, syncing, lastSyncLabel, autoSync, syncIntervalMin, onSetInterval, onToggleAutoSync }: Props) {
+export default function ProfilePanel({ onSync, onShareLeft, sync, held, autoSync, syncIntervalMin, onSetInterval, onToggleAutoSync }: Props) {
   const t = useT();
+  const syncing = !!sync.running;
   const confirm = useConfirm();
   const unlockSharing = useSharingUnlock();
 
@@ -179,7 +186,20 @@ export default function ProfilePanel({ onSync, onShareLeft, syncing, lastSyncLab
     catch { /* offline or no profile — panel still shows the rest */ }
   }, []);
 
-  useEffect(() => { refresh(); loadStats(); }, [refresh, loadStats]);
+  // Again after each sync, also one in the background: what is left to send
+  // and who is signed in may have changed with it.
+  const lastRun = sync.runs[0]?.id ?? 0;
+  useEffect(() => { refresh(); loadStats(); }, [refresh, loadStats, lastRun]);
+
+  // Whoever comes here because of the mark on the sidebar looks for what is
+  // wrong with sync, which is further down than a small window shows.
+  const cloudCard = useRef<HTMLElement | null>(null);
+  const looked = useRef(false);
+  useEffect(() => {
+    if (!st || looked.current) return;
+    looked.current = true;
+    if (syncTrouble(sync.runs)) cloudCard.current?.scrollIntoView({ block: "start" });
+  }, [st, sync.runs]);
 
   // Last resort for a partition that can't converge. Destructive to the CLOUD
   // copy only, so the confirm spells out exactly what goes and what stays.
@@ -317,11 +337,7 @@ export default function ProfilePanel({ onSync, onShareLeft, syncing, lastSyncLab
     } catch (e) { fail(e); } finally { setBusy(false); }
   };
 
-  const doSync = async () => {
-    await onSync();
-    refresh();
-    loadStats();
-  };
+  const doSync = async () => { await onSync(); };
 
   const shared = !!st?.share_id;
   const isOwner = st?.role === "owner";
@@ -425,7 +441,7 @@ export default function ProfilePanel({ onSync, onShareLeft, syncing, lastSyncLab
       {st?.profile && !IS_MOBILE && <FolderCopyCard profile={st.profile} card={card} label={label} />}
 
       {/* ---- Cloud + sync ---- */}
-      <section className={card}>
+      <section ref={cloudCard} className={card}>
         <div className={label}>{t("Cloud")}</div>
         <div className="flex items-center gap-2 flex-wrap">
           {signedIn ? (
@@ -442,6 +458,16 @@ export default function ProfilePanel({ onSync, onShareLeft, syncing, lastSyncLab
             </>
           )}
         </div>
+        {/* It synced before, so this isn't someone who never used the cloud:
+            what they change here stays here, and they'd find out later. */}
+        {st && !signedIn && (st.has_synced || sync.runs[0]?.error) && (
+          <div className="px-3 py-2 rounded-lg bg-amber-500/10 border border-amber-500/25 text-amber-100 text-[12px] flex items-start gap-2">
+            <AlertTriangle size={13} className="mt-0.5 shrink-0 text-amber-300" />
+            <span className="flex-1 break-words">
+              {t("This profile synced before, but this device is signed out now: changes stay here until you sign in again.")}
+            </span>
+          </div>
+        )}
         {st?.custom_server && !otherServer && (
           <div className="text-[11px] text-zinc-500">
             {tx("Sync server: {host}", { host: <span className="font-mono text-zinc-400">{hostOf(st.current_server)}</span> })}
@@ -524,16 +550,17 @@ export default function ProfilePanel({ onSync, onShareLeft, syncing, lastSyncLab
         {signedIn && (
           <>
             <div className="flex items-center gap-2 flex-wrap">
+              {/* Works during a background sync too: one more follows it. */}
               <button
                 onClick={doSync}
-                disabled={syncing}
+                disabled={sync.running?.source === "button"}
                 className="h-9 px-3 rounded-lg bg-primary text-black text-[12.5px] font-bold disabled:opacity-40 flex items-center gap-2"
               >
                 <RefreshCw size={13} className={syncing ? "animate-spin" : ""} />
                 {syncing ? t("Syncing…") : t("Sync now")}
               </button>
-              <span className="text-[11px] text-zinc-500">{lastSyncLabel ?? t("Not synced yet this session.")}</span>
             </div>
+            <SyncStatus state={sync} held={held} onRetry={doSync} />
             <div className="flex items-center gap-2 flex-wrap text-[11.5px]">
               {autoSync ? (
                 <>

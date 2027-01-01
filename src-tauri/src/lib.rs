@@ -33,6 +33,8 @@ mod open_request;
 mod monitor;
 mod cloud;
 mod cloud_config;
+mod sync_base;
+mod sync_report;
 mod http_proxy;
 mod about;
 mod feedback;
@@ -799,6 +801,23 @@ fn backfill_sync_columns(conn: &Connection, _hlc: &hlc::Hlc) -> Result<bool, Str
     Ok(changed)
 }
 
+/// A synced row was added, edited or deleted on this device: the triggers ask
+/// for a stamp (`register_sync_functions`), and only for that. Whoever made the
+/// change, a form, an import, a panel of a tab, the assistant or an agent, none
+/// of them has to remember to say so for it to be uploaded (`announce_edits`).
+static EDITED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Tells the window that something waits to go up, once for a burst of edits.
+async fn announce_edits(app: tauri::AppHandle) {
+    use tauri::Emitter as _;
+    loop {
+        EDITED.notified().await;
+        // An import or a form's save is many writes; by then they are in.
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        let _ = app.emit("profile-edited", ());
+    }
+}
+
 /// Register the SQLite custom functions the auto-stamp triggers call. Must run
 /// on every freshly-opened connection — custom functions are per-connection
 /// state, not stored in the serialized DB, whereas the triggers (which call
@@ -807,13 +826,17 @@ fn backfill_sync_columns(conn: &Connection, _hlc: &hlc::Hlc) -> Result<bool, Str
 fn register_sync_functions(conn: &Connection, hlc: &std::sync::Arc<hlc::Hlc>) -> Result<(), String> {
     use rusqlite::functions::FunctionFlags;
     let h = hlc.clone();
-    conn.create_scalar_function("hlc_now", 0, FunctionFlags::empty(), move |_| Ok(h.tick()))
+    conn.create_scalar_function("hlc_now", 0, FunctionFlags::empty(), move |_| {
+        EDITED.notify_one();
+        Ok(h.tick())
+    })
         .map_err(|e| format!("[SYNC] FN_HLC: {e}"))?;
     // The stamp of an edit or a deletion of a row that has one already. A
     // device whose clock runs behind the last editor's would otherwise stamp
     // its edit as the older one, and the next sync would undo it.
     let h = hlc.clone();
     conn.create_scalar_function("hlc_after", 1, FunctionFlags::empty(), move |ctx| {
+        EDITED.notify_one();
         let last = ctx.get::<Option<String>>(0).ok().flatten().unwrap_or_default();
         Ok(stamp_past(&h.tick(), &last))
     })
@@ -842,14 +865,18 @@ fn register_sync_functions(conn: &Connection, hlc: &std::sync::Arc<hlc::Hlc>) ->
 ///   - AFTER INSERT  → assign a uuid + HLC stamp (skipped when the row already
 ///     carries a uuid — i.e. the merge engine applying a remote insert).
 ///   - AFTER UPDATE  → bump the HLC, UNLESS the caller set `updated_at` itself
-///     (again: the merge engine applying a remote change keeps the remote stamp).
+///     (again: the merge engine applying a remote change keeps the remote stamp)
+///     or nothing that is synced changed: a form saved as it was opened, the
+///     forwards written back on connect. Stamped as an edit, that row would win
+///     against a real one made on another device.
 ///   - AFTER DELETE  → record a tombstone so the deletion propagates. Fires for
 ///     FK-cascade deletes too (monitor_configs), which the map flagged as the
 ///     one path that bypassed Rust. Rows are still HARD-deleted, so every
 ///     existing `SELECT` is untouched — the tombstone lives only in the side
 ///     table the sync layer reads.
-/// `monitor_configs` gets a column-aware UPDATE guard so the per-open `paused`
-/// reset (device-local housekeeping) never churns the stamp.
+/// That is also why the per-open `paused` reset of `monitor_configs`
+/// (device-local housekeeping) never churns the stamp.
+///   - BEFORE UPDATE → remember what the row was (sync_base.rs).
 fn create_sync_triggers(conn: &Connection) -> Result<(), String> {
     conn.execute(
         "CREATE TABLE IF NOT EXISTS sync_tombstones (uuid TEXT PRIMARY KEY, entity_type TEXT NOT NULL, updated_at TEXT NOT NULL)",
@@ -879,12 +906,10 @@ fn create_sync_triggers(conn: &Connection) -> Result<(), String> {
     // The editor label stamped onto edited_by at mutation time (email when known,
     // else NULL). Kept as a subquery so it always reflects the latest value.
     const EDITOR: &str = "(SELECT value FROM sync_meta WHERE key='editor_label')";
+    conn.execute_batch(sync_base::SCHEMA).map_err(|e| format!("[SYNC] BASE_TABLE: {e}"))?;
     for t in SYNCED_TABLES {
-        let au_extra = if *t == "monitor_configs" {
-            " AND (NEW.enabled_metrics IS NOT OLD.enabled_metrics OR NEW.custom_metrics IS NOT OLD.custom_metrics OR NEW.deleted IS NOT OLD.deleted)"
-        } else {
-            ""
-        };
+        let spec = ENTITIES.iter().find(|s| s.table == *t).ok_or("[SYNC] NO_SPEC")?;
+        let edit = sync_base::is_edit_sql(spec);
         // A monitor config's identity is its server's, derived — see
         // `sync_derived_uuid`. Everything else mints a fresh random id.
         let new_uuid_expr = if *t == "monitor_configs" {
@@ -901,13 +926,16 @@ fn create_sync_triggers(conn: &Connection) -> Result<(), String> {
              CREATE TRIGGER {t}_sync_ai AFTER INSERT ON {t} FOR EACH ROW WHEN NEW.uuid IS NULL AND {GUARD}
                BEGIN UPDATE {t} SET uuid = {new_uuid_expr}, updated_at = hlc_now(), edited_by = {EDITOR} WHERE rowid = NEW.rowid; END;
              CREATE TRIGGER {t}_sync_au AFTER UPDATE ON {t} FOR EACH ROW
-               WHEN NEW.updated_at IS OLD.updated_at{au_extra} AND {GUARD}
+               WHEN NEW.updated_at IS OLD.updated_at AND {edit} AND {GUARD}
                BEGIN UPDATE {t} SET updated_at = hlc_after(OLD.updated_at), edited_by = {EDITOR} WHERE rowid = NEW.rowid; END;
              CREATE TRIGGER {t}_sync_ad AFTER DELETE ON {t} FOR EACH ROW WHEN OLD.uuid IS NOT NULL AND {GUARD}
                BEGIN INSERT INTO sync_tombstones(uuid, entity_type, updated_at) VALUES (OLD.uuid, '{t}', hlc_after(OLD.updated_at))
                      ON CONFLICT(uuid) DO UPDATE SET updated_at = excluded.updated_at, entity_type = excluded.entity_type; END;"
         );
         conn.execute_batch(&ddl)
+            .map_err(|e| format!("[SYNC] TRIGGER {t}: {e}"))?;
+        // What the row was before an edit, until that edit has gone up.
+        conn.execute_batch(&sync_base::triggers_sql(spec, GUARD))
             .map_err(|e| format!("[SYNC] TRIGGER {t}: {e}"))?;
         let remember = remember_links_sql(t, "OLD.id", "OLD.uuid");
         if !remember.is_empty() {
@@ -950,19 +978,18 @@ mod sync_trigger_tests {
 
     fn setup() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
-        // Minimal stand-ins for the synced tables — only the columns the
-        // triggers touch. monitor_configs keeps enabled_metrics/custom_metrics
-        // so the column-aware UPDATE guard can be exercised.
-        conn.execute_batch(
-            "CREATE TABLE folders(id INTEGER PRIMARY KEY, name TEXT, parent_id INTEGER, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
-             CREATE TABLE ssh_keys(id INTEGER PRIMARY KEY, name TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
-             CREATE TABLE credentials(id INTEGER PRIMARY KEY, name TEXT, key_id INTEGER, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
-             CREATE TABLE servers(id INTEGER PRIMARY KEY, name TEXT, host TEXT, port INTEGER, credential_id INTEGER, folder_id INTEGER, key_id INTEGER, jump_host_id INTEGER, rdp_gateway_credential_id INTEGER, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
-             CREATE TABLE commands(id INTEGER PRIMARY KEY, title TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
-             CREATE TABLE notes(id INTEGER PRIMARY KEY, title TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
-             CREATE TABLE scripts(id INTEGER PRIMARY KEY, title TEXT, body TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
-             CREATE TABLE monitor_configs(node_id INTEGER PRIMARY KEY, enabled_metrics TEXT, custom_metrics TEXT, paused INTEGER NOT NULL DEFAULT 1, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);",
-        ).unwrap();
+        // Every synced column: the triggers look at all of them.
+        for spec in ENTITIES {
+            let id = if spec.table == "monitor_configs" { "paused INTEGER NOT NULL DEFAULT 1" } else { "id INTEGER PRIMARY KEY" };
+            let fks = spec.fks.iter().map(|fk| if fk.required { format!("{} INTEGER PRIMARY KEY", fk.col) } else { format!("{} INTEGER", fk.col) });
+            let cols: Vec<String> = spec.cols.iter().map(|c| c.to_string()).chain(fks).collect();
+            conn.execute_batch(&format!(
+                "CREATE TABLE {}({id}, {}, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0)",
+                spec.table,
+                cols.join(", ")
+            ))
+            .unwrap();
+        }
         let hlc = std::sync::Arc::new(hlc::Hlc::new("testnode".into(), 0));
         register_sync_functions(&conn, &hlc).unwrap();
         create_sync_triggers(&conn).unwrap();
@@ -1752,10 +1779,17 @@ fn apply_remote_inner(
                 continue;
             }
             let before = if watch { approvals::snapshot(&tx, spec.table, &rec.uuid) } else { None };
-            // A question about the row was settled elsewhere, and the row was
-            // edited here meanwhile: neither is lost.
+            // A question about the row was settled elsewhere, or the row was
+            // edited on another device, and it was edited here meanwhile:
+            // neither is lost. (What a viewer edits goes nowhere, so there is
+            // nothing to put together.)
             let landed = with_edits_here(&tx, key, hlc, rec)
-                .and_then(|both| apply_entity(&tx, key, spec, both.as_ref().unwrap_or(rec), viewer, &mut fk_fixups));
+                .and_then(|both| match both {
+                    None if !viewer => sync_base::with_unsynced_edits(&tx, key, hlc, spec, rec),
+                    both => Ok(both),
+                })
+                .and_then(|both| apply_entity(&tx, key, spec, both.as_ref().unwrap_or(rec), viewer, &mut fk_fixups))
+                .and_then(|()| sync_base::landed(&tx, key, spec, rec));
             if let Err(e) = landed {
                 skipped += 1;
                 eprintln!("[SYNC] skipped record uuid={} type={}: {}", rec.uuid, rec.entity_type, e);
@@ -2175,6 +2209,8 @@ fn keep_put_back_rows(conn: &Connection, key: &[u8; 32], hlc: &hlc::Hlc, records
             if approvals::ready(conn) {
                 approvals::drop_question(conn, &rec.uuid)?;
             }
+            // (As it is, not put together with the record.)
+            sync_base::forget(conn, &rec.uuid)?;
             n += conn
                 .execute(
                     &format!("UPDATE {} SET updated_at=?1 WHERE uuid=?2", rec.entity_type),
@@ -2247,10 +2283,18 @@ fn apply_tombstone(conn: &Connection, rec: &SyncRecord) -> Result<(), String> {
     Ok(())
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, Default)]
 struct SyncReport {
+    /// Rows that went up, and rows an answer changed here.
     pushed: usize,
     pulled: usize,
+    /// Those rows by name (sync_report.rs).
+    sent: sync_report::Items,
+    received: sync_report::Items,
+    /// Rows both sides had edited, put together (sync_base.rs).
+    combined: usize,
+    /// Records of the server this device couldn't read or use.
+    unreadable: usize,
     /// The shared profile has a new key waiting for the user's OK
     /// (`accept_share_key`); until then nothing is pushed.
     key_change: bool,
@@ -2264,8 +2308,8 @@ struct SyncReport {
     /// file name (vault_backup.rs). None when nothing was deleted or no copy
     /// could be made.
     backup: Option<String>,
-    /// Why its second round (`Again`) failed. All of the above is what the first
-    /// one did, which stands.
+    /// Why a later round of it failed. All of the above is what the ones before
+    /// did, which stands.
     trouble: Option<String>,
 }
 
@@ -2276,6 +2320,11 @@ impl SyncReport {
             Ok(second) => SyncReport {
                 pushed: self.pushed + second.pushed,
                 pulled: self.pulled + second.pulled,
+                sent: self.sent.and(second.sent),
+                received: self.received.and(second.received),
+                combined: self.combined + second.combined,
+                // The same ones again, if the next round saw them too.
+                unreadable: self.unreadable.max(second.unreadable),
                 key_change: second.key_change,
                 removed: self.removed + second.removed,
                 emptied: self.emptied + second.emptied,
@@ -2515,10 +2564,10 @@ mod profile_server_tests {
 
 /// Delta sync's memory for the open profile: how far this device's pushes got
 /// and where the server's last answer left off. In memory only, never saved:
-/// the first sync after a profile opens is a full one (every record up, the
-/// server's whole set down), as before delta sync, which also puts right
-/// anything a delta could have missed. Later syncs push only records stamped
-/// since, and pull only what changed since the server's cursor.
+/// the first sync after a profile opens is a full one (the server's whole set
+/// down, and up whatever it lacks), which also puts right anything a delta
+/// could have missed. Later syncs push only records stamped since, and pull
+/// only what changed since the server's cursor.
 #[derive(Clone)]
 struct SyncCursor {
     /// What it belongs to: the profile's opening, the server, the sign-in,
@@ -2532,10 +2581,13 @@ struct SyncCursor {
     /// Local records stamped above this go up in the next push; the server
     /// took the rest already.
     pushed_through: String,
-    /// What the server's last answer carried (uuid → stamp). Applied here,
-    /// those rows are stamped above `pushed_through` but the server has them:
-    /// they don't go back up unless they changed here since.
+    /// What the server is known to hold (uuid → stamp): what its answers
+    /// carried since the last full one, and what it took. Rows with that stamp
+    /// don't go up, wherever `pushed_through` is.
     server_has: std::collections::HashMap<String, String>,
+    /// The key's escrow record isn't on the server yet, or an older one is
+    /// (personal profiles only).
+    escrow_due: bool,
     /// The server's cursor: `None` when it has none (an older or self-hosted
     /// server), or when the last answer couldn't all be applied (a record that
     /// wouldn't decrypt, a key change waiting), so it is asked for in full.
@@ -2576,10 +2628,10 @@ fn key_tag(key: &[u8; 32]) -> [u8; 32] {
     out
 }
 
-/// One per-entity sync of the OPEN profile: push local records, exchange with
-/// the server (which LWW-merges + returns its view), merge the server's
-/// records back, and persist. A full set the first time after the profile
-/// opens; then only the changes, both ways (`SyncCursor`).
+/// One per-entity sync of the OPEN profile: merge what the server has that is
+/// new, push what it lacks (it LWW-merges without reading it), and persist. A
+/// full set the first time after the profile opens; then only the changes,
+/// both ways (`SyncCursor`).
 #[tauri::command]
 async fn sync_now(
     app: tauri::AppHandle,
@@ -2588,6 +2640,30 @@ async fn sync_now(
 ) -> Result<SyncReport, String> {
     let session = cloud.session().await?;
     sync_with(&app, &db_state, &cloud, &session, None).await
+}
+
+/// One sync of a profile at a time: the lock for the opening `generation`. Two
+/// at once would both push and both merge, and a button pressed during a
+/// background sync waits for that one and then runs its own. A profile opened
+/// next has a lock of its own, and doesn't wait for a request of the last one.
+fn sync_turn(generation: u64) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    static TURN: StdMutex<Option<(u64, std::sync::Arc<tokio::sync::Mutex<()>>)>> = StdMutex::new(None);
+    let mut turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    match &*turn {
+        Some((of, lock)) if *of == generation => lock.clone(),
+        _ => {
+            let lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+            *turn = Some((generation, lock.clone()));
+            lock
+        }
+    }
+}
+
+/// What the running sync is doing, for the page to show: "waiting" (for
+/// another sync), "checking" (asking the server), "sending".
+fn sync_phase(app: &tauri::AppHandle, phase: &str) {
+    use tauri::Emitter as _;
+    let _ = app.emit("sync-phase", phase);
 }
 
 /// `sync_now` over a session the caller already holds, so a command that also
@@ -2601,6 +2677,24 @@ async fn sync_with(
     session: &cloud::Session,
     pinned: Option<u64>,
 ) -> Result<SyncReport, String> {
+    let generation = {
+        let conn_g = db_state.conn.lock().map_err(|_| "[STATE] LOCK_CONN")?;
+        conn_g.as_ref().ok_or("[STATE] DB_NOT_OPEN")?;
+        if let Some(pinned) = pinned {
+            db_state.still_open(pinned)?;
+        }
+        db_state.generation_now()
+    };
+    let turn = sync_turn(generation);
+    let _turn = match turn.try_lock() {
+        Ok(mine) => mine,
+        Err(_) => {
+            sync_phase(app, "waiting");
+            turn.lock().await
+        }
+    };
+    sync_phase(app, "checking");
+
     // Checked before anything goes out, the shared key refresh below included:
     // a server the profile isn't linked to could hand back a key it knows,
     // and every record pushed after that would be readable to it.
@@ -2609,20 +2703,17 @@ async fn sync_with(
     // back after a network wait checks it first, so a reply that arrives
     // after the user locked this profile (or opened another) is dropped
     // instead of landing in whatever profile is open by then.
-    let (profile, unlinked, generation) = {
+    let (profile, unlinked) = {
         let conn_g = db_state.conn.lock().map_err(|_| "[STATE] LOCK_CONN")?;
         let conn = conn_g.as_ref().ok_or("[STATE] DB_NOT_OPEN")?;
-        let generation = db_state.generation_now();
-        if let Some(pinned) = pinned {
-            db_state.still_open(pinned)?;
-        }
+        db_state.still_open(generation)?;
         let profile = db_state
             .active_profile
             .lock()
             .map_err(|_| "[STATE] LOCK_PROFILE")?
             .clone()
             .ok_or("[SYNC] NO_PROFILE_OPEN")?;
-        (profile, check_profile_server(conn, session.base())?, generation)
+        (profile, check_profile_server(conn, session.base())?)
     };
 
     // A shared profile's key can change under us: the owner rotates it whenever
@@ -2662,31 +2753,49 @@ async fn sync_with(
         }
     }
 
-    let (report, again) = sync_round(app, db_state, cloud, session, &profile, unlinked, generation, true).await?;
-    let use_cursor = match again {
-        None => return Ok(report),
-        Some(Again::InFull) => false,
-        Some(Again::Changes) => true,
-    };
-    let second = sync_round(app, db_state, cloud, session, &profile, unlinked, generation, use_cursor).await.map(|(second, _)| second);
-    // Locked meanwhile: what the first round did isn't on screen any more.
-    if second.is_err() {
-        db_state.still_open(generation)?;
+    // What is new there comes first, and only then does anything go up: the
+    // server keeps the later of two rows, whole, so a row pushed without
+    // looking would replace a password changed on another device a minute ago
+    // with the one from before (sync_base.rs). A profile that isn't on the
+    // server yet has nothing there to look at.
+    let mut report = SyncReport::default();
+    if !unlinked {
+        report = sync_round(app, db_state, cloud, session, &profile, unlinked, generation, Leg::Pull).await?.0;
     }
-    Ok(report.and(second))
+    for round in 0..SYNC_PUSH_ROUNDS {
+        match sync_round(app, db_state, cloud, session, &profile, unlinked && round == 0, generation, Leg::Push).await {
+            Ok((more, again)) => {
+                report = report.and(Ok(more));
+                if !again {
+                    break;
+                }
+            }
+            Err(e) => {
+                // Locked meanwhile: what was done before isn't on screen any more.
+                db_state.still_open(generation)?;
+                if unlinked && round == 0 {
+                    return Err(e);
+                }
+                return Ok(report.and(Err(e)));
+            }
+        }
+    }
+    Ok(report)
 }
 
-/// Why one round of a sync is followed by another at once.
-enum Again {
-    /// The server answered a delta request in full: the partition was deleted
-    /// and made again (or restored), so it may lack what earlier rounds pushed
-    /// as changes only. Everything goes up and comes down now.
-    InFull,
-    /// Edits made here went into what the round brought (`with_edits_here`),
-    /// and only now have a stamp to go up with. Until they have, the next edit
-    /// of the row on another device takes them away.
-    Changes,
+/// The two halves of a sync (`sync_round`).
+#[derive(Clone, Copy, PartialEq)]
+enum Leg {
+    /// Ask what is new, and send nothing.
+    Pull,
+    /// Send what the server lacks. Its answer has whatever came meanwhile.
+    Push,
 }
+
+/// How often a sync pushes at most. Once, nearly always; again when its answer
+/// left something to go up at once (see `sync_round`). What is still left then
+/// goes with the next sync.
+const SYNC_PUSH_ROUNDS: usize = 3;
 
 /// What a merge did to the open profile.
 struct Merged {
@@ -2699,6 +2808,8 @@ struct Merged {
     removed: usize,
     emptied: usize,
     backup: Option<String>,
+    /// The rows it changed here.
+    received: sync_report::Items,
 }
 
 /// Merges a sync's answer into the open vault. A record says that a device with
@@ -2727,21 +2838,26 @@ fn merge_answer(
             Err(e) => eprintln!("[SYNC] no copy of the profile before a merge that deletes: {e}"),
         }
     }
-    let edited: Vec<&SyncRecord> =
-        records.iter().filter(|r| !r.deleted && sane_record(r) && edited_since_asked(conn, r).is_some()).collect();
+    let edited = sync_base::candidates(conn, records);
+    let before = sync_report::before(conn, records, &to_delete);
     let skipped = apply_remote_records(conn, key, records, hlc)?;
+    let received = before.received(conn);
+    let with_edits = sync_base::rejoined(conn, &edited);
     let named = name_rows(conn, key, records)?;
-    // (Not one that joined the question instead of settling it.)
-    let with_edits = edited.iter().filter(|r| approvals::question(conn, &r.entity_type, &r.uuid).is_none()).count();
     let emptied = if approvals::profile_is_shared(conn) { 0 } else { to_empty };
     // What is really gone: a shared profile holds some deletions for the user.
     let removed = to_delete.iter().filter(|r| !deletes_a_row(conn, r)).count();
-    Ok(Merged { skipped, named, with_edits, removed, emptied, backup })
+    Ok(Merged { skipped, named, with_edits, removed, emptied, backup, received })
 }
 
-/// One exchange of `sync_with`: from the open profile's `SyncCursor` when
-/// `use_cursor` and there is one, in full otherwise. Also says whether another
-/// one should follow.
+/// One exchange of `sync_with`: from the open profile's `SyncCursor` when there
+/// is one, in full otherwise. A push with nothing to send is none at all.
+///
+/// Also says whether another push should follow at once: the server answered
+/// from a cursor in full (the partition was deleted and made again, or
+/// restored, so it may lack what earlier rounds sent as changes only), or the
+/// answer was put together with edits made here, which only now have a stamp to
+/// go up with.
 #[allow(clippy::too_many_arguments)]
 async fn sync_round(
     app: &tauri::AppHandle,
@@ -2751,8 +2867,9 @@ async fn sync_round(
     profile: &str,
     unlinked: bool,
     generation: u64,
-    use_cursor: bool,
-) -> Result<(SyncReport, Option<Again>), String> {
+    leg: Leg,
+) -> Result<(SyncReport, bool), String> {
+    let pull = leg == Leg::Pull;
     // Snapshot the profile DEK + clock and serialise local records, then DROP
     // all locks before the network round-trip (never hold a std Mutex across
     // .await). Per-entity blobs are encrypted with the DEK — NOT the vault
@@ -2760,7 +2877,7 @@ async fn sync_round(
     // hold the DEK via a sealed grant without ever knowing this vault's
     // password. The DEK is created + persisted at profile-open, so it already
     // exists here; get_or_create is a defensive fallback only.
-    let (records, dek, hlc, share, cloud_profile, master_key, salt, key_change, partition, cursor, clock, escrow_at) = {
+    let (records, to_send, sent, dek, hlc, share, cloud_profile, master_key, salt, key_change, partition, cursor, clock, escrow_at) = {
         let conn_g = db_state.conn.lock().map_err(|_| "[STATE] LOCK_CONN")?;
         let conn = conn_g.as_ref().ok_or("[STATE] DB_NOT_OPEN")?;
         db_state.still_open(generation)?;
@@ -2809,31 +2926,32 @@ async fn sync_round(
         if share.is_none() && is_cloud_deleted(&cloud_deleted_path(app)?, &cloud_deleted_key(session.base(), &cloud_profile)) {
             return Err("[SYNC] DELETED_FROM_CLOUD: you deleted this profile from the cloud on this device, so it isn't uploaded. To upload it again, use its Profile panel.".into());
         }
-        let cursor: Option<SyncCursor> = if use_cursor {
-            db_state
-                .sync_cursor
-                .lock()
-                .map_err(|_| "[STATE] LOCK_SYNC_CURSOR")?
-                .as_ref()
-                .filter(|c| {
-                    c.generation == generation
-                        && c.server == session.base()
-                        && c.account == session.account_tag()
-                        && c.partition == partition
-                        && c.key == key_tag(&dek)
-                })
-                .cloned()
-        } else {
-            None
-        };
+        let cursor: Option<SyncCursor> = db_state
+            .sync_cursor
+            .lock()
+            .map_err(|_| "[STATE] LOCK_SYNC_CURSOR")?
+            .as_ref()
+            .filter(|c| {
+                c.generation == generation
+                    && c.server == session.base()
+                    && c.account == session.account_tag()
+                    && c.partition == partition
+                    && c.key == key_tag(&dek)
+            })
+            .cloned();
         // Only what changed since the last push the server took; everything
         // without a cursor.
         let since = cursor.as_ref().map(|c| c.pushed_through.as_str()).unwrap_or("");
-        let records = collect_local_records(conn, &dek, since)?;
+        let records = if pull { Vec::new() } else { collect_local_records(conn, &dek, since)? };
         // Under the same lock.
         let clock = end_of_collection(conn, &hlc);
         let escrow_at = escrow_stamp(conn);
-        (records, dek, hlc, share, cloud_profile, master_key, salt, key_change, partition, cursor, clock, escrow_at)
+        // Not what the server has as it is here.
+        let none = std::collections::HashMap::new();
+        let server_has = cursor.as_ref().map_or(&none, |c| &c.server_has);
+        let to_send: Vec<SyncRecord> = records.iter().filter(|r| server_has.get(&r.uuid) != Some(&r.updated_at)).cloned().collect();
+        let sent = sync_report::sent(conn, &to_send, server_has);
+        (records, to_send, sent, dek, hlc, share, cloud_profile, master_key, salt, key_change, partition, cursor, clock, escrow_at)
     };
 
     // Shared profile → /shares/sync (role-gated). A viewer ('user') pushes
@@ -2842,58 +2960,78 @@ async fn sync_round(
     // grant it couldn't open: no one else can read a push sealed with the old
     // key, and the new one may not be the owner's.
     let pull_from = cursor.as_ref().and_then(|c| c.pulled.clone());
-    // Not what the server just sent and that is unchanged here: it has it.
-    let to_send: Vec<SyncRecord> = match &cursor {
-        Some(c) if !c.server_has.is_empty() => records
-            .iter()
-            .filter(|r| c.server_has.get(&r.uuid) != Some(&r.updated_at))
-            .cloned()
-            .collect(),
-        _ => records.clone(),
+    let nothing_sent = || (SyncReport { key_change, ..Default::default() }, false);
+    if !pull && share.as_ref().is_some_and(|(_, role)| role == "user" || key_change) {
+        return Ok(nothing_sent());
+    }
+    // Personal profile: publish (or refresh) the DEK escrow alongside the
+    // data so any device that knows this profile's password can bring it
+    // down. Sealed under the profile's OWN master key — always-on, no
+    // sharing identity or separate recovery secret required.
+    let escrow = match (master_key, salt) {
+        (Some(mk), Some(salt)) if !pull && share.is_none() && cursor.as_ref().is_none_or(|c| c.escrow_due) => {
+            Some(build_pw_escrow_record(&mk, &salt, &dek, &escrow_at)?)
+        }
+        _ => None,
     };
-    let (exchange, pushed, pushes) = if let Some((share_id, role)) = &share {
-        let pushes = !(role == "user" || key_change);
-        let to_push: &[SyncRecord] = if pushes { &to_send } else { &[] };
-        match cloud::shared_sync_exchange_from(app, cloud, session, share_id, "", to_push, pull_from.as_ref()).await {
-            // Made a viewer since the role was last read: the pull goes on.
-            // The push would be refused the same way every time, and the
-            // error would end the round before anything came down.
-            Err(e) if pushes && e.contains("read_only") => {
-                let exchange =
-                    cloud::shared_sync_exchange_from(app, cloud, session, share_id, "", &[], pull_from.as_ref()).await?;
-                let conn_g = db_state.conn.lock().map_err(|_| "[STATE] LOCK_CONN")?;
-                let conn = conn_g.as_ref().ok_or("[STATE] DB_NOT_OPEN")?;
-                db_state.still_open(generation)?;
-                note_share_role(conn, "user")?;
-                (exchange, 0, false)
+    if !pull && to_send.is_empty() && escrow.is_none() {
+        // The server has all of it. The next collection starts from here.
+        if let Some(c) = db_state.sync_cursor.lock().map_err(|_| "[STATE] LOCK_SYNC_CURSOR")?.as_mut().filter(|c| c.generation == generation) {
+            c.pushed_through = pushed_through_after(&c.pushed_through, &records, true, &clock);
+        }
+        return Ok(nothing_sent());
+    }
+    if !pull {
+        sync_phase(app, "sending");
+    }
+    let escrow_sent = escrow.is_some();
+    let exchange = if let Some((share_id, _)) = &share {
+        match cloud::shared_sync_exchange_from(app, cloud, session, share_id, "", &to_send, pull_from.as_ref()).await {
+            // Made a viewer since the role was last read. What is there has
+            // been pulled; the push would be refused the same way every time.
+            Err(e) if !pull && e.contains("read_only") => {
+                {
+                    let conn_g = db_state.conn.lock().map_err(|_| "[STATE] LOCK_CONN")?;
+                    let conn = conn_g.as_ref().ok_or("[STATE] DB_NOT_OPEN")?;
+                    db_state.still_open(generation)?;
+                    note_share_role(conn, "user")?;
+                }
+                if db_state.has_unsaved_changes()? {
+                    save_vault_async(db_state).await?;
+                }
+                return Ok(nothing_sent());
             }
-            result => (result?, to_push.len(), pushes),
+            result => result?,
         }
     } else {
-        // Personal profile: publish (or refresh) the DEK escrow alongside the
-        // data so any device that knows this profile's password can bring it
-        // down. Sealed under the profile's OWN master key — always-on, no
-        // sharing identity or separate recovery secret required. With every
-        // full sync; a delta round only carries what changed.
-        let mut to_push = to_send;
-        if cursor.is_none() {
-            if let (Some(mk), Some(salt)) = (master_key, salt) {
-                to_push.push(build_pw_escrow_record(&mk, &salt, &dek, &escrow_at)?);
-            }
-        }
         // Send the local display name so the server can label this partition —
         // essential once `cloud_profile` is an opaque UUID for new profiles. For
         // legacy `main` the name equals the partition, so it's a harmless echo.
-        let exchange =
-            cloud::sync_exchange_from(app, cloud, session, &cloud_profile, "", &to_push, Some(profile), pull_from.as_ref())
-                .await?;
-        (exchange, to_push.len(), true)
+        // (Not when only asking: that must leave the partition as it is.)
+        let to_push: Vec<SyncRecord> = to_send.iter().cloned().chain(escrow).collect();
+        let name = (!pull).then_some(profile);
+        cloud::sync_exchange_from(app, cloud, session, &cloud_profile, "", &to_push, name, pull_from.as_ref()).await?
     };
-    let pulled = exchange.records.len();
-    // The server couldn't answer from the cursor: start over (`sync_with`).
-    let reset = exchange.full && pull_from.is_some();
-    let in_full = exchange.full || pull_from.is_none();
-    let server_has = exchange.records.iter().map(|r| (r.uuid.clone(), r.updated_at.clone())).collect();
+    // All it holds: nothing else was asked for, or it couldn't answer from the
+    // cursor, and says so or has none to give (nothing is there any more, or
+    // another server took its place).
+    let in_full = pull_from.is_none() || exchange.full || exchange.cursor.is_none();
+    let reset = in_full && pull_from.is_some();
+    // What it is known to hold now. Its own copy of a row counts, also of one
+    // that was just sent: it only keeps a later one.
+    let mut server_has = match &cursor {
+        Some(c) if !in_full => c.server_has.clone(),
+        _ => Default::default(),
+    };
+    server_has.extend(to_send.iter().chain(&exchange.records).map(|r| (r.uuid.clone(), r.updated_at.clone())));
+    let escrow_due = if share.is_some() || escrow_sent {
+        false
+    } else if in_full {
+        !exchange.records.iter().any(|r| r.uuid == ESCROW_UUID && r.entity_type == ESCROW_ETYPE && r.updated_at >= escrow_at)
+    } else {
+        cursor.as_ref().is_some_and(|c| c.escrow_due)
+    };
+    let pushed = sent.count;
 
     // On the blocking pool, as a save is: a large answer holds the vault's lock
     // for as long as it takes, and on a worker it would stop whatever else that
@@ -2912,6 +3050,8 @@ async fn sync_round(
             let conn = conn_g.as_ref().ok_or("[STATE] DB_NOT_OPEN")?;
             still_at(&current, generation)?;
             let before = saved_rules(conn);
+            sync_base::went_up(conn, &dek, &to_send, &records)?;
+            sync_base::mark_synced(conn)?;
             let merged = merge_answer(conn, &dek, &records, &hlc, vault.as_deref().map_err(String::as_str), put_back)?;
             if in_full {
                 approvals::drop_questions_but(conn, &records)?;
@@ -2933,33 +3073,35 @@ async fn sync_round(
     }
 
     // Where the next round starts. The push cursor moves past everything
-    // this round collected: what it sent, and what the server already had
-    // from its last answer, up to this device's clock. A row edited after the
-    // collection is stamped above that, so it goes next time. The server's
-    // cursor is kept only when its whole answer landed here, so what didn't
-    // is asked for again in full. A cursor left by a sync that lost a race
-    // with Lock is for another opening, and is ignored.
+    // a push collected: what it sent, and what the server already had, up to
+    // this device's clock. A row edited after the collection is stamped above
+    // that, so it goes next time. The server's cursor is kept only when its
+    // whole answer landed here, so what didn't is asked for again in full. A
+    // cursor left by a sync that lost a race with Lock is for another opening,
+    // and is ignored.
     //
-    // Only with a server that keeps cursors: one that doesn't (an older
-    // or a self-hosted server) can't say when it lost what it was sent,
-    // so every round with it stays a full one, both ways, as before. The next
-    // one is that too when rows wait to go up with their name (`name_rows`):
-    // their stamps are older than what this cursor would start from.
+    // After a pull in full the push starts from the first row, and
+    // `server_has` says what it can leave out. That is every sync with a server
+    // that keeps no cursors (an older or a self-hosted one): it can't say when
+    // it lost what it was sent. Also when rows wait to go up with their name
+    // (`name_rows`): their stamps are older than what the cursor is at.
     let previous = cursor.as_ref().map(|c| c.pushed_through.as_str()).unwrap_or("");
-    let pushed_through = pushed_through_after(previous, &records, pushes, &clock);
-    *db_state.sync_cursor.lock().map_err(|_| "[STATE] LOCK_SYNC_CURSOR")? = match exchange.cursor {
-        Some(server_cursor) if !reset && merged.named == 0 => Some(SyncCursor {
-            generation,
-            server: session.base().to_string(),
-            account: session.account_tag(),
-            partition,
-            key: key_tag(&dek),
-            pushed_through,
-            server_has,
-            pulled: (merged.skipped == 0 && !key_change).then_some(server_cursor),
-        }),
-        _ => None,
+    let pushed_through = if merged.named > 0 || if pull { in_full } else { reset } {
+        String::new()
+    } else {
+        pushed_through_after(previous, &records, !pull, &clock)
     };
+    *db_state.sync_cursor.lock().map_err(|_| "[STATE] LOCK_SYNC_CURSOR")? = Some(SyncCursor {
+        generation,
+        server: session.base().to_string(),
+        account: session.account_tag(),
+        partition,
+        key: key_tag(&dek),
+        pushed_through,
+        server_has,
+        escrow_due,
+        pulled: exchange.cursor.filter(|_| merged.skipped == 0 && !key_change),
+    });
     // Persist the merged vault so the applied changes survive a restart. A
     // round that changed nothing has nothing to write: no full write and fsync
     // every few minutes, on a phone's flash too. What other commands left for
@@ -2973,13 +3115,22 @@ async fn sync_round(
             vault_backup::clear_put_back(path);
         }
     }
-    let again = if reset {
-        Some(Again::InFull)
-    } else {
-        (pushes && merged.with_edits > 0).then_some(Again::Changes)
+    let again = !pull && (reset || merged.with_edits + merged.named > 0);
+    let Merged { removed, emptied, backup, received, with_edits, skipped, .. } = merged;
+    let report = SyncReport {
+        pushed,
+        pulled: received.count,
+        sent,
+        received,
+        combined: with_edits,
+        unreadable: skipped,
+        key_change,
+        removed,
+        emptied,
+        backup,
+        trouble: None,
     };
-    let Merged { removed, emptied, backup, .. } = merged;
-    Ok((SyncReport { pushed, pulled, key_change, removed, emptied, backup, trouble: None }, again))
+    Ok((report, again))
 }
 
 #[derive(serde::Serialize)]
@@ -4700,6 +4851,8 @@ struct ProfileShareStatus {
     /// Deleted from the cloud on this device: it isn't uploaded until the
     /// user says so (`cloud_resume_profile`).
     cloud_deleted: bool,
+    /// It has synced before, so being signed out means it stopped.
+    has_synced: bool,
 }
 
 /// Everything the in-app Profile panel needs about the OPEN profile, read in one
@@ -4713,7 +4866,7 @@ async fn profile_share_status(
     cloud: tauri::State<'_, std::sync::Arc<cloud::CloudState>>,
 ) -> Result<ProfileShareStatus, String> {
     // Scoped so both std MutexGuards drop before the awaits below.
-    let (profile, share_id, role, cloud_server, cloud_profile) = {
+    let (profile, share_id, role, cloud_server, cloud_profile, has_synced) = {
         let profile = db_state
             .active_profile
             .lock()
@@ -4729,9 +4882,9 @@ async fn profile_share_status(
                     .query_row("SELECT value FROM sync_meta WHERE key='share_role'", [], |r| r.get(0))
                     .ok();
                 let cloud_profile = profile.as_deref().map(|p| cloud_profile_of(conn, p));
-                (profile, sid, role, profile_server(conn), cloud_profile)
+                (profile, sid, role, profile_server(conn), cloud_profile, sync_base::has_synced(conn))
             }
-            None => (profile, None, None, None, None),
+            None => (profile, None, None, None, None, false),
         }
     };
     let st = cloud.status().await;
@@ -4749,6 +4902,7 @@ async fn profile_share_status(
         custom_server: current_server != cloud::CLOUD_API_BASE,
         current_server,
         cloud_deleted,
+        has_synced,
     })
 }
 
@@ -5084,11 +5238,11 @@ async fn set_editor_label(db_state: tauri::State<'_, DbState>, label: String) ->
 }
 
 #[cfg(test)]
-mod sync_engine_tests {
+pub(crate) mod sync_engine_tests {
     use super::*;
     use rusqlite::Connection;
 
-    const KEY: [u8; 32] = [7u8; 32];
+    pub(crate) const KEY: [u8; 32] = [7u8; 32];
 
     // The DEK-escrow record round-trips through the sync stream: sealed under
     // the profile's own password on push, recovered on a fresh device from just
@@ -5322,7 +5476,7 @@ mod sync_engine_tests {
         assert_ne!(way_there(&db, None, proxy.as_ref()), way_there(&db, None, None));
     }
 
-    fn device(node: &str) -> (Connection, std::sync::Arc<hlc::Hlc>) {
+    pub(crate) fn device(node: &str) -> (Connection, std::sync::Arc<hlc::Hlc>) {
         device_with(node, false)
     }
 
@@ -6651,9 +6805,8 @@ mod sync_engine_tests {
             pulled: 10 * n,
             key_change: n == 2,
             removed: n,
-            emptied: 0,
             backup: backup.map(str::to_string),
-            trouble: None,
+            ..Default::default()
         };
         let both = round(1, Some("first")).and(Ok(round(2, None))).whole().ok().unwrap();
         assert_eq!((both.pushed, both.pulled, both.removed, both.key_change, both.backup.as_deref()), (3, 30, 3, true, Some("first")));
@@ -7019,7 +7172,7 @@ mod sync_engine_tests {
     }
 
     /// A member's device: on a share under `KEY`, with the given role.
-    fn member(node: &str, role: &str) -> (Connection, std::sync::Arc<hlc::Hlc>) {
+    pub(crate) fn member(node: &str, role: &str) -> (Connection, std::sync::Arc<hlc::Hlc>) {
         let (c, h) = shared_device(node);
         c.execute(
             "INSERT INTO sync_meta(key,value) VALUES('dek',?1),('share_role',?2)",
@@ -8205,7 +8358,7 @@ mod sync_engine_tests {
 
     /// What the sync server does with what's pushed: a newer stamp replaces
     /// what it has, anything else leaves it (`sharing.php`, `sync.php`).
-    fn server_takes(server: &mut std::collections::HashMap<String, SyncRecord>, pushed: Vec<SyncRecord>) {
+    pub(crate) fn server_takes(server: &mut std::collections::HashMap<String, SyncRecord>, pushed: Vec<SyncRecord>) {
         for r in pushed {
             if server.get(&r.uuid).is_none_or(|have| r.updated_at > have.updated_at) {
                 server.insert(r.uuid.clone(), r);
@@ -9449,9 +9602,11 @@ async fn force_push_profile(
         let conn_g = db_state.conn.lock().map_err(|_| "[STATE] LOCK_CONN")?;
         db_state.still_open(generation)?;
         approvals::drop_all_questions(conn_g.as_ref().ok_or("[STATE] DB_NOT_OPEN")?)?;
+        // Nor does the server have anything it had.
+        *db_state.sync_cursor.lock().map_err(|_| "[STATE] LOCK_SYNC_CURSOR")? = None;
     }
-    // Pushes are always a full set, so the very next sync repopulates the
-    // partition from this vault — including a fresh DEK escrow record. Only
+    // So the very next sync repopulates the partition from this vault, in
+    // full and including a fresh DEK escrow record. Only
     // this profile's, though: if another opened meanwhile, the sync refuses,
     // and this profile's next sync fills its partition back up.
     sync_with(&app, &db_state, &cloud, &session, Some(generation)).await?.whole()
@@ -12847,8 +13002,8 @@ struct ImportedCommand {
 }
 
 /// The most items a profile may hold after an import. The sync server takes
-/// 5,000 at once, deletions among them, and the first sync after each start
-/// sends them all: past that the profile wouldn't sync any more.
+/// 5,000 at once, deletions among them, and a profile's first sync with a
+/// server sends them all: past that it couldn't be put on another one.
 const MAX_ITEMS_TO_SYNC: i64 = 4_500;
 
 /// What a full sync of this profile sends: every row, and every deletion kept.
@@ -33876,6 +34031,7 @@ pub fn run() {
             app_lock::note_display();
             let cloud_state = cloud::CloudState::new(&app.handle());
             app.manage(cloud_state);
+            tauri::async_runtime::spawn(announce_edits(app.handle().clone()));
             // The Mac App Store build: the folders the user picked before.
             folder_access::restore(app.handle());
             // The agent gateway: off unless this device's settings say on.
