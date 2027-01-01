@@ -10,20 +10,22 @@ export const typing = (): boolean => {
   return el instanceof HTMLTextAreaElement || (el instanceof HTMLElement && el.isContentEditable);
 };
 
-// No keyboard leaves this little: a closed iPhone Duo on its side has 205 px.
-const LEAST = 50;
+// The least part of the page a keyboard leaves. On a phone on its side it is
+// still over a third.
+const LEAST = 0.25;
 // The most a keyboard has taken so far.
 let keyboard = 0;
 
-/// Unfolding an iPhone Duo with the keyboard up, iOS can say that 0 px are
-/// visible, and nothing after it: the app was gone, with only the keyboard left.
+/// When an iPhone Duo is folded or unfolded with the keyboard up, iOS can tell a
+/// height that is wrong, and nothing after it: 0 px unfolded (the app was gone,
+/// with only the keyboard left), 144 of 345 px closed (two lines of terminal).
 export const visibleHeightMissing = (): boolean => {
   const vv = window.visualViewport;
-  return !!vv && vv.height < LEAST && window.innerHeight >= LEAST;
+  return !!vv && vv.scale < 1.01 && vv.height < window.innerHeight * LEAST;
 };
 
-/// In px. While iOS doesn't say, the page less the tallest keyboard so far: the
-/// terminal's last line may end a bit above the keyboard, but not under it.
+/// In px. While iOS doesn't tell a real one, the page less the tallest keyboard so
+/// far: the terminal's last line may end a bit above the keyboard, but not under it.
 export function visibleHeight(): number {
   const vv = window.visualViewport, page = window.innerHeight;
   if (!vv) return page;
