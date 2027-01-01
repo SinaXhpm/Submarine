@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { IS_MOBILE } from "../util/platform";
+import { typing, visibleHeight } from "../util/visibleHeight";
 
 // Live viewport-width flags: isNarrow / isCompact.
 
@@ -43,13 +44,6 @@ export function useIsCompact(): boolean {
   return useNarrowerThan(COMPACT_BREAKPOINT);
 }
 
-const NO_KEYBOARD = /^(checkbox|radio|range|color|file|button|submit|reset|image)$/;
-const typing = (): boolean => {
-  const el = document.activeElement;
-  if (el instanceof HTMLInputElement) return !NO_KEYBOARD.test(el.type);
-  return el instanceof HTMLTextAreaElement || (el instanceof HTMLElement && el.isContentEditable);
-};
-
 /// The on-screen keyboard is up on a phone and leaves the page little height.
 /// A closed iPhone Duo is short: on its side the keyboard leaves 205 px, and
 /// with the title row, the tabs, the key bar and the dock on it the terminal had
@@ -81,7 +75,7 @@ function useTypingBelow(limit: number, isTyping: () => boolean): boolean {
     // neither for a moment.
     const look = () => {
       cancelAnimationFrame(frame);
-      frame = requestAnimationFrame(() => setShort((window.visualViewport?.height ?? window.innerHeight) < limit && isTyping()));
+      frame = requestAnimationFrame(() => setShort(visibleHeight() < limit && isTyping()));
     };
     look();
     window.visualViewport?.addEventListener("resize", look);

@@ -5,6 +5,7 @@ import ErrorBoundary from "./components/ErrorBoundary";
 import AppLock from "./components/AppLock";
 import { startAppLock } from "./util/appLock";
 import { IS_IOS, IS_MOBILE } from "./util/platform";
+import { visibleHeight, visibleHeightMissing } from "./util/visibleHeight";
 import { isDetachedWindow } from "./util/detach";
 import { initI18n } from "./i18n";
 import "./App.css";
@@ -112,10 +113,18 @@ const root = document.getElementById("root") as HTMLElement;
 // #root made that tall the wrong height stayed, the dock under the home bar, or
 // the two went back and forth several times a second.
 if (IS_IOS) root.style.maxHeight = "100%";
+let missing = false;
+let askAgain: number | undefined;
 function syncVvHeight() {
   const vv = window.visualViewport;
-  const h = vv ? vv.height : window.innerHeight;
-  root.style.height = `${h}px`;
+  root.style.height = `${visibleHeight()}px`;
+  // A height iOS left out (util/visibleHeight) can come without an event: it is
+  // asked for until it is there, and then told to all that listen to the window.
+  window.clearTimeout(askAgain);
+  const was = missing;
+  missing = visibleHeightMissing();
+  if (missing) askAgain = window.setTimeout(syncVvHeight, 300);
+  else if (was) window.dispatchEvent(new Event("resize"));
   // iOS leaves the page its height when the keyboard opens and scrolls it to
   // bring the cursor up instead. #root has just been made shorter, so the prompt
   // is above the keyboard already: the scroll would only push the session's bar
