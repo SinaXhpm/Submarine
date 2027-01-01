@@ -565,6 +565,7 @@ export default function VncSessionView({ session, displayName, onClose, onStatus
         >
           <div className="max-w-2xl w-full mt-6 sm:mt-12">
             <AuthPrompts
+              active={isActiveView}
               fingerprintPrompt={fingerprintPrompt}
               kbiPrompt={kbiPrompt}
               kbiValues={kbiValues}

@@ -1175,6 +1175,19 @@ export const NodeGrid = ({ servers, folders, credentials, serverTabs, recentServ
               }
             }}
           />
+          {search && (
+            <button
+              type="button"
+              // The box keeps the keyboard, to type the next name.
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => { setSearch(""); if (!isMobile) searchRef.current?.focus(); }}
+              aria-label={t("Clear search")}
+              title={t("Clear search")}
+              className="absolute right-1 top-1/2 -translate-y-1/2 h-8 w-8 sm:h-6 sm:w-6 rounded-md flex items-center justify-center text-zinc-500 hover:text-zinc-100 hover:bg-white/10 transition-colors outline-none focus-visible:ring-2 focus-visible:ring-primary/60"
+            >
+              <X size={14} />
+            </button>
+          )}
           {!search && !isMobile && (
             <kbd aria-hidden className="absolute right-2 top-1/2 -translate-y-1/2 px-1.5 rounded border border-white/10 text-[10px] leading-4 text-zinc-500 font-mono pointer-events-none">/</kbd>
           )}
