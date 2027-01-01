@@ -118,8 +118,9 @@ let askAgain: number | undefined;
 function syncVvHeight() {
   const vv = window.visualViewport;
   root.style.height = `${visibleHeight()}px`;
-  // A height iOS left out (util/visibleHeight) can come without an event: it is
-  // asked for until it is there, and then told to all that listen to the window.
+  // When iOS told a wrong height (util/visibleHeight), the right one can come
+  // without an event: it is asked for until it is there, and then told to all that
+  // listen to the window.
   window.clearTimeout(askAgain);
   const was = missing;
   missing = visibleHeightMissing();
