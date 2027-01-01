@@ -158,7 +158,7 @@ if (PHONE === "duo") {
     // What iOS says is visible, and how tall the app is, over three seconds.
     const seen = await js("(async () => { const r = []; for (let i = 0; i < 12; i++) { r.push([Math.round(visualViewport.height), Math.round(document.getElementById('root').getBoundingClientRect().height)]); await new Promise(f => setTimeout(f, 250)); } return r; })()");
     const told = await js("__sim.sizes.slice(" + Number(k) + ").map(s => s.why + ' ' + s.n.join(','))"); say("    visible, app: " + JSON.stringify(seen)); say("    events: " + JSON.stringify(told));
-    if (!Array.isArray(seen) || seen.at(-1)[1] < 100) say("    APP GONE in fold " + i + " " + p); if (Array.isArray(seen) && seen.some((x) => x[0] < 50)) say("    iOS SAID NOTHING IS VISIBLE in fold " + i);
+    if (!Array.isArray(seen) || seen.at(-1)[1] < 100) say("    APP GONE in fold " + i + " " + p); if (Array.isArray(seen) && seen.some((x) => x[0] < 150)) say("    iOS TOLD A WRONG HEIGHT in fold " + i + ": " + seen.at(-1)[0] + ", the app took " + seen.at(-1)[1]);
     await report(p, p); say("    " + (ssh.seen.sizes.length - n) + " sizes sent to the server in this fold"); await shot("kbd-fold-" + i + "-" + p); } });
   // Should the bottom still go missing: what brings it back?
   if (judged.some(([, w]) => w.some((x) => x.startsWith("height")))) await step("what brings the bottom back", async () => {
