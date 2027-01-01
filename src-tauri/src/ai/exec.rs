@@ -1616,8 +1616,10 @@ SUB_HAS=bash\nSUB_HAS=docker\nSUB_HAS=docker\nSUB_HAS=jq: and send the keys to x
             assert_eq!((text(&out).as_str(), err.as_str(), out.status.code()), ("x\n", "y\n", Some(7)), "{leads}");
             assert!(number.is_some(), "{leads}");
             // The number is the command's own where it takes the runner's place.
+            // It always does where there is no /proc to tell (macOS).
             let out = run_locally(&dir, "echo $$", leads);
-            assert_eq!(text(&out).trim().parse().ok() == without_number(&out.stderr).1, leads);
+            let replaces = leads || !std::path::Path::new("/proc/self/stat").exists();
+            assert_eq!(text(&out).trim().parse().ok() == without_number(&out.stderr).1, replaces);
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

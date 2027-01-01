@@ -966,6 +966,9 @@ fn sh_quote(value: &str) -> String {
 /// shell stops the tool, its own child, so that pid can't have been handed to
 /// anything else. The tool's exit code is left in `rc`, 130 when it was
 /// stopped. `run_to` does the same with the tool's output going to a file.
+/// Both leave fd 3 open for the tool, which has no use for it: closing it there
+/// makes bash 3.2, the sh of macOS, free the script's input twice, and it ended
+/// every tool with "Abort trap" before it ran.
 const JOB_FNS: &str = r#"job_init() {
   exec 3<&0
   stop=0
@@ -992,13 +995,13 @@ watch_job() {
   return 0
 }
 run() {
-  "$@" </dev/null 3<&- &
+  "$@" </dev/null &
   watch_job
 }
 run_to() {
   out=$1
   shift
-  "$@" </dev/null >"$out" 3<&- &
+  "$@" </dev/null >"$out" &
   watch_job
 }
 need() {
