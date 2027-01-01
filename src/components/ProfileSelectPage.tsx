@@ -270,6 +270,7 @@ const ProfileSelectPage = ({ onUnlocked }: Props) => {
       const list = await invoke<string[]>("list_profiles");
       setProfiles(list);
       setSelected((prev) => pickFrom(list, prev));
+      return list;
     } catch (e) {
       setError(cleanErr(e));
     } finally {
@@ -365,11 +366,11 @@ const ProfileSelectPage = ({ onUnlocked }: Props) => {
 
   // When the open row changes, reset + focus the password so opening a
   // profile is always "click row, type, Enter". The new row's box also starts
-  // with its password hidden.
+  // with its password hidden. The page's message stays: it is about the last
+  // action, which may be what changed the row (see removeLocal).
   useEffect(() => {
     setPassword("");
     setUnlockError(null);
-    setError(null);
     requestAnimationFrame(() => passwordInputRef.current?.focus());
   }, [selected]);
 
@@ -464,7 +465,7 @@ const ProfileSelectPage = ({ onUnlocked }: Props) => {
   // A click on the open row puts the cursor back in its password box.
   const pick = (row: Row) => {
     if (row.name === selected) passwordInputRef.current?.focus();
-    else setSelected(row.name);
+    else { setSelected(row.name); setError(null); }
   };
 
   const openCreate = () => {
@@ -657,18 +658,18 @@ const ProfileSelectPage = ({ onUnlocked }: Props) => {
     });
     if (!ok) return;
     setPending("work"); setError(null); setInfo(null);
-    try {
-      await invoke("delete_profile", { name });
+    // It can be gone although this failed: when only a copy kept of it
+    // couldn't be removed. So what is left is asked for either way.
+    const failed = await invoke("delete_profile", { name }).then(() => null, cleanErr);
+    const left = await reload();
+    if (left ? !left.includes(name) : failed === null) {
       forgetProfileBookmarks(name);
       forgetProfileRecent(name);
       forgetLastProfile(name);
-      await reload();
       refreshCloud();
-    } catch (e) {
-      setError(cleanErr(e));
-    } finally {
-      setPending(null);
     }
+    if (failed !== null) setError(failed);
+    setPending(null);
   };
 
   // Owner-only hard delete of the cloud copy (the /sync store is per-account, so

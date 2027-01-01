@@ -18,6 +18,11 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 // skip, not blow the whole write pipeline.
 // ─────────────────────────────────────────────────────────────────────────────
 
+/** Terminal id → whether the program in it takes a paste as one block right now
+ *  (bracketed-paste mode), as the TerminalView that has the terminal knows. A
+ *  paste to several terminals goes by each one's own answer. */
+export const takesPasteAsBlock = new Map<string, () => boolean>();
+
 interface BroadcastState {
   enabled: boolean;
   targetSessionIds: Set<string>;

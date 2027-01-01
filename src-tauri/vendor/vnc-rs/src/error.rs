@@ -19,6 +19,9 @@ pub enum VncError {
     WrongServerMessage,
     #[error("Image data cannot be decoded correctly")]
     InvalidImageData,
+    /// (Submarine) See `limits::screen`.
+    #[error("the server's screen is too large to show: {0}×{1} (the most is 16.7 million pixels, 5120×3200 for example)")]
+    ScreenTooLarge(u16, u16),
     #[error("The VNC client isn't started. Or it is already closed")]
     ClientNotRunning,
     #[error(transparent)]

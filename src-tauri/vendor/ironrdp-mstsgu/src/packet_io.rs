@@ -218,6 +218,8 @@ pub(crate) enum PacketWriter {
 pub(crate) struct GatewayTransport {
     pub(crate) io: PacketIo,
     pub(crate) session_authentication: GwSessionAuthentication,
+    /// (Submarine) The channel binding of the TLS connection, for a login that goes inside the tunnel.
+    pub(crate) tls_server_end_point: Option<Vec<u8>>,
 }
 
 impl PacketIo {
@@ -373,6 +375,13 @@ pub(crate) async fn open_gateway_transport(
     .await
 }
 
+/// (Submarine) The connection to the gateway before TLS, by the way `open_gateway_transport` takes.
+pub(crate) async fn dial_gateway(gw_endpoint: &str) -> Result<GatewayStream, Error> {
+    let gateway = parse_gateway_endpoint(gw_endpoint)?;
+    let proxy = proxy_from_environment(&gateway)?;
+    open_gateway_tcp(&gateway, proxy.as_ref()).await.map(|(stream, _)| stream)
+}
+
 async fn upgrade_gateway_tls(
     stream: GatewayStream,
     gw_host: &str,
@@ -479,10 +488,17 @@ async fn open_gateway_tcp(
 }
 
 /// (Submarine) As upstream's (#2302): without Nagle's algorithm, so a key or a
-/// mouse move doesn't wait for the answer to the one before it.
+/// mouse move doesn't wait for the answer to the one before it. And with TCP
+/// keepalive, as the app's direct connections have it: a line that went silent
+/// (Wi-Fi gone, a NAT that forgot it) ends the session within about a minute.
+/// The tunnel's own keep-alive goes out every fifteen.
 async fn connect_tcp(context: &'static str, address: impl tokio::net::ToSocketAddrs) -> Result<TcpStream, Error> {
     let stream = TcpStream::connect(address).await.map_err(|e| custom_err!(context, e))?;
     stream.set_nodelay(true).map_err(|e| custom_err!("set TCP_NODELAY", e))?;
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(core::time::Duration::from_secs(30))
+        .with_interval(core::time::Duration::from_secs(10));
+    let _ = socket2::SockRef::from(&stream).set_tcp_keepalive(&keepalive);
     Ok(stream)
 }
 
@@ -498,7 +514,10 @@ async fn open_proxy_tunnel(
     let stream = match proxy.scheme {
         ProxyScheme::Http => connect_http_proxy(stream, proxy, gateway).await?,
         ProxyScheme::Https => {
-            let (stream, _) = ironrdp_tls::upgrade(stream, &proxy.host)
+            // (Submarine) A proxy this computer trusts: it gets the login in the proxy's URL, as it
+            // is. Upstream takes any certificate here.
+            let (stream, _) =
+                ironrdp_tls::upgrade_with_certificate_validation(stream, &proxy.host, CertificateValidation::Strict)
                 .await
                 .map_err(|e| custom_err!("proxy tls connect", e))?;
             connect_http_proxy(Box::new(stream), proxy, gateway).await?
@@ -693,7 +712,8 @@ pub(crate) fn proxy_from_values(
     proxy: Option<String>,
     no_proxy: Option<String>,
 ) -> Result<Option<ProxyConfig>, Error> {
-    let Some(proxy) = proxy else {
+    // (Submarine) A variable that is set to nothing names no proxy.
+    let Some(proxy) = proxy.filter(|proxy| !proxy.trim().is_empty()) else {
         return Ok(None);
     };
     if no_proxy
@@ -706,6 +726,9 @@ pub(crate) fn proxy_from_values(
 }
 
 pub(crate) fn parse_proxy_url(value: &str) -> Result<ProxyConfig, Error> {
+    // (Submarine) `proxy:3128` is an HTTP proxy, as other programs read it.
+    let value = value.trim();
+    let value = if value.contains("://") { value.to_owned() } else { format!("http://{value}") };
     let uri = value
         .parse::<http::Uri>()
         .map_err(|_| Error::new("invalid proxy URL", GwErrorKind::Connect))?;
@@ -933,6 +956,7 @@ where
                 GatewayTransport {
                     io: PacketIo { reader: PacketReader::WebSocket(stream), writer: PacketWriter::WebSocket(sink) },
                     session_authentication,
+                    tls_server_end_point: out_stream.tls_server_end_point,
                 },
                 client_addr,
             ))
@@ -962,6 +986,7 @@ where
                 GatewayTransport {
                     io,
                     session_authentication,
+                    tls_server_end_point: out_stream.tls_server_end_point,
                 },
                 client_addr,
             ))
@@ -1045,7 +1070,7 @@ async fn open_in_channel(
     drain_response_body(response.into_body(), "drain rdg in authentication body").await?;
 
     let (in_tx, in_body) = BodyChannel::<Bytes>::new(16);
-    let write_req = build_rdg_request(&context, None, false, cookies, in_body.boxed(), true)?;
+    let write_req = build_rdg_request(&context, None, cookies, in_body.boxed(), true)?;
 
     let in_response = tokio::spawn(async move {
         in_sender.ready().await.map_err(|e| custom_err!("send rdg in data request", e))?;
@@ -1087,7 +1112,6 @@ async fn authenticated_rdg_request(
     let mut session_authentication = requested_session_authentication.unwrap_or_default();
     let mut authorization =
         (session_authentication == GwSessionAuthentication::NtlmSspi).then(|| "SSPI_NTLM".to_owned());
-    let mut use_basic = false;
     const MAX_AUTH_ROUNDS: usize = 8;
     // (Submarine) How far the login was when a request of it got no answer, for the error.
     let mut sending = crate::STEP_NO_LOGIN_YET;
@@ -1096,7 +1120,6 @@ async fn authenticated_rdg_request(
         let request = build_rdg_request(
             context,
             authorization.as_deref(),
-            use_basic,
             cookies,
             empty_rdg_body(),
             false,
@@ -1135,18 +1158,9 @@ async fn authenticated_rdg_request(
 
         // (Submarine) A 401 in answer to the login itself is a refused login, whatever comes with it.
         // Read as one more round it ended in an error of the login library's.
-        if sending == crate::STEP_LOGIN && !use_basic {
+        if sending == crate::STEP_LOGIN {
             drain_response_body(response.into_body(), "drain rdg authentication body").await?;
             return Err(Error::new("rdg authentication", GwErrorKind::HttpStatus(http::StatusCode::UNAUTHORIZED.as_u16())));
-        }
-
-        if use_basic {
-            let status = response.status();
-            drain_response_body(response.into_body(), "drain rdg basic authentication body").await?;
-            return Err(Error::new(
-                "rdg basic authentication",
-                GwErrorKind::HttpStatus(status.as_u16()),
-            ));
         }
 
         let challenges: Vec<String> = www_authenticate_values(response.headers())
@@ -1195,14 +1209,16 @@ async fn authenticated_rdg_request(
             step
         };
 
-        sending = if sending == crate::STEP_NO_LOGIN_YET && !matches!(step, AuthStep::TryBasic) {
+        sending = if sending == crate::STEP_NO_LOGIN_YET {
             crate::STEP_LOGIN_ASKED_FOR
         } else {
             crate::STEP_LOGIN
         };
         match step {
             AuthStep::Continue(next) => authorization = Some(next),
-            AuthStep::TryBasic => use_basic = true,
+            // (Submarine) That is the password itself, sent to whoever answers for the gateway. A
+            // gateway that wants it, or a request for it in the middle of an NTLM login, ends here.
+            AuthStep::TryBasic => return Err(Error::new(crate::ONLY_BASIC, GwErrorKind::UnsupportedFeature)),
             AuthStep::Complete => {
                 return Err(Error::new(
                     "rdg authentication completed without a successful response",
@@ -1227,7 +1243,6 @@ fn empty_rdg_body() -> RdgBody {
 fn build_rdg_request(
     context: &RdgRequestContext<'_>,
     authorization: Option<&str>,
-    use_basic: bool,
     cookies: &GatewayCookies,
     body: RdgBody,
     content_type: bool,
@@ -1252,12 +1267,7 @@ fn build_rdg_request(
             .header(hyper::header::SEC_WEBSOCKET_VERSION, "13")
             .header(hyper::header::SEC_WEBSOCKET_KEY, generate_key());
     }
-    if use_basic {
-        request = request.header(
-            hyper::header::AUTHORIZATION,
-            basic_authorization(&context.target.gw_user, &context.target.gw_pass),
-        );
-    } else if let Some(authorization) = authorization {
+    if let Some(authorization) = authorization {
         request = request.header(hyper::header::AUTHORIZATION, authorization);
     }
     if content_type {

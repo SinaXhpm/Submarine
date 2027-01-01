@@ -60,6 +60,7 @@ use tokio_rustls::rustls;
 use zeroize::Zeroizing;
 
 use crate::rdp_files::{self, Note, Step};
+use crate::rdp_share;
 use crate::screen_flow::PageSize;
 use crate::screen_link::{Counted, LinkStats, Meter, Probe, Traffic, LINK_EVERY, PROBE_SIDE};
 use crate::vnc_client::{Copies, COPY_EVERY};
@@ -413,7 +414,7 @@ const PASTE_WAIT: Duration = Duration::from_millis(1500);
 const MAX_HELD_PASTES: usize = 16;
 /// How many of the server's reads of this device's files may be out at once.
 const SERVE_JOBS: usize = 16;
-/// How often what the shared files' backend finished later is sent on.
+/// How often the shared files' backend is asked for what it finished later.
 const DRIVE_POLL: Duration = Duration::from_millis(100);
 /// The most characters a copy on the server brings to this computer.
 const MAX_CLIP_CHARS: usize = 1_000_000;
@@ -907,6 +908,19 @@ fn offer_text(stage: &mut ActiveStage, has_text: bool) -> Result<Vec<ActiveStage
     clip_step(stage, |c| c.initiate_copy(formats))
 }
 
+/// Until there may be answers of the shared files to send; never, without any.
+async fn next_drive_answers(ready: &Option<Arc<tokio::sync::Notify>>, tick: &mut tokio::time::Interval) {
+    match ready {
+        Some(ready) => {
+            tokio::select! {
+                _ = ready.notified() => {}
+                _ = tick.tick() => {}
+            }
+        }
+        None => std::future::pending().await,
+    }
+}
+
 /// The clipboard channel's next event; never, without the channel.
 async fn next_clip_event(events: &mut Option<mpsc::UnboundedReceiver<ClipEvent>>) -> Option<ClipEvent> {
     match events {
@@ -1098,7 +1112,7 @@ pub struct Login {
     /// session's folder for the server's (rdp_files.rs). None: text only.
     pub files_dir: Option<PathBuf>,
     /// Files shared with the server: their channel (rdp_share.rs).
-    pub drive: Option<ironrdp::rdpdr::Rdpdr>,
+    pub drive: Option<rdp_share::Drive>,
     /// The keyboard layout told to the server (`keyboard_layout`); 0 leaves
     /// it to the server.
     pub keyboard_layout: u32,
@@ -1552,9 +1566,12 @@ where
         file_clip = login.files_dir.take().map(FileClip::new);
     }
     // Files shared with the server: a channel of its own too.
-    let sharing = login.drive.is_some();
-    if let Some(rdpdr) = login.drive.take() {
-        connector = connector.with_static_channel(rdpdr);
+    let mut drive_ready = None;
+    let mut drive_load = None;
+    if let Some(drive) = login.drive.take() {
+        connector = connector.with_static_channel(drive.channel);
+        drive_ready = Some(drive.ready);
+        drive_load = Some(drive.load);
     }
     let allow_no_nla = login.allow_no_nla;
     drop(login);
@@ -1731,6 +1748,9 @@ where
 
     loop {
         let paste_due = held_paste.due();
+        // A disk that hangs, with the server asking on: nothing more is read from
+        // the server for now. The keyboard and Close go on (see `Load::full`).
+        let files_behind = drive_load.as_ref().is_some_and(|load| load.full());
         let outputs = if let Some(pdu) = replay.pop_front() {
             if intake.pass(Action::X224, &pdu)? {
                 stage.process(&mut image, Action::X224, &pdu).map_err(|e| format!("RDP: {e}"))?
@@ -1950,9 +1970,11 @@ where
                     }
                     Vec::new()
                 }
-                // What the shared files' backend finished later: a lock granted,
-                // a change in a folder the server watches.
-                _ = drive_tick.tick(), if sharing => drive_deferred(&mut stage).unwrap_or_else(|e| {
+                // The shared files have answers (they are read and written on a
+                // thread of their own) or have caught up, or it is time to look
+                // for what they finished later: a lock granted, a change in a
+                // folder the server watches.
+                _ = next_drive_answers(&drive_ready, &mut drive_tick) => drive_deferred(&mut stage).unwrap_or_else(|e| {
                     notice(&e);
                     Vec::new()
                 }),
@@ -1977,7 +1999,7 @@ where
                     let keys = held_paste.take().unwrap_or(PasteKeys::None);
                     press_paste(keys, &mut db, &mut stage, &mut image)?
                 }
-                pdu = reader.read_pdu() => {
+                pdu = reader.read_pdu(), if !files_behind => {
                     let (action, payload) = pdu.map_err(link_ended)?;
                     if intake.pass(action, &payload)? {
                         stage.process(&mut image, action, &payload).map_err(|e| format!("RDP: {e}"))?

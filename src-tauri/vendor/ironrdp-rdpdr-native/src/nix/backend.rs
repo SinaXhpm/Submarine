@@ -1,6 +1,5 @@
 use std::collections::HashSet;
-use std::ffi::CString;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::MetadataExt;
 
@@ -14,6 +13,7 @@ use ironrdp_rdpdr::{
 };
 use ironrdp_svc::SvcMessage;
 use nix::dir::{Dir, OwningIter};
+use nix::fcntl::OFlag;
 use tracing::{debug, warn};
 
 use super::printer::{PrintTarget, PrinterSpooler, unsupported_response, write_response};
@@ -30,7 +30,9 @@ pub struct NixRdpdrBackend {
     file_base: String,
     file_map: std::collections::HashMap<u32, std::fs::File>,
     file_path_map: std::collections::HashMap<u32, String>,
-    file_dir_map: std::collections::HashMap<u32, OwningIter>,
+    file_dir_map: std::collections::HashMap<u32, Listing>,
+    /// The handles opened with FILE_DELETE_ON_CLOSE: what they are open on goes once they close.
+    delete_on_close: HashSet<u32>,
     /// Print-job handling for the virtual printer, when one is announced.
     printer: Option<Printer>,
 }
@@ -53,6 +55,22 @@ impl NixRdpdrBackend {
         self.file_map.len() + self.file_dir_map.len() >= MAX_OPEN_FILES
     }
 
+    /// After a rename: a handle open on what moved, or on something in it when it was a folder, goes on under
+    /// the new name. With the old one, a delete through that handle would miss it, or take whatever has the
+    /// old name since.
+    fn moved(&mut self, from: &str, to: &str) {
+        let paths = self
+            .file_path_map
+            .values_mut()
+            .chain(self.file_dir_map.values_mut().map(|listing| &mut listing.folder));
+        for path in paths {
+            let rest = path.strip_prefix(from).filter(|rest| rest.is_empty() || rest.starts_with('/'));
+            if let Some(new) = rest.map(|rest| format!("{to}{rest}")) {
+                *path = new;
+            }
+        }
+    }
+
     /// Accepts print jobs for the virtual printer announced as `device_id` and sends them to
     /// `target`.
     #[must_use]
@@ -66,6 +84,42 @@ impl NixRdpdrBackend {
 }
 
 impl_as_any!(NixRdpdrBackend);
+
+/// What the server is told about a failed call. Programs go by it: a file that isn't there is made, one in
+/// the way is asked about, one that can't be written is opened to read.
+fn status_of(error: &std::io::Error) -> NtStatus {
+    match error.kind() {
+        ErrorKind::NotFound => NtStatus::NO_SUCH_FILE,
+        ErrorKind::PermissionDenied => NtStatus::ACCESS_DENIED,
+        ErrorKind::AlreadyExists => NtStatus::OBJECT_NAME_COLLISION,
+        ErrorKind::NotADirectory => NtStatus::OBJECT_PATH_NOT_FOUND,
+        ErrorKind::IsADirectory => NtStatus::FILE_IS_A_DIRECTORY,
+        ErrorKind::DirectoryNotEmpty => NtStatus::DIRECTORY_NOT_EMPTY,
+        ErrorKind::ReadOnlyFilesystem => NtStatus::MEDIA_WRITE_PROTECTED,
+        ErrorKind::StorageFull | ErrorKind::QuotaExceeded => NtStatus::DISK_FULL,
+        ErrorKind::InvalidFilename => NtStatus::OBJECT_NAME_INVALID,
+        _ => NtStatus::UNSUCCESSFUL,
+    }
+}
+
+/// What is at `path`; a link whose target is gone counts as the link itself.
+fn look(path: &str) -> std::io::Result<std::fs::Metadata> {
+    std::fs::metadata(path).or_else(|_| std::fs::symlink_metadata(path))
+}
+
+/// Which file or folder this is, whatever its name.
+fn identity(meta: &std::fs::Metadata) -> (u64, u64) {
+    (meta.dev(), meta.ino())
+}
+
+/// Writes out what was written to `file`.
+fn flush(file: &std::fs::File) -> std::io::Result<()> {
+    match file.sync_data() {
+        // macOS has the disk itself write out its cache here, which a network volume refuses.
+        Err(error) if cfg!(target_os = "macos") => nix::unistd::fsync(file).map_err(|_| error),
+        done => done,
+    }
+}
 
 /// Builds a [`NixRdpdrBackend`] for every RDPDR channel lifetime.
 ///
@@ -242,11 +296,22 @@ impl RdpdrBackend for NixRdpdrBackend {
             ServerDriveIoRequest::ServerCreateDriveRequest(req_inner) => create_drive(self, req_inner),
             ServerDriveIoRequest::DeviceReadRequest(req_inner) => read_device(self, req_inner),
             ServerDriveIoRequest::DeviceCloseRequest(req_inner) => close_device(self, req_inner),
-            ServerDriveIoRequest::DeviceFlushBuffersRequest(req_inner) => Ok(vec![SvcMessage::from(
-                RdpdrPdu::DeviceFlushBuffersResponse(DeviceFlushBuffersResponse {
-                    device_io_response: DeviceIoResponse::new(req_inner.device_io_request, NtStatus::NOT_SUPPORTED),
-                }),
-            )]),
+            ServerDriveIoRequest::DeviceFlushBuffersRequest(req_inner) => {
+                // A program that flushes what it saved took "not supported" for a failed save.
+                let status = match self.file_map.get(&req_inner.device_io_request.file_id).map(flush) {
+                    Some(Ok(())) => NtStatus::SUCCESS,
+                    Some(Err(error)) => {
+                        warn!(%error, "Flush error");
+                        status_of(&error)
+                    }
+                    None => NtStatus::INVALID_HANDLE,
+                };
+                Ok(vec![SvcMessage::from(RdpdrPdu::DeviceFlushBuffersResponse(
+                    DeviceFlushBuffersResponse {
+                        device_io_response: DeviceIoResponse::new(req_inner.device_io_request, status),
+                    },
+                ))])
+            }
             ServerDriveIoRequest::ServerDriveNotifyChangeDirectoryRequest(_) => {
                 // TODO
                 Ok(Vec::new())
@@ -325,7 +390,7 @@ pub(crate) fn write_device(backend: &mut NixRdpdrBackend, req_inner: DeviceWrite
             Err(error) => {
                 warn!(%error, "Write error");
                 let res = RdpdrPdu::DeviceWriteResponse(DeviceWriteResponse {
-                    device_io_reply: DeviceIoResponse::new(request, NtStatus::UNSUCCESSFUL),
+                    device_io_reply: DeviceIoResponse::new(request, status_of(&error)),
                     length: 0u32,
                 });
                 Ok(vec![SvcMessage::from(res)])
@@ -333,11 +398,12 @@ pub(crate) fn write_device(backend: &mut NixRdpdrBackend, req_inner: DeviceWrite
         },
     );
     fn write_inner(file: &mut std::fs::File, offset: u64, write_data: &[u8]) -> std::io::Result<usize> {
-        let sf = SeekFrom::Start(offset);
+        // All ones is the end of the file, wherever that is by now (MS-RDPEFS 2.2.1.4.4).
+        let sf = if offset == u64::MAX { SeekFrom::End(0) } else { SeekFrom::Start(offset) };
         file.seek(sf)?;
-        let length = file.write(write_data)?;
+        file.write_all(write_data)?;
         file.flush()?;
-        Ok(length)
+        Ok(write_data.len())
     }
 }
 
@@ -382,11 +448,25 @@ pub(crate) fn read_device(backend: &mut NixRdpdrBackend, req_inner: DeviceReadRe
 }
 
 pub(crate) fn close_device(backend: &mut NixRdpdrBackend, req_inner: DeviceCloseRequest) -> PduResult<Vec<SvcMessage>> {
-    backend.file_map.remove(&req_inner.device_io_request.file_id);
-    backend.file_path_map.remove(&req_inner.device_io_request.file_id);
-    backend.file_dir_map.remove(&req_inner.device_io_request.file_id);
+    let file_id = req_inner.device_io_request.file_id;
+    let file = backend.file_map.remove(&file_id);
+    backend.file_dir_map.remove(&file_id);
+    let path = backend.file_path_map.remove(&file_id);
+    let mut status = NtStatus::SUCCESS;
+    if backend.delete_on_close.remove(&file_id) {
+        let path = path.filter(|path| still_there(file.as_ref(), path));
+        // Closed before it is deleted: a network volume keeps a file that is still open, under another name.
+        drop(file);
+        let gone = path.map_or(Ok(()), |path| delete(&path, &backend.file_base));
+        // Gone already is what was asked for. Anything else is told here, as FreeRDP does: this is the
+        // only answer in which the server hears of it.
+        if let Some(error) = gone.err().filter(|error| error.kind() != ErrorKind::NotFound) {
+            warn!(%error, "Remove file error on close");
+            status = status_of(&error);
+        }
+    }
     let res = RdpdrPdu::DeviceCloseResponse(DeviceCloseResponse {
-        device_io_response: DeviceIoResponse::new(req_inner.device_io_request, NtStatus::SUCCESS),
+        device_io_response: DeviceIoResponse::new(req_inner.device_io_request, status),
     });
     Ok(vec![SvcMessage::from(res)])
 }
@@ -599,7 +679,18 @@ pub(crate) fn query_volume_information(
 /// Whether `a` and `b` name the same file (a link as itself).
 fn same_file(a: &str, b: &str) -> bool {
     match (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) {
-        (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
+        (Ok(x), Ok(y)) => identity(&x) == identity(&y),
+        _ => false,
+    }
+}
+
+/// Whether `path`, which the handle on `file` was opened by (or renamed to), still leads to that file.
+/// What was on the way there may be gone, with something else under its name: another file, which a rename
+/// or a delete through the handle isn't meant for, or a folder with a link in it, which can lead out of the
+/// shared folder.
+fn still_there(file: Option<&std::fs::File>, path: &str) -> bool {
+    match (file.map(std::fs::File::metadata), std::fs::symlink_metadata(path)) {
+        (Some(Ok(open)), Ok(there)) => identity(&open) == identity(&there),
         _ => false,
     }
 }
@@ -610,57 +701,71 @@ fn taken_by_another(from: &str, to: &str) -> bool {
     std::fs::symlink_metadata(to).is_ok() && !same_file(from, to)
 }
 
+/// Deletes a file, or a folder once it is empty: remove_file can't delete one. The shared folder itself
+/// stays, as on Windows.
+fn delete(path: &str, shared: &str) -> std::io::Result<()> {
+    if same_file(path, shared) {
+        Err(std::io::Error::from(ErrorKind::PermissionDenied))
+    } else if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
+        std::fs::remove_dir(path)
+    } else {
+        std::fs::remove_file(path)
+    }
+}
+
 pub(crate) fn set_information(
     backend: &mut NixRdpdrBackend,
     req_inner: ServerDriveSetInformationRequest,
 ) -> PduResult<Vec<SvcMessage>> {
-    match backend.file_path_map.get(&req_inner.device_io_request.file_id) {
+    match backend.file_path_map.get(&req_inner.device_io_request.file_id).cloned() {
         Some(file) => {
             match &req_inner.set_buffer {
                 FileInformationClass::Rename(info) => {
+                    if !still_there(backend.file_map.get(&req_inner.device_io_request.file_id), &file) {
+                        warn!("What was to be renamed isn't there any more");
+                        let res = RdpdrPdu::ClientDriveSetInformationResponse(
+                            ClientDriveSetInformationResponse::new(&req_inner, NtStatus::NO_SUCH_FILE)
+                                .map_err(|e| encode_err!(e))?,
+                        );
+                        return Ok(vec![SvcMessage::from(res)]);
+                    }
                     let mut to = backend.file_base.clone();
                     to.push_str(&info.file_name.replace('\\', "/"));
                     // Without "replace if exists" a name in use is refused, as
                     // on Windows: rename() would replace that file silently.
-                    if matches!(info.replace_if_exists, Boolean::False) && taken_by_another(file, &to) {
+                    if matches!(info.replace_if_exists, Boolean::False) && taken_by_another(&file, &to) {
                         let res = RdpdrPdu::ClientDriveSetInformationResponse(
                             ClientDriveSetInformationResponse::new(&req_inner, NtStatus::OBJECT_NAME_COLLISION)
                                 .map_err(|e| encode_err!(e))?,
                         );
                         return Ok(vec![SvcMessage::from(res)]);
                     }
-                    if let Err(error) = std::fs::rename(file, to) {
+                    if let Err(error) = std::fs::rename(&file, &to) {
                         warn!(?error, "Rename file error");
                         let res = RdpdrPdu::ClientDriveSetInformationResponse(
-                            ClientDriveSetInformationResponse::new(&req_inner, NtStatus::UNSUCCESSFUL)
+                            ClientDriveSetInformationResponse::new(&req_inner, status_of(&error))
                                 .map_err(|e| encode_err!(e))?,
                         );
                         return Ok(vec![SvcMessage::from(res)]);
                     }
+                    backend.moved(&file, &to);
                 }
                 FileInformationClass::Allocation(_) => {
                     //nothing to do
                 }
-                // DeletePending off asks for no delete. A folder goes with
-                // remove_dir, once empty: remove_file can't delete one. The
-                // shared folder itself stays, as on Windows.
+                // DeletePending off asks for no delete.
                 FileInformationClass::Disposition(info) if info.delete_pending != 0 => {
-                    let gone = if same_file(file, &backend.file_base) {
-                        Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
-                    } else if std::fs::symlink_metadata(file).is_ok_and(|m| m.is_dir()) {
-                        std::fs::remove_dir(file)
+                    let there = still_there(backend.file_map.get(&req_inner.device_io_request.file_id), &file);
+                    let gone = if there {
+                        delete(&file, &backend.file_base)
                     } else {
-                        std::fs::remove_file(file)
+                        Err(std::io::Error::from(ErrorKind::NotFound))
                     };
                     if let Err(error) = gone {
                         warn!(?error, "Remove file error");
-                        let status = match error.kind() {
-                            std::io::ErrorKind::DirectoryNotEmpty => NtStatus::DIRECTORY_NOT_EMPTY,
-                            std::io::ErrorKind::PermissionDenied => NtStatus::ACCESS_DENIED,
-                            _ => NtStatus::UNSUCCESSFUL,
-                        };
                         let res = RdpdrPdu::ClientDriveSetInformationResponse(
-                            ClientDriveSetInformationResponse::new(&req_inner, status).map_err(|e| encode_err!(e))?,
+                            ClientDriveSetInformationResponse::new(&req_inner, status_of(&error))
+                                .map_err(|e| encode_err!(e))?,
                         );
                         return Ok(vec![SvcMessage::from(res)]);
                     }
@@ -671,10 +776,10 @@ pub(crate) fn set_information(
                         // SAFETY: the file must has been opened with write access in the last steps, since rdp prepares to set information. In addition it is a regular file.
                         let set_end_res = unsafe { nix::libc::ftruncate(file.as_raw_fd(), info.end_of_file) };
                         if set_end_res < 0 {
-                            let error = nix::errno::Errno::last();
+                            let error = std::io::Error::last_os_error();
                             warn!(%error, "Failed to set end of file");
                             let res = RdpdrPdu::ClientDriveSetInformationResponse(
-                                ClientDriveSetInformationResponse::new(&req_inner, NtStatus::UNSUCCESSFUL)
+                                ClientDriveSetInformationResponse::new(&req_inner, status_of(&error))
                                     .map_err(|e| encode_err!(e))?,
                             );
                             return Ok(vec![SvcMessage::from(res)]);
@@ -733,76 +838,168 @@ pub(crate) fn get_file_attributes(meta: &std::fs::Metadata, file_name: &str) -> 
     file_attribute
 }
 
-pub(crate) fn make_query_dir_resp(
-    find_file_name: Option<String>,
-    device_io_request: DeviceIoRequest,
-    file_class: FileInformationClassLevel,
-    initial_query: bool,
-) -> PduResult<Vec<SvcMessage>> {
-    let not_found_status = if initial_query {
-        NtStatus::NO_SUCH_FILE
-    } else {
-        NtStatus::NO_MORE_FILES
-    };
-    match find_file_name {
-        None => Ok(vec![SvcMessage::from(RdpdrPdu::ClientDriveQueryDirectoryResponse(
-            ClientDriveQueryDirectoryResponse {
-                device_io_reply: DeviceIoResponse::new(device_io_request, not_found_status),
-                buffer: None,
-            },
-        ))]),
-        Some(file_full_path) => {
-            // in fact, it represents file name, so it is not very large
-            #[expect(clippy::arithmetic_side_effects)]
-            let file_last_slash = if let Some(index) = file_full_path.rfind('/') {
-                index + 1
-            } else {
-                0
+/// The characters of a pattern. The last three are what Windows puts in the place of the first two before it
+/// asks, so that they match as they did in DOS: `dir *.txt` asks for `<.txt`.
+fn has_wildcards(name: &str) -> bool {
+    name.contains(['*', '?', '<', '>', '"'])
+}
+
+/// Whether `name` fits `pattern`, in capitals or not, as Windows matches file names (FsRtlIsNameInExpression):
+/// `*` is any run of characters, `?` any one, `<` any run up to the last dot, `>` one character, or none at a
+/// dot or the end, and `"` a dot, or nothing at the end.
+///
+/// The time it takes grows with the length of one times the other, whatever the pattern: the server writes it.
+fn name_fits(pattern: &str, name: &str) -> bool {
+    let name: Vec<char> = name.chars().collect();
+    let last_dot = name.iter().rposition(|c| *c == '.');
+    let same = |a: char, b: char| a == b || a.to_uppercase().eq(b.to_uppercase());
+    // From the pattern's end to its start: whether what is left of the pattern fits the name from each place
+    // in it (the last place is its end).
+    let mut fits = vec![false; name.len()];
+    fits.push(true);
+    for wanted in pattern.chars().rev() {
+        let rest = fits.clone();
+        for at in (0..rest.len()).rev() {
+            let here = name.get(at).copied();
+            // Whether the rest fits after this character, and whether this part of the pattern does.
+            let after = |fits: &[bool]| at.checked_add(1).and_then(|next| fits.get(next)).copied().unwrap_or(false);
+            let fit = match (wanted, here) {
+                ('*', _) => rest[at] || after(&fits),
+                ('<', Some(_)) if last_dot != Some(at) => rest[at] || after(&fits),
+                ('<', _) => rest[at],
+                ('>', None | Some('.')) => rest[at],
+                ('"', None) => rest[at],
+                ('>' | '?', Some(_)) => after(&rest),
+                ('"', Some(c)) => c == '.' && after(&rest),
+                (_, None) => false,
+                (wanted, Some(c)) => same(wanted, c) && after(&rest),
             };
-            let file_name = &file_full_path[file_last_slash..];
-            // A link whose target is gone shows as the link itself: failing
-            // here would end the whole listing at it.
-            match std::fs::metadata(&file_full_path).or_else(|_| std::fs::symlink_metadata(&file_full_path)) {
-                Ok(meta) => {
-                    let file_attribute = get_file_attributes(&meta, file_name);
-                    if file_class == FileInformationClassLevel::FILE_BOTH_DIRECTORY_INFORMATION {
-                        let info = FileBothDirectoryInformation::new(
-                            transform_to_filetime(meta.ctime()),
-                            transform_to_filetime(meta.ctime()),
-                            transform_to_filetime(meta.atime()),
-                            transform_to_filetime(meta.mtime()),
-                            i64::try_from(meta.size()).unwrap(),
-                            file_attribute,
-                            file_name.to_owned(),
-                        );
-                        let info2 = FileInformationClass::BothDirectory(info);
-                        Ok(vec![SvcMessage::from(RdpdrPdu::ClientDriveQueryDirectoryResponse(
-                            ClientDriveQueryDirectoryResponse {
-                                device_io_reply: DeviceIoResponse::new(device_io_request, NtStatus::SUCCESS),
-                                buffer: Some(info2),
-                            },
-                        ))])
-                    } else {
-                        warn!("unsupported file class for query directory");
-                        Ok(vec![SvcMessage::from(RdpdrPdu::ClientDriveQueryDirectoryResponse(
-                            ClientDriveQueryDirectoryResponse {
-                                device_io_reply: DeviceIoResponse::new(device_io_request, NtStatus::NOT_SUPPORTED),
-                                buffer: None,
-                            },
-                        ))])
+            fits[at] = fit;
+        }
+    }
+    fits[0]
+}
+
+/// A folder being listed through a handle.
+#[derive(Debug)]
+struct Listing {
+    /// The folder, with a `/` at the end.
+    folder: String,
+    /// Which folder it is: its name can come to be another's (see `still_there`).
+    is: (u64, u64),
+    /// Which names were asked for.
+    pattern: String,
+    /// `.` and `..` until they are given, first: a folder has them on Windows, the root of a drive doesn't.
+    /// Programs that empty a folder take one with nothing in it at all for one that isn't there.
+    dots: Vec<&'static str>,
+    entries: OwningIter,
+}
+
+impl Listing {
+    /// The next name that fits, and what is there. One that is gone by now (a program's temporary file) is
+    /// passed over, and so is one that isn't UTF-8: the server would be told another name, which opens
+    /// nothing. The listing used to end at either, without the rest of the folder.
+    fn next_fitting(&mut self) -> Option<(String, std::fs::Metadata)> {
+        if !std::fs::metadata(&self.folder).is_ok_and(|meta| identity(&meta) == self.is) {
+            return None;
+        }
+        loop {
+            let name = match self.dots.pop() {
+                Some(dots) => dots.to_owned(),
+                None => match self.entries.next()? {
+                    Ok(entry) => match entry.file_name().to_str() {
+                        Ok("." | "..") => continue,
+                        Ok(name) => name.to_owned(),
+                        Err(_) => {
+                            debug!("A name that isn't UTF-8 is left out of the listing");
+                            continue;
+                        }
+                    },
+                    Err(error) => {
+                        warn!(%error, "Read folder error");
+                        return None;
                     }
-                }
-                Err(error) => {
-                    warn!(%error, "Get metadata error");
-                    Ok(vec![SvcMessage::from(RdpdrPdu::ClientDriveQueryDirectoryResponse(
-                        ClientDriveQueryDirectoryResponse {
-                            device_io_reply: DeviceIoResponse::new(device_io_request, not_found_status),
-                            buffer: None,
-                        },
-                    ))])
+                },
+            };
+            if name_fits(&self.pattern, &name) {
+                if let Ok(meta) = look(&format!("{}{name}", self.folder)) {
+                    return Some((name, meta));
                 }
             }
         }
+    }
+}
+
+/// The first answer to a listing: `path` ends in a pattern for the names in the folder before it, or in the
+/// one name that is asked about. What else fits the pattern waits in the handle.
+fn first_of_listing(
+    backend: &mut NixRdpdrBackend,
+    file_id: u32,
+    path: &str,
+) -> Result<Option<(String, std::fs::Metadata)>, NtStatus> {
+    // Whatever the handle listed before is over.
+    backend.file_dir_map.remove(&file_id);
+    let path = path.replace('\\', "/");
+    let (folder, pattern) = path.rsplit_once('/').unwrap_or(("", path.as_str()));
+    if pattern.chars().count() > MAX_PATTERN {
+        return Err(NtStatus::OBJECT_NAME_INVALID);
+    }
+    if !has_wildcards(pattern) {
+        let found = look(&format!("{}{path}", backend.file_base));
+        return Ok(found.ok().map(|meta| (pattern.to_owned(), meta)));
+    }
+    if backend.at_handle_limit() {
+        warn!("Too many files open for the server");
+        return Ok(None);
+    }
+    let dots = if folder.is_empty() { Vec::new() } else { vec!["..", "."] };
+    let folder = format!("{}{folder}/", backend.file_base);
+    // Closed in the programs this app starts, as std opens files; a FIFO is no folder, and isn't waited for.
+    let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC;
+    let Ok(dir) = Dir::open(folder.as_str(), flags, nix::sys::stat::Mode::empty()) else {
+        return Ok(None);
+    };
+    let Ok(meta) = std::fs::metadata(&folder) else {
+        return Ok(None);
+    };
+    let mut listing = Listing {
+        folder,
+        is: identity(&meta),
+        pattern: pattern.to_owned(),
+        dots,
+        entries: dir.into_iter(),
+    };
+    let first = listing.next_fitting();
+    backend.file_dir_map.insert(file_id, listing);
+    Ok(first)
+}
+
+/// The longest pattern a listing takes, as on Windows.
+const MAX_PATTERN: usize = 255;
+
+/// A name in a listing, in the form the server asked for; None when that isn't one of the four a client has
+/// to know (MS-RDPEFS 2.2.3.3.10).
+fn listed(class: &FileInformationClassLevel, name: String, meta: &std::fs::Metadata) -> Option<FileInformationClass> {
+    let attributes = get_file_attributes(meta, &name);
+    let created = transform_to_filetime(meta.ctime());
+    let accessed = transform_to_filetime(meta.atime());
+    let written = transform_to_filetime(meta.mtime());
+    let changed = transform_to_filetime(meta.ctime());
+    let size = i64::try_from(meta.size()).unwrap_or(i64::MAX);
+    match *class {
+        FileInformationClassLevel::FILE_BOTH_DIRECTORY_INFORMATION => Some(FileInformationClass::BothDirectory(
+            FileBothDirectoryInformation::new(created, accessed, written, changed, size, attributes, name),
+        )),
+        FileInformationClassLevel::FILE_FULL_DIRECTORY_INFORMATION => Some(FileInformationClass::FullDirectory(
+            FileFullDirectoryInformation::new(created, accessed, written, changed, size, attributes, name),
+        )),
+        FileInformationClassLevel::FILE_DIRECTORY_INFORMATION => Some(FileInformationClass::Directory(
+            FileDirectoryInformation::new(created, accessed, written, changed, size, attributes, name),
+        )),
+        FileInformationClassLevel::FILE_NAMES_INFORMATION => {
+            Some(FileInformationClass::Names(FileNamesInformation::new(name)))
+        }
+        _ => None,
     }
 }
 
@@ -810,84 +1007,34 @@ pub(crate) fn query_directory(
     backend: &mut NixRdpdrBackend,
     req_inner: ServerDriveQueryDirectoryRequest,
 ) -> PduResult<Vec<SvcMessage>> {
-    match backend.file_path_map.get(&req_inner.device_io_request.file_id) {
-        Some(parent_pos_for_next) => {
-            let mut find_file_name = None;
-            if req_inner.initial_query > 0 {
-                if req_inner.path.ends_with('*') {
-                    let mut parent = backend.file_base.clone();
-                    let query_path = req_inner.path.replace('\\', "/");
-                    let len = query_path.len();
-                    // path ends with *, so its len > 0
-                    #[expect(clippy::arithmetic_side_effects)]
-                    parent.push_str(&query_path[0..len - 1]);
-                    let listed = if backend.at_handle_limit() {
-                        None
-                    } else {
-                        Dir::open(
-                            parent.as_str(),
-                            nix::fcntl::OFlag::O_RDONLY,
-                            nix::sys::stat::Mode::empty(),
-                        )
-                        .ok()
-                    };
-                    if let Some(dirp) = listed {
-                        let mut iter = dirp.into_iter();
-                        while let Some(Ok(first)) = iter.next() {
-                            let file_name = first.file_name();
-                            if CString::new(".").unwrap().as_c_str() == file_name
-                                || CString::new("..").unwrap().as_c_str() == file_name
-                            {
-                                continue;
-                            }
-                            parent.push_str(file_name.to_string_lossy().into_owned().as_str());
-                            find_file_name = Some(parent);
-                            break;
-                        }
-                        backend.file_dir_map.insert(req_inner.device_io_request.file_id, iter);
-                    }
-                } else {
-                    let mut full_path = backend.file_base.clone();
-                    let query_path = req_inner.path.replace('\\', "/");
-                    full_path.push_str(&query_path);
-                    find_file_name = Some(full_path);
-                }
-                make_query_dir_resp(
-                    find_file_name,
-                    req_inner.device_io_request,
-                    req_inner.file_info_class_lvl,
-                    true,
-                )
-            } else {
-                if let Some(dirp_iter) = backend.file_dir_map.get_mut(&req_inner.device_io_request.file_id) {
-                    if let Some(Ok(next)) = dirp_iter.next() {
-                        let file_name = next.file_name();
-                        let mut full_path = parent_pos_for_next.clone();
-                        if !full_path.ends_with('/') {
-                            full_path.push('/');
-                        }
-                        full_path.push_str(file_name.to_string_lossy().into_owned().as_str());
-                        find_file_name = Some(full_path);
-                    }
-                }
-                make_query_dir_resp(
-                    find_file_name,
-                    req_inner.device_io_request,
-                    req_inner.file_info_class_lvl,
-                    false,
-                )
+    let file_id = req_inner.device_io_request.file_id;
+    let initial_query = req_inner.initial_query > 0;
+    let found = if !backend.file_path_map.contains_key(&file_id) {
+        warn!("no file to query directory");
+        Err(NtStatus::NO_SUCH_FILE)
+    } else if initial_query {
+        first_of_listing(backend, file_id, &req_inner.path)
+    } else {
+        Ok(backend.file_dir_map.get_mut(&file_id).and_then(Listing::next_fitting))
+    };
+    let (status, buffer) = match found {
+        Ok(Some((name, meta))) => match listed(&req_inner.file_info_class_lvl, name, &meta) {
+            Some(info) => (NtStatus::SUCCESS, Some(info)),
+            None => {
+                warn!("unsupported file class for query directory");
+                (NtStatus::NOT_SUPPORTED, None)
             }
-        }
-        None => {
-            warn!("no file to query directory");
-            Ok(vec![SvcMessage::from(RdpdrPdu::ClientDriveQueryDirectoryResponse(
-                ClientDriveQueryDirectoryResponse {
-                    device_io_reply: DeviceIoResponse::new(req_inner.device_io_request, NtStatus::NO_SUCH_FILE),
-                    buffer: None,
-                },
-            ))])
-        }
-    }
+        },
+        Ok(None) if initial_query => (NtStatus::NO_SUCH_FILE, None),
+        Ok(None) => (NtStatus::NO_MORE_FILES, None),
+        Err(status) => (status, None),
+    };
+    Ok(vec![SvcMessage::from(RdpdrPdu::ClientDriveQueryDirectoryResponse(
+        ClientDriveQueryDirectoryResponse {
+            device_io_reply: DeviceIoResponse::new(req_inner.device_io_request, status),
+            buffer,
+        },
+    ))])
 }
 
 fn make_create_drive_resp(
@@ -910,6 +1057,91 @@ fn make_create_drive_resp(
     });
     Ok(vec![SvcMessage::from(res)])
 }
+
+/// Asks for writing in a file (or for adding to a folder).
+fn wants_to_write(access: &DesiredAccess) -> bool {
+    access.intersects(
+        DesiredAccess::FILE_WRITE_DATA_OR_FILE_ADD_FILE
+            | DesiredAccess::FILE_APPEND_DATA_OR_FILE_ADD_SUBDIRECTORY
+            | DesiredAccess::GENERIC_WRITE
+            | DesiredAccess::GENERIC_ALL,
+    )
+}
+
+/// Opens a file as the server asked: for writing too only when it said so, so that one this user may only
+/// read still opens to be read.
+fn open_file(path: &str, req: &DeviceCreateRequest) -> std::io::Result<std::fs::File> {
+    let mut making = std::fs::OpenOptions::new();
+    making.read(true).write(true);
+    match req.create_disposition {
+        CreateDisposition::FILE_CREATE => making.create_new(true).open(path),
+        CreateDisposition::FILE_OVERWRITE => making.truncate(true).open(path),
+        // What was in a superseded file goes too: the new one takes its place.
+        CreateDisposition::FILE_OVERWRITE_IF | CreateDisposition::FILE_SUPERSEDE => {
+            making.truncate(true).create(true).open(path)
+        }
+        CreateDisposition::FILE_OPEN | CreateDisposition::FILE_OPEN_IF => {
+            let existing = |write: bool| std::fs::OpenOptions::new().read(true).write(write).open(path);
+            let opened = if wants_to_write(&req.desired_access) {
+                existing(true)
+            } else if req.desired_access.contains(DesiredAccess::MAXIMUM_ALLOWED) {
+                existing(true).or_else(|_| existing(false))
+            } else {
+                existing(false)
+            };
+            match opened {
+                Err(error)
+                    if error.kind() == ErrorKind::NotFound
+                        && req.create_disposition == CreateDisposition::FILE_OPEN_IF =>
+                {
+                    making.create_new(true).open(path)
+                }
+                opened => opened,
+            }
+        }
+        _ => Err(std::io::Error::from(ErrorKind::InvalidInput)),
+    }
+}
+
+/// Opens what the server names, or makes it: a file, or a folder to list and to look at.
+fn open_or_make(path: &str, shared: &str, req: &DeviceCreateRequest) -> Result<std::fs::File, NtStatus> {
+    let disposition = req.create_disposition;
+    let folder_only = req.create_options.contains(CreateOptions::FILE_DIRECTORY_FILE);
+    if req.create_options.contains(CreateOptions::FILE_DELETE_ON_CLOSE) && same_file(path, shared) {
+        return Err(NtStatus::ACCESS_DENIED);
+    }
+    let opened = match std::fs::metadata(path) {
+        Ok(_) if disposition == CreateDisposition::FILE_CREATE => return Err(NtStatus::OBJECT_NAME_COLLISION),
+        Ok(meta) if meta.is_dir() => {
+            let opens = disposition == CreateDisposition::FILE_OPEN || disposition == CreateDisposition::FILE_OPEN_IF;
+            if !opens || req.create_options.contains(CreateOptions::FILE_NON_DIRECTORY_FILE) {
+                return Err(NtStatus::FILE_IS_A_DIRECTORY);
+            }
+            // To read, whatever was asked: what goes into a folder is made by requests of its own.
+            std::fs::File::open(path)
+        }
+        Ok(_) if folder_only => return Err(NtStatus::NOT_A_DIRECTORY),
+        Err(_) if folder_only => {
+            if disposition != CreateDisposition::FILE_CREATE && disposition != CreateDisposition::FILE_OPEN_IF {
+                Err(std::io::Error::from(ErrorKind::NotFound))
+            } else {
+                std::fs::create_dir_all(path).and_then(|()| std::fs::File::open(path))
+            }
+        }
+        _ => open_file(path, req),
+    };
+    opened.map_err(|error| {
+        debug!(?error, "Open file error for path:{}", path);
+        let parent_there = || std::path::Path::new(path).parent().is_some_and(std::path::Path::is_dir);
+        // Programs make the folder first when it is the folder that is missing.
+        if error.kind() == ErrorKind::NotFound && !parent_there() {
+            NtStatus::OBJECT_PATH_NOT_FOUND
+        } else {
+            status_of(&error)
+        }
+    })
+}
+
 // in fact, index only needs to be different, so it is ok
 #[expect(clippy::arithmetic_side_effects)]
 pub(crate) fn create_drive(
@@ -918,123 +1150,26 @@ pub(crate) fn create_drive(
 ) -> PduResult<Vec<SvcMessage>> {
     let file_id = backend.file_id;
     backend.file_id += 1;
-    if backend.at_handle_limit() {
+    let path = format!("{}{}", backend.file_base, req_inner.path.replace('\\', "/"));
+    let opened = if backend.at_handle_limit() {
         warn!("Too many files open for the server");
-        let io_response = DeviceIoResponse::new(req_inner.device_io_request, NtStatus::UNSUCCESSFUL);
-        let res = RdpdrPdu::DeviceCreateResponse(DeviceCreateResponse {
-            device_io_reply: io_response,
-            file_id,
-            information: Information::empty(),
-        });
-        return Ok(vec![SvcMessage::from(res)]);
-    }
-    let mut path = String::from(backend.file_base.as_str());
-    path.push_str(&req_inner.path.replace('\\', "/"));
-    // first process directory
-    match std::fs::metadata(&path) {
-        Ok(meta) => {
-            if meta.is_dir() {
-                if req_inner.create_disposition == CreateDisposition::FILE_CREATE {
-                    warn!("Attempt to create directory, but it exists");
-                    let io_response = DeviceIoResponse::new(req_inner.device_io_request, NtStatus::UNSUCCESSFUL);
-                    let res = RdpdrPdu::DeviceCreateResponse(DeviceCreateResponse {
-                        device_io_reply: io_response,
-                        file_id,
-                        information: Information::empty(),
-                    });
-                    return Ok(vec![SvcMessage::from(res)]);
-                }
-                if req_inner.create_options.bits() & CreateOptions::FILE_NON_DIRECTORY_FILE.bits() != 0 {
-                    warn!("Attempt to create a file, but it is a directory");
-                    let io_response = DeviceIoResponse::new(req_inner.device_io_request, NtStatus::UNSUCCESSFUL);
-                    let res = RdpdrPdu::DeviceCreateResponse(DeviceCreateResponse {
-                        device_io_reply: io_response,
-                        file_id,
-                        information: Information::empty(),
-                    });
-                    return Ok(vec![SvcMessage::from(res)]);
-                }
-                // Return afterwards
-                // This can be unified with the condition for opening the file.
-            } else if req_inner.create_options.bits() & CreateOptions::FILE_DIRECTORY_FILE.bits() != 0 {
-                warn!("Attempt to create a directory, but it is a file");
-                let io_response = DeviceIoResponse::new(req_inner.device_io_request, NtStatus::NOT_A_DIRECTORY);
-                let res = RdpdrPdu::DeviceCreateResponse(DeviceCreateResponse {
-                    device_io_reply: io_response,
-                    file_id,
-                    information: Information::empty(),
-                });
-                return Ok(vec![SvcMessage::from(res)]);
-            }
-        }
-        Err(_) => {
-            if req_inner.create_options.bits() & CreateOptions::FILE_DIRECTORY_FILE.bits() != 0 {
-                if (req_inner.create_disposition == CreateDisposition::FILE_CREATE
-                    || req_inner.create_disposition == CreateDisposition::FILE_OPEN_IF)
-                    && std::fs::create_dir_all(path.as_str()).is_ok()
-                {
-                    let mut fs = std::fs::OpenOptions::new();
-                    match fs.read(true).open(&path) {
-                        Ok(file) => {
-                            debug!("create drive file_id:{},path:{}", file_id, path);
-                            backend.file_map.insert(file_id, file);
-                            backend.file_path_map.insert(file_id, path.clone());
-                            return make_create_drive_resp(
-                                req_inner.device_io_request,
-                                req_inner.create_disposition,
-                                file_id,
-                            );
-                        }
-                        Err(error) => {
-                            warn!(%error, "Open file dir error");
-                            //return by downside
-                        }
-                    }
-                }
-                //create disposition is not correct
-                let io_response = DeviceIoResponse::new(req_inner.device_io_request, NtStatus::UNSUCCESSFUL);
-                let res = RdpdrPdu::DeviceCreateResponse(DeviceCreateResponse {
-                    device_io_reply: io_response,
-                    file_id,
-                    information: Information::empty(),
-                });
-                return Ok(vec![SvcMessage::from(res)]);
-            }
-        }
-    }
-
-    let mut fs = std::fs::OpenOptions::new();
-    if CreateDisposition::FILE_OPEN_IF == req_inner.create_disposition {
-        fs.create(true).write(true).read(true);
-    }
-    if CreateDisposition::FILE_CREATE == req_inner.create_disposition {
-        fs.create_new(true).write(true).read(true);
-    }
-    if CreateDisposition::FILE_SUPERSEDE == req_inner.create_disposition {
-        fs.create(true).write(true).append(true).read(true);
-    }
-    if CreateDisposition::FILE_OPEN == req_inner.create_disposition {
-        fs.read(true);
-    }
-    if CreateDisposition::FILE_OVERWRITE == req_inner.create_disposition {
-        fs.write(true).truncate(true).read(true);
-    }
-    if CreateDisposition::FILE_OVERWRITE_IF == req_inner.create_disposition {
-        fs.write(true).truncate(true).create(true).read(true);
-    }
-
-    match fs.open(&path) {
+        Err(NtStatus::UNSUCCESSFUL)
+    } else {
+        open_or_make(&path, &backend.file_base, &req_inner)
+    };
+    match opened {
         Ok(file) => {
             debug!("create drive file_id:{},path:{}", file_id, path);
             backend.file_map.insert(file_id, file);
-            backend.file_path_map.insert(file_id, path.clone());
+            backend.file_path_map.insert(file_id, path);
+            if req_inner.create_options.contains(CreateOptions::FILE_DELETE_ON_CLOSE) {
+                backend.delete_on_close.insert(file_id);
+            }
             make_create_drive_resp(req_inner.device_io_request, req_inner.create_disposition, file_id)
         }
-        Err(error) => {
-            warn!(?error, "Open file error for path:{}", path);
-            let io_response = DeviceIoResponse::new(req_inner.device_io_request, NtStatus::UNSUCCESSFUL);
+        Err(status) => {
             let res = RdpdrPdu::DeviceCreateResponse(DeviceCreateResponse {
-                device_io_reply: io_response,
+                device_io_reply: DeviceIoResponse::new(req_inner.device_io_request, status),
                 file_id,
                 information: Information::empty(),
             });
@@ -1096,6 +1231,43 @@ mod tests {
             build_error(&factory.with_printer(String::new(), PrintTarget::DefaultPrinter)),
             NixRdpdrBackendFactoryError::InvalidPrinterName
         );
+    }
+
+    #[test]
+    fn names_fit_patterns_as_on_windows() {
+        for (pattern, name) in [
+            ("*", "anything at all"),
+            ("*", ".hidden"),
+            ("a*.txt", "A long name.TXT"),
+            ("*a*b*", "xxaxxbxx"),
+            ("?.md", "a.md"),
+            ("ÄRGER*", "ärger.doc"),
+            // What Windows sends for `*.txt`, `a?c.log`, `name.*` and `*.`.
+            ("<.txt", "a.b.txt"),
+            ("a>c.log", "abc.log"),
+            ("name\"*", "name"),
+            ("name\"*", "name.tar.gz"),
+            ("<", "no dot in it"),
+            // `>` is nothing at a dot or the end: `ab??.txt` finds `ab.txt`.
+            ("ab>>.txt", "ab.txt"),
+            ("ab>>", "ab"),
+        ] {
+            assert!(name_fits(pattern, name), "{pattern:?} {name:?}");
+        }
+        for (pattern, name) in [
+            ("", "a"),
+            ("a", ""),
+            ("*.txt", "a.txt.bak"),
+            ("<.txt", "a.txt.bak"),
+            ("?", "ab"),
+            ("a?", "a"),
+            ("a>c", "ac"),
+            ("name\"*", "names"),
+        ] {
+            assert!(!name_fits(pattern, name), "{pattern:?} {name:?}");
+        }
+        // The longest pattern with the longest name, a hard one: still at once.
+        assert!(!name_fits(&"*a".repeat(127), &"a".repeat(126)));
     }
 
     #[test]

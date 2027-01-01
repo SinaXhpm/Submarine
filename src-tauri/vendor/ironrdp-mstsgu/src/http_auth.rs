@@ -64,8 +64,15 @@ pub struct GatewayHttpAuth {
 
 impl GatewayHttpAuth {
     /// Build SSPI state for the MS-TSGU NTLM extended-authentication exchange.
-    pub(crate) fn new_extended_auth_ntlm(username: &str, password: &str) -> Result<Self, Error> {
-        Self::new_ntlm(username, password, None)
+    ///
+    /// (Submarine) Tied to the TLS connection as the other logins are (`from_challenges`). It is
+    /// the gateway that picks this one, so whoever answers for it could do without the binding.
+    pub(crate) fn new_extended_auth_ntlm(
+        username: &str,
+        password: &str,
+        tls_server_end_point: Option<&[u8]>,
+    ) -> Result<Self, Error> {
+        Ok(Self::new_ntlm(username, password, None)?.bound_to(tls_server_end_point))
     }
 
     /// Process one NTLM token from the MS-TSGU extended-authentication exchange.

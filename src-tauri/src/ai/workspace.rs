@@ -502,6 +502,23 @@ impl Pending {
     }
 }
 
+/// Why a short name is refused.
+const SHORT_NAME: &str = "that is a short name Windows made up for a file or folder (like PROGRA~1): use its real name, as a listing shows it";
+
+/// What is at `path` has another name than `part`: Windows also opens a file
+/// by the short name it made up for it, and the rules for secret files go by
+/// names (`ENV~1` is `.env`). Only a name with a `~` can be one.
+fn other_name(path: &Path, part: &str) -> bool {
+    if !cfg!(windows) || !part.contains('~') {
+        return false;
+    }
+    // Not known counts as another one.
+    std::fs::canonicalize(path)
+        .ok()
+        .and_then(|real| real.file_name().map(|n| n.to_string_lossy().to_lowercase()))
+        .is_none_or(|real| real != part.to_lowercase())
+}
+
 impl Root {
     /// The folder at `folder` (as stored when the user picked it), resolved.
     pub fn open(folder: &str) -> Result<Root, String> {
@@ -530,6 +547,7 @@ impl Root {
             let next = cur.join(part);
             let last = i + 1 == parts.len();
             match kind_at(&next) {
+                Ok(k) if k != Kind::Link && other_name(&next, part) => return Err(SHORT_NAME.into()),
                 Ok(k) => match k {
                     Kind::Link => return Err(LINKED.into()),
                     Kind::Other => return Err("that is neither a file nor a folder".into()),
@@ -1090,6 +1108,30 @@ mod tests {
         assert!(rel_path("console.log", false).is_ok());
         assert!(rel_path("com10", false).is_ok());
         assert!(rel_path("auxiliary/x", false).is_ok());
+    }
+
+    // Windows opens `.env` as `ENV~1` too, where the drive makes such names.
+    #[cfg(windows)]
+    #[test]
+    fn a_short_name_windows_made_up_is_refused() {
+        let dir = temp("short");
+        let root = Root::open(dir.to_str().unwrap()).unwrap();
+        std::fs::write(dir.join(".env"), "SECRET=1").unwrap();
+        std::fs::write(dir.join("notes~1.txt"), "mine").unwrap();
+        assert!(root.locate("notes~1.txt").is_ok(), "a real name with a ~ in it");
+        // Not every drive makes short names, but on each a junction is opened
+        // by another name than its target's.
+        std::fs::create_dir(dir.join("project files")).unwrap();
+        let short = dir.join("PROJEC~9");
+        assert!(make_dir_link(&short, &dir.join("project files")), "no junction could be made here");
+        assert!(other_name(&short, "PROJEC~9"));
+        assert!(other_name(&dir.join("gone~1"), "gone~1"), "one that can't be looked up");
+        assert!(!other_name(&dir.join("notes~1.txt"), "NOTES~1.TXT"));
+        if dir.join("ENV~1").exists() {
+            assert_eq!(root.locate("ENV~1").err().as_deref(), Some(SHORT_NAME));
+        }
+        std::fs::remove_dir(&short).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

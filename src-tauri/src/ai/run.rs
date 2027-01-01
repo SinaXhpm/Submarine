@@ -11,19 +11,23 @@ use super::canon::{self, Role, Target, Turn};
 use super::net::{self, Route, Via};
 use super::provider::{self, Endpoint, Ev, Kind, ModelCaps, ModelInfo, Parser, ProviderError, Reply, Request, Settings, Stop};
 use super::store::{ProviderRow, TurnRow};
-use super::{act, exec, prompt, route, shape, shared, sse, with_store_at, AiEvent};
+use super::{act, chatgpt, exec, prompt, route, shape, shared, sse, with_store_at, AiEvent};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::HashSet;
+use std::future::Future;
 use std::time::Duration;
 use tauri::Manager;
 
 /// Nothing from the provider for this long ends the request. There
 /// is no limit on a whole reply: a long, steady one is fine.
 const IDLE: Duration = Duration::from_secs(120);
-/// How long a provider may take to start its answer. A local model reading a
-/// long chat on a CPU can take minutes before its first byte.
-const FIRST_ANSWER: Duration = Duration::from_secs(600);
+/// How long a provider on the internet may take to start its answer: it says
+/// that one has begun long before the first word of it.
+const FIRST_ANSWER: Duration = Duration::from_secs(180);
+/// The same for a model that may run on a computer of the user's: reading a
+/// long chat on a CPU can take minutes before the first byte.
+const FIRST_ANSWER_LOCAL: Duration = Duration::from_secs(600);
 /// The same for a question that isn't a chat's reply: a test, a model list,
 /// a model's limits.
 const QUICK_ANSWER: Duration = Duration::from_secs(30);
@@ -35,8 +39,8 @@ const MAX_RETRIES: u32 = 2;
 /// can come one at a time: `include`, the summary, the other reasoning
 /// settings, the output limit.
 const MAX_DROPS: u32 = 4;
-/// A provider saved without a model ("Load models" saves first).
-pub const NO_MODEL: &str = "[AI] NO_MODEL: enter a model name for this provider, or pick one after Load models";
+/// A provider saved without a model (its list of models saves it first).
+pub const NO_MODEL: &str = "[AI] NO_MODEL: this provider has no model yet; pick one in its settings, under Settings → AI assistant";
 const MAX_ERROR_BODY: usize = 64 * 1024;
 const MAX_JSON_BODY: usize = 4 * 1024 * 1024;
 
@@ -80,7 +84,12 @@ pub fn session_for_server(db: &crate::DbState, server_uuid: &str) -> Result<Stri
 
 /// How this provider's traffic leaves, for a chat about `chat_server` (or none).
 pub async fn via(app: &tauri::AppHandle, db: &crate::DbState, row: &ProviderRow, chat_server: Option<&str>) -> Result<Via, String> {
-    Ok(match &row.view.route {
+    via_route(app, db, &row.view.route, chat_server).await
+}
+
+/// The same for a route on its own: a sign-in has no provider yet.
+pub async fn via_route(app: &tauri::AppHandle, db: &crate::DbState, route: &Route, chat_server: Option<&str>) -> Result<Via, String> {
+    Ok(match route {
         Route::System => Via::System,
         Route::Direct => Via::Direct,
         Route::Manual { url } => Via::Proxy(url.clone()),
@@ -96,7 +105,19 @@ pub async fn via(app: &tauri::AppHandle, db: &crate::DbState, row: &ProviderRow,
     })
 }
 
-async fn read_capped(mut resp: reqwest::Response, cap: usize) -> Result<Vec<u8>, ProviderError> {
+/// The endpoint for a question that isn't a chat's reply, ready to be asked:
+/// with a ChatGPT plan's token, when that is what it is.
+async fn signed_endpoint(app: &tauri::AppHandle, db: &crate::DbState, row: &ProviderRow) -> Result<Endpoint, String> {
+    let mut ep = endpoint(row);
+    if ep.kind == Kind::ChatGpt {
+        let generation = super::open_generation(db).ok_or("[STATE] DB_NOT_OPEN")?;
+        let auth = chatgpt::Auth::new(&via(app, db, row, None).await?)?;
+        ep.key = Some(chatgpt::access_token(&auth, generation, row.view.id, None).await?);
+    }
+    Ok(ep)
+}
+
+pub(super) async fn read_capped(mut resp: reqwest::Response, cap: usize) -> Result<Vec<u8>, ProviderError> {
     let mut out = Vec::new();
     loop {
         match tokio::time::timeout(IDLE, resp.chunk()).await {
@@ -206,7 +227,7 @@ fn limits_from(kind: Kind, get: impl Fn(&str) -> Option<String>) -> Option<Limit
         }
         // OpenAI's names, which the gateways and local servers that send
         // any use too.
-        Kind::OpenAi | Kind::Compat => {
+        Kind::OpenAi | Kind::ChatGpt | Kind::Compat => {
             l.requests = num("x-ratelimit-remaining-requests");
             l.requests_limit = num("x-ratelimit-limit-requests");
             l.tokens = num("x-ratelimit-remaining-tokens");
@@ -245,6 +266,27 @@ async fn send(client: &reqwest::Client, method: reqwest::Method, url: &str, head
     // shape it knows to its start, which could keep the start of a key.
     let body = provider::hide_keys(&String::from_utf8_lossy(&body), headers);
     Err(provider::parse_error(status.as_u16(), &body, request_id, retry_after).without_key(headers))
+}
+
+fn first_answer(ep: &Endpoint) -> Duration {
+    // An address of the user's own can be anything, a model at home behind
+    // https too.
+    let own = ep.kind == Kind::Compat && (ep.profile.local() || ep.profile == provider::profile::Profile::Custom);
+    if own || net::plain_http(&ep.base) {
+        FIRST_ANSWER_LOCAL
+    } else {
+        FIRST_ANSWER
+    }
+}
+
+/// What the user reads while a request is tried again.
+fn again(e: &ProviderError, wait: Duration) -> String {
+    let s = wait.as_secs();
+    match e.status {
+        Some(code) => format!("The provider is busy ({code}); trying again in {s} s."),
+        None if e.kind == "connection" => format!("Couldn't reach the provider; trying again in {s} s."),
+        None => format!("The provider is busy ({}); trying again in {s} s.", e.kind),
+    }
 }
 
 /// What the user is told when a provider doesn't start its answer in time.
@@ -291,7 +333,7 @@ fn urlencode(s: &str) -> String {
 }
 
 pub async fn list_models(app: &tauri::AppHandle, db: &crate::DbState, row: ProviderRow) -> Result<Vec<ModelInfo>, String> {
-    let ep = endpoint(&row);
+    let ep = signed_endpoint(app, db, &row).await?;
     let client = net::client(&ep.base, &via(app, db, &row, None).await?)?;
     let mut out = Vec::new();
     match ep.kind {
@@ -319,6 +361,16 @@ pub async fn list_models(app: &tauri::AppHandle, db: &crate::DbState, row: Provi
             let page = get_json(&client, &format!("{}/models", ep.base), &provider::openai::models_headers(&ep)?).await?;
             out.extend(page["data"].as_array().into_iter().flatten().filter_map(provider::openai::model_info));
         }
+        Kind::ChatGpt => {
+            let page = get_json(&client, &format!("{}/models", ep.base), &provider::openai::models_headers(&ep)?).await.map_err(|e| chatgpt::told(ep.kind, e))?;
+            out.extend(page["models"].as_array().into_iter().flatten().filter_map(provider::openai::plan_model_info));
+            for m in &out {
+                let caps = ModelCaps { efforts: (!m.efforts.is_empty()).then(|| m.efforts.clone()), max_input: m.context, ..ModelCaps::default() };
+                shared().remember_caps(row.view.id, &m.id, caps);
+            }
+            // In OpenAI's own order: the ones it recommends come first.
+            return Ok(out);
+        }
         Kind::Compat => {
             let page = get_json(&client, &provider::compat::models_url(&ep), &provider::compat::models_headers(&ep)?).await?;
             out.extend(page["data"].as_array().into_iter().flatten().filter_map(provider::compat::model_info));
@@ -333,19 +385,20 @@ pub async fn test_provider(app: &tauri::AppHandle, db: &crate::DbState, row: Pro
     if row.view.model.is_empty() {
         return Err(NO_MODEL.into());
     }
-    let ep = endpoint(&row);
+    let ep = signed_endpoint(app, db, &row).await?;
     let client = net::client(&ep.base, &via(app, db, &row, None).await?)?;
     let settings = Settings { model: row.view.model.clone(), effort: None, max_tokens: Some(1024), show_reasoning: false, fallback: false };
     let caps = if ep.kind == Kind::Anthropic { caps(app, db, &row, &settings.model, None).await.ok() } else { None };
     let http = test_request(&ep, &settings, caps.as_ref(), shared().dropped_for(row.view.id))?;
     // A server on this machine or network may load the model first.
-    let wait = if ep.profile.local() || net::plain_http(&ep.base) { FIRST_ANSWER } else { QUICK_ANSWER };
-    let resp = send_within(wait, &client, reqwest::Method::POST, &http.url, &http.headers, Some(&http.body)).await?;
+    let wait = if ep.profile.local() || net::plain_http(&ep.base) { FIRST_ANSWER_LOCAL } else { QUICK_ANSWER };
+    let resp = send_within(wait, &client, reqwest::Method::POST, &http.url, &http.headers, Some(&http.body)).await.map_err(|e| chatgpt::told(ep.kind, e))?;
     // The sender stays alive to the end: a dropped one reads as Stop.
     let (_keep, never) = tokio::sync::watch::channel(false);
     let mut quiet = |_: AiEvent| {};
-    let reply = stream(resp, ep.kind, never, &mut quiet).await.map_err(|f| match f {
+    let reply = stream(resp, ep.kind, never, std::pin::pin!(std::future::pending()), &mut quiet).await.map_err(|f| match f {
         Fail::Stopped(_) => "[AI] STOPPED".to_string(),
+        Fail::TakenBack(why, _) => why,
         Fail::Provider(e, _) => e.without_key(&http.headers).to_user(),
     })?;
     let model = reply.model.clone().unwrap_or(settings.model);
@@ -362,7 +415,7 @@ pub async fn test_provider(app: &tauri::AppHandle, db: &crate::DbState, row: Pro
 /// OpenAI's encrypted reasoning too: a model that doesn't reason refuses it,
 /// and the test isn't sent again without it.
 fn test_request(ep: &Endpoint, settings: &Settings, caps: Option<&ModelCaps>, mut dropped: HashSet<String>) -> Result<provider::HttpRequest, String> {
-    if ep.kind == Kind::OpenAi {
+    if matches!(ep.kind, Kind::OpenAi | Kind::ChatGpt) {
         dropped.insert(provider::openai::include_key(&settings.model));
     }
     let history = canon::render(&Turn::user_text(prompt::TEST_USER), ep.target());
@@ -373,13 +426,22 @@ fn test_request(ep: &Endpoint, settings: &Settings, caps: Option<&ModelCaps>, mu
 enum Fail {
     /// The user stopped it; the text that had arrived.
     Stopped(String),
+    /// Its provider isn't the one it was asked of any more (`taken_back`):
+    /// why, and the text that had arrived.
+    TakenBack(String, String),
     /// The error, and the text that had arrived before it.
     Provider(ProviderError, String),
 }
 
-/// Reads a streamed reply to its end. `emit` gets the page's events, text and
-/// thinking batched every 40 ms.
-async fn stream(mut resp: reqwest::Response, kind: Kind, mut stop: tokio::sync::watch::Receiver<bool>, emit: &mut impl FnMut(AiEvent)) -> Result<Reply, Fail> {
+/// Reads a streamed reply to its end, or until `taken_back` says why not.
+/// `emit` gets the page's events, text and thinking batched every 40 ms.
+async fn stream(
+    mut resp: reqwest::Response,
+    kind: Kind,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+    mut taken_back: std::pin::Pin<&mut impl Future<Output = String>>,
+    emit: &mut impl FnMut(AiEvent),
+) -> Result<Reply, Fail> {
     let mut framer = sse::Framer::new();
     let mut parser = Parser::new(kind);
     let mut evs = Vec::new();
@@ -411,6 +473,10 @@ async fn stream(mut resp: reqwest::Response, kind: Kind, mut stop: tokio::sync::
                     flush(&mut text, &mut thinking, emit);
                     return Err(Fail::Stopped(partial));
                 }
+            }
+            why = &mut taken_back => {
+                flush(&mut text, &mut thinking, emit);
+                return Err(Fail::TakenBack(why, partial));
             }
             _ = tick.tick() => flush(&mut text, &mut thinking, emit),
             _ = &mut idle => return Err(Fail::Provider(ProviderError::ours("timeout", "the provider sent nothing for 2 minutes"), partial)),
@@ -497,6 +563,24 @@ impl From<String> for Failure {
 /// A message gets this many tool steps; then the chat asks whether to go on.
 const MAX_STEPS: usize = 40;
 
+/// Stop ends a run within moments, and a command that won't end within seconds
+/// (`exec::run`). Whatever else still holds the run up this long after Stop is
+/// left behind, so that Stop always ends the answer.
+const STOP_AT_LATEST: Duration = Duration::from_secs(15);
+
+/// What `work` gives, or `None` when it is still not done `latest` after Stop.
+async fn until_stopped<T>(stop: tokio::sync::watch::Receiver<bool>, latest: Duration, work: impl Future<Output = T>) -> Option<T> {
+    let late = async {
+        super::exec::stopped(&stop).await;
+        tokio::time::sleep(latest).await;
+    };
+    tokio::select! {
+        biased;
+        r = work => Some(r),
+        _ = late => None,
+    }
+}
+
 pub async fn run(input: RunInput) {
     let RunInput { app, run_id, chat_id, generation, user_seq, session_id, sessions, channel, stop } = input;
     let send_ev = |e: AiEvent| {
@@ -504,10 +588,16 @@ pub async fn run(input: RunInput) {
     };
     // The newest user turn: the message, or the results of the last step.
     let mut last_user = user_seq;
-    let outcome = answer(&app, run_id, chat_id, generation, &mut last_user, session_id, sessions, stop, &send_ev).await;
+    let outcome = until_stopped(stop.clone(), STOP_AT_LATEST, answer(&app, run_id, chat_id, generation, &mut last_user, session_id, sessions, stop, &send_ev)).await;
     let (stop, error) = match outcome {
-        Ok(s) => (s, None),
-        Err(f) => {
+        Some(Ok(s)) => (s, None),
+        // Left behind in the middle of a step: its calls are answered as ones
+        // that may have run, so the chat can go on.
+        None => {
+            let _ = with_store_at(generation, move |s| super::stopped_midway(s, chat_id)).await;
+            ("stopped".to_string(), None)
+        }
+        Some(Err(f)) => {
             // Every failure marks the message as unanswered, a failure before
             // the request (a route that isn't available, say) as much as one
             // in the middle of the reply, so the chat offers to try again.
@@ -519,15 +609,15 @@ pub async fn run(input: RunInput) {
     if let Ok(mut w) = shared().waiters.lock() {
         w.retain(|(r, _), _| *r != run_id);
     }
-    if let Ok(mut runs) = shared().runs.lock() {
-        runs.remove(&run_id);
-    }
+    shared().run_over(run_id);
     send_ev(AiEvent::RunFinished { stop, error });
 }
 
 /// What one request needs, the same for every step of a run.
 struct Ask<'a> {
     client: &'a reqwest::Client,
+    /// For a ChatGPT plan: where each request's token comes from.
+    auth: Option<&'a chatgpt::Auth>,
     ep: &'a Endpoint,
     row: &'a ProviderRow,
     system: &'a str,
@@ -551,9 +641,16 @@ fn provider_changed(was: &ProviderRow, now: Option<&ProviderRow>) -> Option<&'st
     match now {
         None => Some("the chat's provider was deleted"),
         Some(p) if p.view.consent_at.is_none() => Some("consent for the chat's provider was withdrawn"),
+        Some(p) if p.client.is_none() && was.client.is_some() => Some("the ChatGPT sign-in ended"),
+        Some(p) if p.client != was.client => Some("the provider's account changed"),
         Some(p) if endpoint(p) != endpoint(was) || p.view.route != was.view.route => Some("the provider's settings changed"),
         Some(_) => None,
     }
+}
+
+#[cfg(test)]
+pub(super) fn provider_changed_for_tests(was: &ProviderRow, now: Option<&ProviderRow>) -> Option<&'static str> {
+    provider_changed(was, now)
 }
 
 /// Read again before every request of a run, so nothing more goes out on a
@@ -572,47 +669,86 @@ async fn still_current(generation: u64, row: &ProviderRow) -> Result<(), String>
     }
 }
 
+/// Ends when `still_current` no longer holds, with why. It looks after each
+/// edit of a provider, so a reply under way doesn't go on over a route, a key
+/// or a consent the user took back.
+async fn taken_back(mut edits: tokio::sync::watch::Receiver<u64>, generation: u64, row: &ProviderRow) -> String {
+    loop {
+        if edits.changed().await.is_err() {
+            // The sender is there as long as the app.
+            std::future::pending::<()>().await;
+        }
+        match still_current(generation, row).await {
+            Err(why) if why.starts_with("[AI] PROVIDER_CHANGED") => return why,
+            // A profile that closed stops its runs itself.
+            _ => {}
+        }
+    }
+}
+
 /// One request and its streamed reply, with its retries: before the
 /// first byte only, a busy provider is asked again, and a 400 that names a
 /// field the request can do without is sent again without it.
 async fn request(a: &Ask<'_>, history: &mut Vec<Value>, stripped: &mut bool, stop: &tokio::sync::watch::Receiver<bool>, send_ev: &(dyn Fn(AiEvent) + Send + Sync)) -> Result<Got, Failure> {
     let mut retries = 0;
     let mut drops = 0;
+    // A ChatGPT plan's token that OpenAI refused: it is renewed once.
+    let mut refused: Option<zeroize::Zeroizing<String>> = None;
     loop {
         if *stop.borrow() {
             return Ok(Got::Stopped(String::new()));
         }
+        // Listening before looking: an edit in between is seen either way.
+        let taken_back = taken_back(shared().provider_edits(), a.generation, a.row);
+        tokio::pin!(taken_back);
         still_current(a.generation, a.row).await?;
+        let mut st = stop.clone();
+        // Its token lasts an hour, and a run can take longer: each request
+        // asks for the one of now.
+        let signed = match a.auth {
+            None => None,
+            Some(auth) => tokio::select! {
+                key = chatgpt::access_token(auth, a.generation, a.row.view.id, refused.as_ref()) => Some(Endpoint { key: Some(key?), ..a.ep.clone() }),
+                _ = st.changed() => return Ok(Got::Stopped(String::new())),
+            },
+        };
+        let ep = signed.as_ref().unwrap_or(a.ep);
         let dropped = shared().dropped_for(a.row.view.id);
         let req = Request { system: a.system, tools: a.tools, history: history.clone(), settings: a.settings, caps: a.caps, dropped: &dropped };
-        let http = provider::build(a.ep, &req)?;
+        let http = provider::build(ep, &req)?;
         // Stop works while the provider hasn't answered yet, and a provider
         // that never does gives up in the end.
-        let mut st = stop.clone();
         let sent = tokio::select! {
-            r = tokio::time::timeout(FIRST_ANSWER, send(a.client, reqwest::Method::POST, &http.url, &http.headers, Some(&http.body))) => r,
+            r = tokio::time::timeout(first_answer(ep), send(a.client, reqwest::Method::POST, &http.url, &http.headers, Some(&http.body))) => r,
             _ = st.changed() => return Ok(Got::Stopped(String::new())),
+            why = &mut taken_back => return Err(why.into()),
         };
         let Ok(sent) = sent else {
-            return Err(no_answer(FIRST_ANSWER).into());
+            return Err(no_answer(first_answer(ep)).into());
         };
         let failure = match sent {
             Ok(resp) => {
+                send_ev(AiEvent::Answering);
                 // What the provider's headers say is left of its limits, for
                 // this request: the page shows the newest.
                 if let Some(l) = limits(&resp, a.ep.kind) {
                     send_ev(AiEvent::Limits { limits: l });
                 }
                 let mut emit = |e: AiEvent| send_ev(e);
-                return match stream(resp, a.ep.kind, stop.clone(), &mut emit).await {
+                return match stream(resp, a.ep.kind, stop.clone(), taken_back, &mut emit).await {
                     Ok(r) => Ok(Got::Reply(r)),
                     Err(Fail::Stopped(partial)) => Ok(Got::Stopped(partial)),
+                    Err(Fail::TakenBack(error, partial)) => Err(Failure { error, partial }),
                     // Part of the reply arrived: never retried.
                     Err(Fail::Provider(e, partial)) => Err(Failure { error: e.without_key(&http.headers).to_user(), partial }),
                 };
             }
             Err(e) => e,
         };
+        if failure.status == Some(401) && signed.is_some() && refused.is_none() {
+            refused = ep.key.clone();
+            continue;
+        }
         if let Some(field) = failure.droppable_field(provider::droppable(a.ep.kind)) {
             let field = provider::drop_key(field, &a.settings.model);
             if drops < MAX_DROPS && !dropped.contains(&field) {
@@ -632,7 +768,7 @@ async fn request(a: &Ask<'_>, history: &mut Vec<Value>, stripped: &mut bool, sto
         if failure.retryable() && retries < MAX_RETRIES {
             retries += 1;
             let wait = failure.retry_after.unwrap_or(Duration::from_secs(if retries == 1 { 2 } else { 6 }));
-            send_ev(AiEvent::Notice { kind: "retry".into(), text: format!("The provider is busy ({}); trying again in {} s.", failure.status.map(|s| s.to_string()).unwrap_or_else(|| failure.kind.clone()), wait.as_secs()) });
+            send_ev(AiEvent::Notice { kind: "retry".into(), text: again(&failure, wait) });
             let mut st = stop.clone();
             tokio::select! {
                 _ = tokio::time::sleep(wait) => {}
@@ -640,8 +776,21 @@ async fn request(a: &Ask<'_>, history: &mut Vec<Value>, stripped: &mut bool, sto
             }
             continue;
         }
-        return Err(failure.to_user().into());
+        return Err(chatgpt::told(a.ep.kind, failure.to_user()).into());
     }
+}
+
+/// One request to a provider as a run makes it, for the test of what ends one
+/// (mod.rs): how it failed, and the text that had arrived.
+#[cfg(test)]
+pub(super) async fn ask_once(generation: u64, row: &ProviderRow, send_ev: &(dyn Fn(AiEvent) + Send + Sync)) -> Option<(String, String)> {
+    let ep = endpoint(row);
+    let client = net::client(&ep.base, &Via::Direct).unwrap();
+    let settings = Settings { model: "m".into(), effort: None, max_tokens: None, show_reasoning: false, fallback: false };
+    let ask = Ask { client: &client, auth: None, ep: &ep, row, system: "s", tools: None, settings: &settings, caps: None, chat_id: 1, generation };
+    let mut history = canon::render(&Turn::user_text("hi"), ep.target());
+    let (_keep, never) = tokio::sync::watch::channel(false);
+    request(&ask, &mut history, &mut false, &never, send_ev).await.err().map(|f| (f.error, f.partial))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -701,7 +850,7 @@ async fn answer(
     if strip && target == Target::Anthropic {
         strip_thinking(&mut history);
     }
-    send_ev(AiEvent::RunStarted { run_id, chat_id, model: settings.model.clone() });
+    send_ev(AiEvent::RunStarted { run_id, chat_id, model: settings.model.clone(), user_seq: *last_user });
     // The server side, for a chat with tools: they act only through the
     // session given, and are refused when there is none. A chat with several
     // servers has one per server it has now, each through its own session.
@@ -745,7 +894,9 @@ async fn answer(
 
     let db = app.state::<crate::DbState>();
     let ep = endpoint(&row);
-    let client = net::client(&ep.base, &via(app, &db, &row, route_server.as_deref()).await?)?;
+    let via = via(app, &db, &row, route_server.as_deref()).await?;
+    let client = net::client(&ep.base, &via)?;
+    let auth = if ep.kind == Kind::ChatGpt { Some(chatgpt::Auth::new(&via)?) } else { None };
     let caps = if ep.kind == Kind::Anthropic {
         // Stop works while the model's limits are asked for, too.
         let mut st = stop.clone();
@@ -756,6 +907,9 @@ async fn answer(
                 return Ok("stopped".into());
             }
         }
+    } else if ep.kind == Kind::ChatGpt {
+        // Known once its models were listed; not asked for here.
+        shared().caps_for(row.view.id, &settings.model)
     } else {
         None
     };
@@ -770,10 +924,10 @@ async fn answer(
         }
     }
 
-    let ask = Ask { client: &client, ep: &ep, row: &row, system: &system, tools: (!tools.is_null() && !no_members).then_some(&tools), settings: &settings, caps: caps.as_ref(), chat_id, generation };
+    let ask = Ask { client: &client, auth: auth.as_ref(), ep: &ep, row: &row, system: &system, tools: (!tools.is_null() && !no_members).then_some(&tools), settings: &settings, caps: caps.as_ref(), chat_id, generation };
     let key = target.key();
     let mut stripped = strip;
-    for _ in 0..MAX_STEPS {
+    for n in 1..=MAX_STEPS {
         let reply = match request(&ask, &mut history, &mut stripped, &stop, send_ev).await? {
             Got::Reply(r) => r,
             Got::Stopped(partial) => {
@@ -880,9 +1034,12 @@ async fn answer(
         };
         debug_assert_eq!(reply.turn.role, Role::Assistant);
         let (turn, wire, model, k, ui2) = (reply.turn.clone(), reply.wire.clone(), reply.model.clone(), key.clone(), ui.clone());
+        let asked = (row.view.id, settings.model.clone());
         let assistant_seq = with_store_at(generation, move |s| {
             let seq = s.append_turn(chat_id, &turn, Some((&k, &Value::Array(wire))), model.as_deref(), &ui2)?;
-            if let Some(c) = &context {
+            // Not once the chat is set to another model: this measured the old one.
+            let now = s.chat(chat_id)?.settings;
+            if let Some(c) = context.as_ref().filter(|_| now.provider_id == Some(asked.0) && now.settings.model == asked.1) {
                 s.set_meta(&format!("context:{chat_id}"), c)?;
             }
             if let Some((tag, text)) = &cut_note {
@@ -913,7 +1070,11 @@ async fn answer(
         let mut turn = canon::Turn { role: Role::User, blocks: act::results(&records) };
         let records: Vec<Value> = records.into_iter().map(|r| serde_json::to_value(act::trimmed(r)).unwrap_or(Value::Null)).collect();
         let (uuid, sid, k, multi, ss) = (server_uuid.clone(), session_id.clone(), key.clone(), members.is_some(), sessions.clone());
-        let (seq, entries) = with_store_at(generation, move |s| {
+        // Only when another request follows: a message taken on now and never
+        // sent would get no answer.
+        let goes_on = stop_name == "end" && n < MAX_STEPS;
+        let stopping = stop.clone();
+        let (seq, entries, said) = with_store_at(generation, move |s| {
             ui["calls"] = Value::Array(records);
             s.set_turn_ui(chat_id, assistant_seq, &ui)?;
             // After the results: providers want those first in the turn.
@@ -929,14 +1090,27 @@ async fn answer(
             if let Some(note) = super::workspace_note_due(s, chat_id)? {
                 turn.blocks.push(canon::Block::Text { text: note });
             }
+            // What the user wrote meanwhile goes last, after the results and
+            // any note, each message a piece of text of its own.
+            let said = if goes_on && !*stopping.borrow() { shared().take_queued(run_id) } else { Vec::new() };
+            let ui = with_said(&mut turn, &said);
+            for m in said.iter().filter(|m| m.hidden > 0) {
+                s.add_note(chat_id, "hidden", &super::hidden_note(m.hidden))?;
+            }
             let entries = canon::render(&turn, target);
-            let seq = s.append_turn(chat_id, &turn, None, None, &json!({"results": true}))?;
+            let seq = s.append_turn(chat_id, &turn, None, None, &ui)?;
             s.set_render(chat_id, seq, &k, &Value::Array(entries.clone()))?;
             s.save()?;
-            Ok((seq, entries))
+            Ok((seq, entries, said))
         })
         .await?;
         history.extend(entries);
+        for m in said {
+            if m.hidden > 0 {
+                send_ev(AiEvent::Notice { kind: "hidden".into(), text: super::hidden_note(m.hidden) });
+            }
+            send_ev(AiEvent::UserMessage { id: m.id, text: m.text });
+        }
         *last_user = seq;
         // Cut off by the output limit, or by a full context: the calls of such
         // a turn were not run, and asking again would end the same way.
@@ -958,6 +1132,18 @@ async fn answer(
     Ok("end".into())
 }
 
+/// Adds what the user wrote during a step to the turn with its results, and
+/// gives the turn's copy for the page: results aren't shown as a message,
+/// the user's words are (`said`).
+fn with_said(turn: &mut Turn, said: &[super::Said]) -> Value {
+    let mut ui = json!({"results": true});
+    if !said.is_empty() {
+        ui["said"] = said.iter().map(|m| Value::String(m.text.clone())).collect();
+        turn.blocks.extend(said.iter().map(|m| canon::Block::Text { text: m.text.clone() }));
+    }
+    ui
+}
+
 /// Whether a reply says or does anything: some text, or a tool call.
 /// Reasoning alone isn't an answer.
 fn has_answer(turn: &Turn) -> bool {
@@ -973,7 +1159,7 @@ fn has_answer(turn: &Turn) -> bool {
 fn context_used(kind: Kind, u: &provider::Usage) -> u64 {
     match kind {
         Kind::Anthropic => u.input + u.cache_read + u.cache_write,
-        Kind::OpenAi | Kind::Compat => u.input,
+        Kind::OpenAi | Kind::ChatGpt | Kind::Compat => u.input,
     }
 }
 
@@ -984,21 +1170,22 @@ Continue in a new chat, which starts from a summary of this one, or pick a model
 
 /// How many tokens the model may write in one reply, as the request says it:
 /// what the chat asks for, capped by what the model takes. Anthropic sends a
-/// default when the chat asks for nothing; the others leave it to the provider.
+/// default when the chat asks for nothing; the others leave it to the provider,
+/// and a ChatGPT plan takes no limit at all.
 fn out_limit(kind: Kind, settings: &provider::Settings, caps: Option<&ModelCaps>) -> String {
-    if kind != Kind::Anthropic && settings.max_tokens.is_none() {
+    if kind == Kind::ChatGpt || (kind != Kind::Anthropic && settings.max_tokens.is_none()) {
         return "the provider's default".to_string();
     }
     format!("{} tokens", provider::anthropic::output_limit(settings, caps))
 }
 
 /// The model's input limit, when it is known: Anthropic says it in its models
-/// list; otherwise the provider's context size set by hand, or a local
+/// list, and so may a ChatGPT plan; otherwise the provider's context size set by hand, or a local
 /// server's default, which is how much it really gives a model. For other
 /// servers a default would be a guess, and the chat would warn on a guess.
 fn context_limit(ep: &Endpoint, row: &ProviderRow, caps: Option<&ModelCaps>) -> Option<u64> {
     match ep.kind {
-        Kind::Anthropic => caps.and_then(|c| c.max_input),
+        Kind::Anthropic | Kind::ChatGpt => caps.and_then(|c| c.max_input),
         _ => known_context(ep, row).map(u64::from),
     }
 }
@@ -1114,7 +1301,9 @@ pub async fn summarize(app: &tauri::AppHandle, chat_id: i64, generation: u64, st
     }
     let db = app.state::<crate::DbState>();
     let ep = endpoint(&row);
-    let client = net::client(&ep.base, &via(app, &db, &row, server_uuid.as_deref()).await?)?;
+    let via = via(app, &db, &row, server_uuid.as_deref()).await?;
+    let client = net::client(&ep.base, &via)?;
+    let auth = if ep.kind == Kind::ChatGpt { Some(chatgpt::Auth::new(&via)?) } else { None };
     let caps = if ep.kind == Kind::Anthropic {
         let mut st = stop.clone();
         tokio::select! {
@@ -1124,7 +1313,7 @@ pub async fn summarize(app: &tauri::AppHandle, chat_id: i64, generation: u64, st
     } else {
         None
     };
-    let ask = Ask { client: &client, ep: &ep, row: &row, system: SUMMARY_SYSTEM, tools: None, settings: &settings, caps: caps.as_ref(), chat_id, generation };
+    let ask = Ask { client: &client, auth: auth.as_ref(), ep: &ep, row: &row, system: SUMMARY_SYSTEM, tools: None, settings: &settings, caps: caps.as_ref(), chat_id, generation };
     // The chat's text can't close its own frame: the frame carries a number made for this request.
     let mark = prompt::new_tag();
     let body = format!("Here is the earlier chat, oldest first, between the two marker lines. Write its summary.\n\n<chat {mark}>\n{text}\n</chat {mark}>");
@@ -1168,6 +1357,23 @@ async fn finish_failed(generation: u64, chat_id: i64, user_seq: i64, failure: Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whatever a run hangs on, Stop ends it; work that ends in time is never cut.
+    #[tokio::test]
+    async fn stop_leaves_work_behind_that_never_ends() {
+        let (tx, stop) = tokio::sync::watch::channel(false);
+        let short = Duration::from_millis(200);
+        let work = async {
+            tokio::time::sleep(short * 2).await;
+            1
+        };
+        assert_eq!(until_stopped(stop.clone(), short, work).await, Some(1), "not stopped: it takes as long as it takes");
+        tx.send(true).unwrap();
+        assert_eq!(until_stopped(stop.clone(), Duration::from_secs(30), async { 2 }).await, Some(2));
+        let began = std::time::Instant::now();
+        assert_eq!(until_stopped(stop, short, std::future::pending::<u8>()).await, None);
+        assert!(began.elapsed() >= short && began.elapsed() < Duration::from_secs(10));
+    }
 
     #[test]
     fn the_providers_rate_limits_come_from_its_headers() {
@@ -1219,6 +1425,42 @@ mod tests {
         assert!(!has_answer(&turn(vec![canon::Block::Reasoning { text: "hmm".into() }])));
         assert!(has_answer(&turn(vec![canon::Block::Text { text: "Done.".into() }])));
         assert!(has_answer(&turn(vec![canon::Block::ToolCall { id: "a".into(), name: "read_file".into(), input: json!({}) }])));
+    }
+
+    #[test]
+    fn what_the_user_wrote_during_a_step_goes_after_its_results() {
+        let step = || Turn {
+            role: Role::User,
+            blocks: vec![
+                canon::Block::ToolResult { id: "a".into(), text: "ok".into(), is_error: false },
+                canon::Block::Text { text: "[Submarine 1a2b: a note]".into() },
+            ],
+        };
+        let said = |id: u64, text: &str| super::super::Said { id, text: text.into(), hidden: 0 };
+
+        // Nothing written: the turn, and what the page gets of it, as ever.
+        let mut turn = step();
+        assert_eq!(with_said(&mut turn, &[]), json!({"results": true}));
+        assert_eq!(turn, step());
+
+        assert_eq!(with_said(&mut turn, &[said(1, "not that file"), said(2, "use /srv")]), json!({"results": true, "said": ["not that file", "use /srv"]}));
+        // Anthropic: one message, its result first, each text on its own.
+        let a = canon::render(&turn, Target::Anthropic);
+        assert_eq!(a.len(), 1);
+        let parts: Vec<_> = a[0]["content"].as_array().unwrap().iter().map(|b| b["text"].as_str().unwrap_or("result")).collect();
+        assert_eq!(parts, ["result", "[Submarine 1a2b: a note]", "not that file", "use /srv"]);
+        // OpenAI: the result's own item, then one message from the user.
+        let o = canon::render(&turn, Target::OpenAi);
+        assert_eq!((o.len(), &o[0]["type"], &o[1]["role"]), (2, &json!("function_call_output"), &json!("user")));
+        assert_eq!(o[1]["content"].as_array().unwrap().len(), 3);
+        // Chat Completions: never two user messages in a row, which some
+        // models' templates refuse.
+        let c = canon::render(&turn, Target::Compat(provider::profile::Profile::Custom));
+        assert_eq!(c.iter().map(|m| m["role"].as_str().unwrap()).collect::<Vec<_>>(), ["tool", "user"]);
+        assert_eq!(c[1]["content"], "[Submarine 1a2b: a note]\n\nnot that file\n\nuse /srv");
+        // A summary of the chat knows them as the user's words, and the note as none.
+        let rows = [TurnRow { seq: 1, turn, renders: serde_json::Map::new() }];
+        assert_eq!(transcript(&rows, Some("1a2b")), "Result: | ok\n\nUser: not that file\n\nUser: use /srv\n\n");
     }
 
     #[test]
@@ -1326,7 +1568,30 @@ mod tests {
     #[test]
     fn timeouts_say_how_long() {
         assert_eq!(no_answer(QUICK_ANSWER), "[AI] TIMEOUT: the provider didn't answer in 30 seconds");
-        assert_eq!(no_answer(FIRST_ANSWER), "[AI] TIMEOUT: the provider didn't answer in 10 minutes");
+        assert_eq!(no_answer(FIRST_ANSWER), "[AI] TIMEOUT: the provider didn't answer in 3 minutes");
+        assert_eq!(no_answer(FIRST_ANSWER_LOCAL), "[AI] TIMEOUT: the provider didn't answer in 10 minutes");
+    }
+
+    /// Only a model that may run at the user's own place gets ten minutes.
+    #[test]
+    fn a_provider_on_the_internet_is_given_up_on_sooner() {
+        let ep = |kind, profile, base: &str| Endpoint { kind, profile, base: base.into(), key: None, allow_data_collection: false };
+        for (kind, profile) in [(Kind::Anthropic, provider::profile::Profile::Custom), (Kind::ChatGpt, provider::profile::Profile::Custom), (Kind::Compat, provider::profile::Profile::OpenRouter), (Kind::Compat, provider::profile::Profile::Gemini)] {
+            assert_eq!(first_answer(&ep(kind, profile, "https://api.example")), FIRST_ANSWER);
+        }
+        for (profile, base) in [(provider::profile::Profile::Ollama, "https://gpu.example"), (provider::profile::Profile::Custom, "https://gpu.example"), (provider::profile::Profile::OpenRouter, "http://127.0.0.1:1234")] {
+            assert_eq!(first_answer(&ep(Kind::Compat, profile, base)), FIRST_ANSWER_LOCAL);
+        }
+    }
+
+    /// A provider that can't be reached isn't called busy.
+    #[test]
+    fn trying_again_says_why() {
+        let wait = Duration::from_secs(2);
+        assert_eq!(again(&ProviderError::ours("connection", "x"), wait), "Couldn't reach the provider; trying again in 2 s.");
+        assert_eq!(again(&ProviderError::ours("overloaded_error", "x"), wait), "The provider is busy (overloaded_error); trying again in 2 s.");
+        let busy = ProviderError { status: Some(529), ..ProviderError::ours("overloaded_error", "x") };
+        assert_eq!(again(&busy, wait), "The provider is busy (529); trying again in 2 s.");
     }
 
     #[tokio::test]
@@ -1376,16 +1641,63 @@ mod tests {
         tokio::time::pause();
         let (_keep, never) = tokio::sync::watch::channel(false);
         let started = tokio::time::Instant::now();
-        let out = tokio::time::timeout(Duration::from_secs(600), stream(resp, Kind::Anthropic, never, &mut |_: AiEvent| {})).await;
+        let out = tokio::time::timeout(Duration::from_secs(600), stream(resp, Kind::Anthropic, never, std::pin::pin!(std::future::pending()), &mut |_: AiEvent| {})).await;
         match out {
             Ok(Err(Fail::Provider(e, _))) => assert!(e.to_user().contains("sent nothing for 2 minutes"), "{}", e.to_user()),
-            Ok(Err(Fail::Stopped(_))) => panic!("stopped"),
+            Ok(Err(Fail::Stopped(_) | Fail::TakenBack(..))) => panic!("stopped"),
             Ok(Ok(_)) => panic!("the reply ended"),
             Err(_) => panic!("still waiting after 10 minutes"),
         }
         assert!(started.elapsed() >= IDLE && started.elapsed() < IDLE + Duration::from_secs(1));
         let _ = done.send(());
         server.abort();
+    }
+
+    // What had arrived stays, and the connection over the old route closes.
+    #[tokio::test]
+    async fn a_reply_ends_when_its_provider_is_taken_back() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut got: Vec<u8> = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = conn.read(&mut buf).await.unwrap();
+                got.extend_from_slice(&buf[..n]);
+            }
+            let piece = concat!(
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"model\":\"claude\",\"content\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n",
+                "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"The disk\"}}\n\n",
+            );
+            let head = format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n{:x}\r\n{piece}\r\n", piece.len());
+            conn.write_all(head.as_bytes()).await.unwrap();
+            // The reply isn't over: only the other side can end this.
+            matches!(conn.read(&mut buf).await, Ok(0) | Err(_))
+        });
+        let client = net::client(&base, &Via::Direct).unwrap();
+        let resp = client.get(format!("{base}/messages")).send().await.unwrap();
+        let (_keep, never) = tokio::sync::watch::channel(false);
+        let (shown, read) = tokio::sync::oneshot::channel::<()>();
+        let mut shown = Some(shown);
+        // The provider is edited once the page has the text.
+        let edited = async {
+            let _ = read.await;
+            "[AI] PROVIDER_CHANGED: x".to_string()
+        };
+        let mut emit = |e: AiEvent| {
+            if let (AiEvent::TextDelta { .. }, Some(s)) = (e, shown.take()) {
+                let _ = s.send(());
+            }
+        };
+        let out = tokio::time::timeout(Duration::from_secs(10), stream(resp, Kind::Anthropic, never, std::pin::pin!(edited), &mut emit)).await.expect("the reply goes on");
+        match out {
+            Err(Fail::TakenBack(why, partial)) => assert_eq!((why.as_str(), partial.as_str()), ("[AI] PROVIDER_CHANGED: x", "The disk")),
+            _ => panic!("ended another way"),
+        }
+        assert!(tokio::time::timeout(Duration::from_secs(5), server).await.expect("the connection stayed open").unwrap());
     }
 
     #[tokio::test]

@@ -12,6 +12,7 @@
 
 use super::act::Undo;
 use super::canon::{Role, Turn};
+use super::chatgpt;
 use super::exec::Facts;
 use super::files::Stamp;
 use super::gate::Level;
@@ -32,6 +33,10 @@ const NONCE_LEN: usize = 12;
 pub const MAX_IMAGE: usize = 64 * 1024 * 1024;
 /// Past this the page is told, once per unlock, that the store is filling up.
 const NEAR_FULL: usize = 48 * 1024 * 1024;
+/// The whole store is saved several times in one turn of the assistant, and
+/// compressing it is nearly all of that work. The vault's level takes about
+/// twice as long for a file that is hardly smaller.
+const COMPRESS_LEVEL: i32 = 1;
 
 /// The `meta` keys kept per chat, each followed by the chat's id.
 const CHAT_META: [&str; 8] = ["level_told:", "strip_thinking:", "context:", "draft:", "note_tag:", "servers_told:", "workspace:", "workspace_told:"];
@@ -61,7 +66,8 @@ pub fn derive_key(master: &[u8; 32], salt: &[u8]) -> Zeroizing<[u8; 32]> {
 }
 
 fn seal(image: &[u8], key: &[u8; 32]) -> Result<Vec<u8>, String> {
-    let compressed = Zeroizing::new(crate::vault_compress(image)?);
+    let compressed = zstd::stream::encode_all(image, COMPRESS_LEVEL).map_err(|e| format!("[AI] COMPRESS_FAILED: {e}"))?;
+    let compressed = Zeroizing::new(compressed);
     let (ct, nonce) = crate::encrypt_with_key(&compressed, key)?;
     let mut out = Vec::with_capacity(5 + NONCE_LEN + ct.len());
     out.extend_from_slice(MAGIC);
@@ -140,6 +146,9 @@ CREATE TABLE IF NOT EXISTS chat_servers (chat_id INTEGER NOT NULL REFERENCES cha
   server_uuid TEXT NOT NULL, handle TEXT NOT NULL, label TEXT NOT NULL, facts TEXT,
   ftp INTEGER NOT NULL DEFAULT 0, pos INTEGER NOT NULL, removed INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (chat_id, server_uuid));
+CREATE TABLE IF NOT EXISTS chatgpt_accounts (provider_id INTEGER PRIMARY KEY REFERENCES providers(id) ON DELETE CASCADE,
+  client_id TEXT NOT NULL, subject TEXT NOT NULL, email TEXT, scopes TEXT NOT NULL, id_token TEXT, access_token TEXT,
+  refresh_token TEXT, expires_at INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL);
 INSERT OR IGNORE INTO meta(key, value) VALUES ('schema', '1');
 "#;
 
@@ -176,6 +185,8 @@ pub struct Store {
     notice: Option<String>,
     /// The page was told this store is filling up.
     told_full: bool,
+    /// The last save didn't work.
+    save_failed: bool,
 }
 
 impl Store {
@@ -229,19 +240,37 @@ impl Store {
         if (pruned > 0 || !scrubbed) && conn.execute_batch("VACUUM;").is_ok() && !scrubbed {
             let _ = conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('free_pages_scrubbed', '1')", []);
         }
-        Ok((Store { conn, key, vault: vault.to_path_buf(), path, tmp: tmp_for(vault), generation, notice: None, told_full: false }, notice))
+        Ok((Store { conn, key, vault: vault.to_path_buf(), path, tmp: tmp_for(vault), generation, notice: None, told_full: false, save_failed: false }, notice))
     }
 
     #[cfg(test)]
     pub fn for_tests() -> Store {
+        Store::for_tests_at(1)
+    }
+
+    #[cfg(test)]
+    pub fn for_tests_at(generation: u64) -> Store {
         let dir = std::env::temp_dir().join(format!("submarine-ai-test-{}-{}", std::process::id(), rand_suffix()));
         fs::create_dir_all(&dir).unwrap();
-        Store::open(&dir.join("p.submarine"), &[7u8; 32], &[1u8; 16], 1).unwrap().0
+        Store::open(&dir.join("p.submarine"), &[7u8; 32], &[1u8; 16], generation).unwrap().0
     }
 
     /// Writes the store to its file: sealed, then tmp, fsync, rename.
     pub fn save(&mut self) -> Result<(), String> {
-        self.save_capped(MAX_IMAGE, NEAR_FULL)
+        let saved = self.save_capped(MAX_IMAGE, NEAR_FULL);
+        self.save_failed = saved.is_err();
+        saved
+    }
+
+    /// Whether what is logged now will reach the file, for a caller that does
+    /// nothing it can't write down: after a save that failed (the store is
+    /// full, or the disk), the next one is tried here.
+    pub fn can_save(&mut self) -> Result<(), String> {
+        if self.save_failed {
+            self.save()
+        } else {
+            Ok(())
+        }
     }
 
     /// `save`, with the cap and the size the page is told about as arguments.
@@ -312,13 +341,19 @@ impl Store {
         if name.is_empty() || name.chars().count() > 80 {
             return Err("[AI] BAD_PROVIDER: give the provider a name (up to 80 characters)".into());
         }
-        // The model may wait: "Load models" saves the provider first, to ask it
+        // The model may wait: its list of models saves the provider first, to ask it
         // which models it has. A chat needs one.
         let model = input.model.trim();
         if model.len() > 200 || model.chars().any(char::is_control) {
             return Err("[AI] BAD_PROVIDER: that model name isn't valid".into());
         }
-        let base = net::normalize_base(&input.base_url)?;
+        // A ChatGPT plan has one address, and no key: its account comes from
+        // the sign-in, which adds the provider too (`add_chatgpt`).
+        let plan = input.kind == Kind::ChatGpt;
+        if plan && (input.id.is_none() || matches!(input.key, KeyChange::Set { .. })) {
+            return Err("[AI] BAD_PROVIDER: this provider is added by signing in with ChatGPT".into());
+        }
+        let base = if plan { chatgpt::API.to_string() } else { net::normalize_base(&input.base_url)? };
         let stored = match input.id {
             Some(id) => self
                 .conn
@@ -330,10 +365,7 @@ impl Store {
         };
         let route = net::normalize_route(&route_from_page(&input.route, stored.as_ref())?)?;
         net::check_route(&base, &route)?;
-        let profile = match input.kind {
-            Kind::Compat => input.profile.unwrap_or(Profile::Custom),
-            _ => Profile::Custom,
-        };
+        let (kind, profile) = kind_cols(input.kind, input.profile);
         let defaults = serde_json::to_string(&input.defaults).map_err(|e| e.to_string())?;
         let proxy = serde_json::to_string(&route).map_err(|e| e.to_string())?;
         let t = now();
@@ -349,6 +381,9 @@ impl Store {
                     .optional()
                     .map_err(db_err)?;
                 let (old_base, old_kind, old_profile, old_allow, old_proxy, has_key) = old.ok_or("[AI] NO_PROVIDER: that provider no longer exists")?;
+                if (old_profile == PLAN_PROFILE) != plan {
+                    return Err("[AI] BAD_PROVIDER: a provider can't change between a ChatGPT sign-in and an API key; add another one".into());
+                }
                 let host_changed = net::host_of(&old_base) != net::host_of(&base);
                 let old_route: Route = serde_json::from_str(&old_proxy).unwrap_or_default();
                 // A key was entered for one address and the way to it. It
@@ -363,8 +398,8 @@ impl Store {
                 // provider and how the data gets there: a change to any of
                 // that is asked about again.
                 let ask_again = host_changed
-                    || old_kind != input.kind.as_str()
-                    || old_profile != profile.as_str()
+                    || old_kind != kind
+                    || old_profile != profile
                     || (input.allow_data_collection && !old_allow)
                     || net::plain_http(&old_base) != net::plain_http(&base)
                     || (net::plain_http(&base) && old_route != route);
@@ -372,7 +407,7 @@ impl Store {
                     "UPDATE providers SET name=?2, kind=?3, profile=?4, base_url=?5, model=?6, defaults=?7, context_tokens=?8,
                        allow_data_collection=?9, proxy=?10, updated_at=?11, consent_at = CASE WHEN ?12 THEN NULL ELSE consent_at END
                      WHERE id=?1",
-                    params![id, name, input.kind.as_str(), profile.as_str(), base, model, defaults, input.context_tokens, input.allow_data_collection, proxy, t, ask_again],
+                    params![id, name, kind, profile, base, model, defaults, input.context_tokens, input.allow_data_collection, proxy, t, ask_again],
                 )
                 .map_err(db_err)?;
                 id
@@ -381,7 +416,7 @@ impl Store {
                 tx.execute(
                     "INSERT INTO providers (name, kind, profile, base_url, model, defaults, context_tokens, allow_data_collection, proxy, created_at, updated_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
-                    params![name, input.kind.as_str(), profile.as_str(), base, model, defaults, input.context_tokens, input.allow_data_collection, proxy, t],
+                    params![name, kind, profile, base, model, defaults, input.context_tokens, input.allow_data_collection, proxy, t],
                 )
                 .map_err(db_err)?;
                 tx.last_insert_rowid()
@@ -406,6 +441,78 @@ impl Store {
         }
         tx.commit().map_err(db_err)?;
         Ok(id)
+    }
+
+    // --- ChatGPT accounts ---------------------------------------------------
+
+    /// This installation's id at OpenAI, made on first use.
+    pub fn chatgpt_host_id(&mut self) -> Result<String, String> {
+        if let Some(id) = self.meta("chatgpt_host_id")? {
+            return Ok(id);
+        }
+        let id = chatgpt::new_host_id();
+        self.set_meta("chatgpt_host_id", &id)?;
+        Ok(id)
+    }
+
+    /// The account a provider is signed in with, or was.
+    pub fn chatgpt_account(&self, provider: i64) -> Result<Option<ChatGptAccount>, String> {
+        let secret = |v: Option<String>| v.filter(|t| !t.is_empty()).map(Zeroizing::new);
+        self.conn
+            .query_row(
+                "SELECT client_id, subject, email, scopes, id_token, access_token, refresh_token, expires_at FROM chatgpt_accounts WHERE provider_id = ?1",
+                [provider],
+                |r| {
+                    Ok(ChatGptAccount {
+                        client_id: r.get(0)?,
+                        subject: r.get(1)?,
+                        email: r.get(2)?,
+                        scopes: r.get(3)?,
+                        id_token: secret(r.get(4)?),
+                        access_token: secret(r.get(5)?),
+                        refresh_token: secret(r.get(6)?),
+                        expires_at: r.get(7)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(db_err)
+    }
+
+    /// Keeps a provider's account as it is now, tokens and all.
+    pub fn set_chatgpt_account(&mut self, provider: i64, a: &ChatGptAccount) -> Result<(), String> {
+        put_account(&self.conn, provider, a)
+    }
+
+    /// A provider for an account that just signed in. The model comes next.
+    pub fn add_chatgpt(&mut self, a: &ChatGptAccount, route: &Route) -> Result<i64, String> {
+        let (kind, profile) = kind_cols(Kind::ChatGpt, None);
+        let (defaults, proxy, t) = (json_string(&ProviderDefaults::default())?, json_string(route)?, now());
+        let tx = self.conn.transaction().map_err(db_err)?;
+        // A second account gets a name of its own.
+        let taken = |name: &str| tx.query_row("SELECT COUNT(*) FROM providers WHERE name = ?1 COLLATE NOCASE", [name], |r| r.get::<_, i64>(0)).map_err(db_err);
+        let mut name = "ChatGPT".to_string();
+        let mut n = 1;
+        while taken(&name)? > 0 {
+            n += 1;
+            name = format!("ChatGPT {n}");
+        }
+        let first: bool = tx.query_row("SELECT COUNT(*) = 0 FROM providers WHERE is_default = 1", [], |r| r.get(0)).map_err(db_err)?;
+        tx.execute(
+            "INSERT INTO providers (name, kind, profile, base_url, model, defaults, proxy, is_default, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, '', ?5, ?6, ?7, ?8, ?8)",
+            params![name, kind, profile, chatgpt::API, defaults, proxy, first, t],
+        )
+        .map_err(db_err)?;
+        let id = tx.last_insert_rowid();
+        put_account(&tx, id, a)?;
+        tx.commit().map_err(db_err)?;
+        Ok(id)
+    }
+
+    pub fn set_provider_model(&mut self, id: i64, model: &str) -> Result<(), String> {
+        self.conn.execute("UPDATE providers SET model = ?2, updated_at = ?3 WHERE id = ?1", params![id, model, now()]).map_err(db_err)?;
+        Ok(())
     }
 
     /// The chats that used the provider are left without one: they ask for a
@@ -576,10 +683,14 @@ impl Store {
         Ok(())
     }
 
-    /// The servers each chat has now, by chat: for the chat list.
-    fn member_tags(&self) -> Result<HashMap<i64, Vec<ServerTag>>, String> {
-        let mut st = self.conn.prepare("SELECT chat_id, server_uuid, label FROM chat_servers WHERE removed = 0 ORDER BY chat_id, pos").map_err(db_err)?;
-        let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))).map_err(db_err)?;
+    /// The servers each chat has now, by chat: for the chat list. With `only`,
+    /// that chat's.
+    fn member_tags(&self, only: Option<i64>) -> Result<HashMap<i64, Vec<ServerTag>>, String> {
+        let mut st = self
+            .conn
+            .prepare("SELECT chat_id, server_uuid, label FROM chat_servers WHERE removed = 0 AND (?1 IS NULL OR chat_id = ?1) ORDER BY chat_id, pos")
+            .map_err(db_err)?;
+        let rows = st.query_map([only], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))).map_err(db_err)?;
         let mut out: HashMap<i64, Vec<ServerTag>> = HashMap::new();
         for row in rows {
             let (chat, uuid, label) = row.map_err(db_err)?;
@@ -589,43 +700,53 @@ impl Store {
     }
 
     pub fn chats(&self, filter: &ChatFilter, search: &str) -> Result<Vec<ChatSummary>, String> {
-        let names: std::collections::HashMap<i64, String> = self
-            .providers()?
-            .into_iter()
-            .map(|p| (p.id, p.name))
-            .collect();
-        let mut tags = self.member_tags()?;
-        let (clause, arg): (&str, Option<&str>) = match filter {
-            ChatFilter::All => ("1=1", None),
-            ChatFilter::Plain => ("c.server_uuid IS NULL AND NOT EXISTS (SELECT 1 FROM chat_servers m WHERE m.chat_id = c.id AND m.removed = 0)", None),
-            ChatFilter::Server { server_uuid } => (
+        let mut found = match filter {
+            ChatFilter::All => self.summaries("1=1", params![], None)?,
+            ChatFilter::Plain => {
+                self.summaries("c.server_uuid IS NULL AND NOT EXISTS (SELECT 1 FROM chat_servers m WHERE m.chat_id = c.id AND m.removed = 0)", params![], None)?
+            }
+            ChatFilter::Server { server_uuid } => self.summaries(
                 "(c.server_uuid = ?1 OR EXISTS (SELECT 1 FROM chat_servers m WHERE m.chat_id = c.id AND m.server_uuid = ?1 AND m.removed = 0))",
-                Some(server_uuid.as_str()),
-            ),
+                params![server_uuid],
+                None,
+            )?,
         };
+        let needle = search.trim().to_lowercase();
+        if !needle.is_empty() {
+            found.retain(|c| c.title.to_lowercase().contains(&needle));
+        }
+        Ok(found)
+    }
+
+    /// The chats `clause` picks, with `args` for it, the latest used first.
+    /// `only`: the one chat it is about, if it is about one.
+    fn summaries(&self, clause: &str, args: &[&dyn rusqlite::ToSql], only: Option<i64>) -> Result<Vec<ChatSummary>, String> {
+        let names: HashMap<i64, String> = self.providers()?.into_iter().map(|p| (p.id, p.name)).collect();
+        let mut tags = self.member_tags(only)?;
+        // Whether the last turn failed is asked for, not the turn: with its
+        // tool results it can be hundreds of KiB, for each chat in the list.
         let sql = format!(
             "SELECT c.id, c.title, c.server_uuid, c.server_label, c.settings, c.last_activity,
                     (SELECT COUNT(*) FROM turns t WHERE t.chat_id = c.id),
-                    (SELECT t.role || '|' || t.ui FROM turns t WHERE t.chat_id = c.id ORDER BY t.seq DESC LIMIT 1),
+                    (SELECT CASE WHEN t.role = 'user' THEN instr(t.ui, '\"failed\"') > 0 ELSE 0 END
+                       FROM turns t WHERE t.chat_id = c.id ORDER BY t.seq DESC LIMIT 1),
                     c.multi
              FROM chats c WHERE {clause} ORDER BY c.last_activity DESC, c.id DESC"
         );
         let mut st = self.conn.prepare(&sql).map_err(db_err)?;
-        type Row = (i64, String, Option<String>, Option<String>, String, i64, i64, Option<String>, bool);
-        let map = |r: &rusqlite::Row| -> rusqlite::Result<Row> {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get::<_, i64>(8)? != 0))
-        };
-        let rows: Vec<_> = match arg {
-            Some(a) => st.query_map([a], map).map_err(db_err)?.collect::<Result<_, _>>().map_err(db_err)?,
-            None => st.query_map([], map).map_err(db_err)?.collect::<Result<_, _>>().map_err(db_err)?,
-        };
-        let needle = search.trim().to_lowercase();
+        type Row = (i64, String, Option<String>, Option<String>, String, i64, i64, bool, bool);
+        let rows = st
+            .query_map(args, |r| -> rusqlite::Result<Row> {
+                let failed = r.get::<_, Option<i64>>(7)?.unwrap_or(0) != 0;
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, failed, r.get::<_, i64>(8)? != 0))
+            })
+            .map_err(db_err)?
+            .collect::<Result<Vec<Row>, _>>()
+            .map_err(db_err)?;
         Ok(rows
             .into_iter()
-            .filter(|r| needle.is_empty() || r.1.to_lowercase().contains(&needle))
-            .map(|(id, title, server_uuid, server_label, settings, last_activity, turns, last, multi)| {
+            .map(|(id, title, server_uuid, server_label, settings, last_activity, turns, failed, multi)| {
                 let settings: ChatSettings = serde_json::from_str(&settings).unwrap_or_default();
-                let failed = last.as_deref().is_some_and(|l| l.starts_with("user|") && l.contains("\"failed\""));
                 ChatSummary {
                     id,
                     title,
@@ -644,7 +765,7 @@ impl Store {
     }
 
     pub fn summary(&self, id: i64) -> Result<ChatSummary, String> {
-        self.chats(&ChatFilter::All, "")?.into_iter().find(|c| c.id == id).ok_or_else(|| "[AI] NO_CHAT: that chat no longer exists".to_string())
+        self.summaries("c.id = ?1", params![id], Some(id))?.pop().ok_or_else(|| "[AI] NO_CHAT: that chat no longer exists".to_string())
     }
 
     pub fn set_chat_settings(&mut self, id: i64, settings: &ChatSettings) -> Result<(), String> {
@@ -1253,19 +1374,62 @@ pub fn clean_title(t: &str) -> String {
     }
 }
 
-const PROVIDER_COLS: &str = "id, name, kind, profile, base_url, api_key, model, defaults, context_tokens, allow_data_collection, proxy, consent_at, is_default";
+/// How a provider that uses a ChatGPT plan is kept: as an OpenAI one with
+/// this profile. The table takes no other kind, and a Submarine from before
+/// there were any sees an OpenAI provider without a key.
+const PLAN_PROFILE: &str = "chatgpt";
+
+/// What the `kind` and `profile` columns hold for a provider.
+fn kind_cols(kind: Kind, profile: Option<Profile>) -> (&'static str, &'static str) {
+    match kind {
+        Kind::ChatGpt => (Kind::OpenAi.as_str(), PLAN_PROFILE),
+        Kind::Compat => (kind.as_str(), profile.unwrap_or(Profile::Custom).as_str()),
+        _ => (kind.as_str(), Profile::Custom.as_str()),
+    }
+}
+
+fn put_account(conn: &Connection, provider: i64, a: &ChatGptAccount) -> Result<(), String> {
+    let text = |t: &Option<Zeroizing<String>>| t.as_ref().map(|t| t.as_str().to_owned());
+    conn.execute(
+        "INSERT OR REPLACE INTO chatgpt_accounts (provider_id, client_id, subject, email, scopes, id_token, access_token, refresh_token, expires_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![provider, a.client_id, a.subject, a.email, a.scopes, text(&a.id_token), text(&a.access_token), text(&a.refresh_token), a.expires_at, now()],
+    )
+    .map_err(db_err)?;
+    Ok(())
+}
+
+const PROVIDER_COLS: &str = "id, name, kind, profile, base_url, api_key, model, defaults, context_tokens, allow_data_collection, proxy, consent_at, is_default, \
+    (SELECT client_id FROM chatgpt_accounts a WHERE a.provider_id = providers.id AND a.refresh_token IS NOT NULL), \
+    (SELECT email FROM chatgpt_accounts a WHERE a.provider_id = providers.id), \
+    (SELECT scopes FROM chatgpt_accounts a WHERE a.provider_id = providers.id)";
 
 fn provider_row(r: &rusqlite::Row) -> rusqlite::Result<ProviderRow> {
     let base: String = r.get(4)?;
     let key: Option<String> = r.get(5)?;
-    let profile = Profile::parse(&r.get::<_, String>(3)?).unwrap_or(Profile::Custom);
-    let kind = Kind::parse(&r.get::<_, String>(2)?).unwrap_or(Kind::Compat);
+    let stored_profile: String = r.get(3)?;
+    let profile = Profile::parse(&stored_profile).unwrap_or(Profile::Custom);
+    let kind = match Kind::parse(&r.get::<_, String>(2)?).unwrap_or(Kind::Compat) {
+        Kind::OpenAi if stored_profile == PLAN_PROFILE => Kind::ChatGpt,
+        k => k,
+    };
+    let client: Option<String> = r.get(13)?;
+    let account = if kind == Kind::ChatGpt {
+        let plan = r.get::<_, Option<String>>(15)?.is_some_and(|s| chatgpt::plan_in(&s));
+        Some(AccountView { email: r.get(14)?, signed_in: client.is_some(), plan })
+    } else {
+        None
+    };
     let view = ProviderView {
         id: r.get(0)?,
         name: r.get(1)?,
         kind,
         profile,
-        has_key: key.as_deref().is_some_and(|k| !k.is_empty()),
+        has_key: match &account {
+            Some(a) => a.signed_in && a.plan,
+            None => key.as_deref().is_some_and(|k| !k.is_empty()),
+        },
+        account,
         model: r.get(6)?,
         defaults: serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_default(),
         context_tokens: r.get(8)?,
@@ -1278,7 +1442,7 @@ fn provider_row(r: &rusqlite::Row) -> rusqlite::Result<ProviderRow> {
         local: kind == Kind::Compat && profile.local(),
         base_url: base,
     };
-    Ok(ProviderRow { view, key: key.map(Zeroizing::new) })
+    Ok(ProviderRow { view, key: key.map(Zeroizing::new), client })
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1303,7 +1467,34 @@ fn yes() -> bool {
     true
 }
 
+/// A ChatGPT account a provider signed in with (`chatgpt.rs`). Signed out,
+/// it keeps who it is, to sign in again as the same one.
+#[derive(Clone)]
+pub struct ChatGptAccount {
+    /// What OpenAI knows this user's Submarine by.
+    pub client_id: String,
+    pub subject: String,
+    pub email: Option<String>,
+    /// What the user allowed, separated by spaces.
+    pub scopes: String,
+    pub id_token: Option<Zeroizing<String>>,
+    pub access_token: Option<Zeroizing<String>>,
+    pub refresh_token: Option<Zeroizing<String>>,
+    /// When the access token ends, in Unix seconds.
+    pub expires_at: i64,
+}
+
+/// A ChatGPT account as the page sees it.
+#[derive(Clone, Debug, Serialize)]
+pub struct AccountView {
+    pub email: Option<String>,
+    pub signed_in: bool,
+    /// The user let Submarine use their plan.
+    pub plan: bool,
+}
+
 /// A provider as the page sees it: never the key, only whether one is set.
+/// For a ChatGPT plan, that is whether it is signed in and may be used.
 #[derive(Clone, Debug, Serialize)]
 pub struct ProviderView {
     pub id: i64,
@@ -1312,6 +1503,8 @@ pub struct ProviderView {
     pub profile: Profile,
     pub base_url: String,
     pub has_key: bool,
+    /// The account of a provider that uses a ChatGPT plan.
+    pub account: Option<AccountView>,
     pub model: String,
     pub defaults: ProviderDefaults,
     pub context_tokens: Option<u32>,
@@ -1327,6 +1520,8 @@ pub struct ProviderView {
 pub struct ProviderRow {
     pub view: ProviderView,
     pub key: Option<Zeroizing<String>>,
+    /// The client id of the ChatGPT account it is signed in with.
+    pub client: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1612,6 +1807,45 @@ mod tests {
         assert!(s.chats(&ChatFilter::All, "zzz").unwrap().is_empty());
         s.delete_chat(c, false).unwrap();
         assert!(s.turns(c).unwrap().is_empty(), "turns go with their chat");
+        assert!(s.summary(c).unwrap_err().starts_with("[AI] NO_CHAT"));
+    }
+
+    #[test]
+    fn a_chat_reads_as_failed_by_its_last_message_alone() {
+        let mut s = Store::for_tests();
+        let c = s.create_chat("One", None, "sys", &Value::Null, &ChatSettings::default()).unwrap();
+        let other = s.create_chat("Two", None, "sys", &Value::Null, &ChatSettings::default()).unwrap();
+        let state = |s: &Store| s.summary(c).unwrap().state;
+        assert_eq!(state(&s), "ok", "no message yet");
+        // The word in what was typed is no failure.
+        let asked = s.append_turn(c, &Turn::user_text("x"), None, None, &json!({"text": "why does it say \"failed\"?"})).unwrap();
+        assert_eq!(state(&s), "ok");
+        s.set_turn_ui(c, asked, &json!({"text": "x", "failed": {"error": "no network", "partial": "", "stopped": false}})).unwrap();
+        assert_eq!(state(&s), "failed");
+        // One chat's summary is the list's entry for it.
+        let listed = s.chats(&ChatFilter::All, "").unwrap();
+        assert_eq!(listed.len(), 2);
+        for id in [c, other] {
+            let entry = listed.iter().find(|l| l.id == id).unwrap();
+            assert_eq!(serde_json::to_value(s.summary(id).unwrap()).unwrap(), serde_json::to_value(entry).unwrap());
+        }
+        let answer = Turn { role: Role::Assistant, ..Turn::user_text("done") };
+        s.append_turn(c, &answer, None, None, &json!({"text": "ok", "calls": [{"state": "failed"}]})).unwrap();
+        assert_eq!(state(&s), "ok", "answered since, though a call in it failed");
+    }
+
+    // Agents went on while nothing they did reached the file.
+    #[test]
+    fn a_store_that_cannot_be_saved_says_so_until_it_can() {
+        let mut s = Store::for_tests();
+        assert_eq!(s.can_save(), Ok(()), "nothing failed yet");
+        // A folder where the file is written first.
+        fs::create_dir_all(&s.tmp).unwrap();
+        assert!(s.save().is_err());
+        assert!(s.can_save().is_err(), "tried again, and still not");
+        fs::remove_dir(&s.tmp).unwrap();
+        assert_eq!(s.can_save(), Ok(()), "tried again, and saved");
+        assert!(s.path.exists());
     }
 
     #[test]
@@ -1988,22 +2222,22 @@ mod tests {
             s.append_turn(c, &Turn::user_text(&text), None, None, &json!({ "text": text })).unwrap();
             c
         };
-        let size = |s: &Store| s.conn.serialize(MAIN_DB).unwrap().len();
+        let size = |s: &mut Store| s.conn.serialize(MAIN_DB).unwrap().len();
         let c = big_chat(&mut s);
-        let full = size(&s);
+        let full = size(&mut s);
         // Freed pages stay in the image until it is rebuilt.
         s.conn.execute("DELETE FROM chats WHERE id = ?1", [c]).unwrap();
-        assert_eq!(size(&s), full);
+        assert_eq!(size(&mut s), full);
         s.save_capped(full / 2, usize::MAX).unwrap();
-        assert!(size(&s) < full / 2, "rebuilt, it fits");
+        assert!(size(&mut s) < full / 2, "rebuilt, it fits");
         big_chat(&mut s);
         let err = s.save_capped(full / 2, usize::MAX).unwrap_err();
         assert!(err.starts_with("[AI] STORE_TOO_LARGE") && err.contains("activity log"), "{err}");
 
         let c = big_chat(&mut s);
-        let before = size(&s);
+        let before = size(&mut s);
         s.delete_chat(c, false).unwrap();
-        assert!(size(&s) < before, "a deleted chat leaves the image");
+        assert!(size(&mut s) < before, "a deleted chat leaves the image");
 
         s.save_capped(usize::MAX, 1).unwrap();
         assert!(s.take_notice().is_some_and(|n| n.contains("activity log")));

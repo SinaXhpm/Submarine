@@ -8,6 +8,7 @@
 pub mod act;
 pub mod ask;
 pub mod canon;
+pub mod chatgpt;
 pub mod exec;
 pub mod files;
 pub mod gate;
@@ -46,8 +47,13 @@ pub struct Shared {
     dropped: StdMutex<HashMap<i64, HashSet<String>>>,
     /// Anthropic model limits and features, by provider and model.
     caps: StdMutex<HashMap<(i64, String), provider::ModelCaps>>,
+    /// Goes up when a provider was saved or deleted, or consent for one was
+    /// withdrawn: a reply under way then looks whether that was its own.
+    provider_edits: tokio::sync::watch::Sender<u64>,
     /// Calls waiting for the user's answer, by run and call.
     pub waiters: StdMutex<HashMap<(u64, String), tokio::sync::oneshot::Sender<act::Answer>>>,
+    /// What the user wrote while a run answers, by run: its next step takes it.
+    queued: StdMutex<HashMap<u64, Queue>>,
     /// Full access, by session. Never saved: it ends when the session closes,
     /// on Lock and when the app quits.
     full: StdMutex<FullAccess>,
@@ -92,6 +98,56 @@ impl RunHandle {
     }
 }
 
+/// A message the user wrote while a run answers. The page numbers them, each
+/// higher than the one before.
+#[derive(Clone, Debug, Deserialize)]
+pub struct QueuedMessage {
+    pub id: u64,
+    pub text: String,
+}
+
+/// The messages that wait for a run's next step, as the page last gave them.
+#[derive(Default)]
+struct Queue {
+    /// Which of the page's lists this is: they can arrive out of order.
+    rev: u64,
+    /// The newest message a step took. The page may name it once more, in a
+    /// list it sent before it heard.
+    taken: u64,
+    messages: Vec<QueuedMessage>,
+}
+
+impl Queue {
+    fn set(&mut self, rev: u64, messages: Vec<QueuedMessage>) {
+        if rev > self.rev {
+            self.rev = rev;
+            self.messages = messages.into_iter().filter(|m| m.id > self.taken).collect();
+        }
+    }
+
+    /// Takes the messages in order, up to one that can't be sent: that one,
+    /// and what was written after it, stay for the page to send as usual,
+    /// which says what is wrong with it.
+    fn take(&mut self) -> Vec<Said> {
+        let mut out = Vec::new();
+        for m in &self.messages {
+            let Ok((text, hidden)) = message_text(&m.text) else { break };
+            out.push(Said { id: m.id, text, hidden });
+        }
+        self.messages.drain(..out.len());
+        self.taken = out.last().map_or(self.taken, |m| m.id);
+        out
+    }
+}
+
+/// A message a run took on: its words as they go out, and how many hidden
+/// characters were taken out of them.
+pub struct Said {
+    pub id: u64,
+    pub text: String,
+    pub hidden: usize,
+}
+
 pub fn shared() -> &'static Arc<Shared> {
     static S: OnceLock<Arc<Shared>> = OnceLock::new();
     S.get_or_init(|| {
@@ -103,7 +159,9 @@ pub fn shared() -> &'static Arc<Shared> {
             next_run: std::sync::atomic::AtomicU64::new(1),
             dropped: StdMutex::new(HashMap::new()),
             caps: StdMutex::new(HashMap::new()),
+            provider_edits: tokio::sync::watch::Sender::new(0),
             waiters: StdMutex::new(HashMap::new()),
+            queued: StdMutex::new(HashMap::new()),
             full: StdMutex::new(FullAccess::default()),
         })
     })
@@ -141,6 +199,31 @@ impl Shared {
         }
     }
 
+    fn provider_edited(&self) {
+        self.provider_edits.send_modify(|n| *n += 1);
+    }
+
+    /// Wakes for every edit of a provider from now on.
+    pub fn provider_edits(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.provider_edits.subscribe()
+    }
+
+    /// The messages waiting for this run, taken off its queue.
+    pub fn take_queued(&self, run_id: u64) -> Vec<Said> {
+        self.queued.lock().ok().and_then(|mut q| q.get_mut(&run_id).map(Queue::take)).unwrap_or_default()
+    }
+
+    /// A run is over: it leaves the list, and its queue goes with it. What
+    /// it didn't take is still the page's, which sends it next.
+    pub fn run_over(&self, run_id: u64) {
+        if let Ok(mut runs) = self.runs.lock() {
+            runs.remove(&run_id);
+        }
+        if let Ok(mut q) = self.queued.lock() {
+            q.remove(&run_id);
+        }
+    }
+
     fn closed(&self) -> u64 {
         self.closed.load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -166,7 +249,14 @@ impl Shared {
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AiEvent {
-    RunStarted { run_id: u64, chat_id: i64, model: String },
+    /// `user_seq` is the turn it answers: what the chat keeps after that one
+    /// is this run's own, which its events show.
+    RunStarted { run_id: u64, chat_id: i64, model: String, user_seq: i64 },
+    /// The run took on a message the user wrote meanwhile (`ai_queue`).
+    UserMessage { id: u64, text: String },
+    /// The provider took the request, and its answer is on the way. Until then
+    /// the page says that it waits for the provider.
+    Answering,
     /// The model that answers, once the provider says.
     Model { model: String },
     TextDelta { text: String },
@@ -334,6 +424,7 @@ pub async fn profile_closing(opened: u64) {
         let _ = s.send(true);
     }
     runs_ended(|h| h.generation == opened).await;
+    chatgpt::profile_closing().await;
     route::stop_all().await;
     let _ = tokio::task::spawn_blocking(move || save_and_drop(Some(opened))).await;
     // What was learned about providers is about this profile's ones: the
@@ -415,6 +506,11 @@ pub fn delete_files(vault: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The store is one for the whole app: the tests that put theirs in its place
+/// run one at a time.
+#[cfg(test)]
+pub(crate) static SHARED_STORE_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 // --- commands ----------------------------------------------------------------
 
 /// The open profile's generation; `None` at the picker.
@@ -464,7 +560,11 @@ fn moved(before: &ProviderView, after: &ProviderView) -> bool {
 
 #[tauri::command]
 pub async fn ai_provider_save(db: tauri::State<'_, crate::DbState>, input: ProviderInput) -> Result<ProviderView, String> {
-    let (view, changed) = with_store(profile_keys(&db)?, move |s| {
+    save_provider(profile_keys(&db)?, input).await
+}
+
+async fn save_provider(keys: ProfileKeys, input: ProviderInput) -> Result<ProviderView, String> {
+    let saved = with_store(keys, move |s| {
         let before = input.id.and_then(|id| s.provider(id).ok()).map(|p| p.view);
         let id = s.save_provider(&input)?;
         s.save()?;
@@ -472,7 +572,9 @@ pub async fn ai_provider_save(db: tauri::State<'_, crate::DbState>, input: Provi
         let changed = before.is_some_and(|b| moved(&b, &view));
         Ok((view, changed))
     })
-    .await?;
+    .await;
+    shared().provider_edited();
+    let (view, changed) = saved?;
     if changed {
         shared().forget_provider(view.id);
     }
@@ -481,11 +583,16 @@ pub async fn ai_provider_save(db: tauri::State<'_, crate::DbState>, input: Provi
 
 #[tauri::command]
 pub async fn ai_provider_delete(db: tauri::State<'_, crate::DbState>, id: i64) -> Result<(), String> {
-    let deleted = with_store(profile_keys(&db)?, move |s| {
+    delete_provider(profile_keys(&db)?, id).await
+}
+
+async fn delete_provider(keys: ProfileKeys, id: i64) -> Result<(), String> {
+    let deleted = with_store(keys, move |s| {
         s.delete_provider(id)?;
         s.save()
     })
     .await;
+    shared().provider_edited();
     shared().forget_provider(id);
     deleted
 }
@@ -510,11 +617,17 @@ pub async fn ai_consent(db: tauri::State<'_, crate::DbState>, provider_id: i64, 
 
 #[tauri::command]
 pub async fn ai_consent_withdraw(db: tauri::State<'_, crate::DbState>, provider_id: i64) -> Result<(), String> {
-    with_store(profile_keys(&db)?, move |s| {
+    withdraw_consent(profile_keys(&db)?, provider_id).await
+}
+
+async fn withdraw_consent(keys: ProfileKeys, provider_id: i64) -> Result<(), String> {
+    let withdrawn = with_store(keys, move |s| {
         s.set_consent(provider_id, None)?;
         s.save()
     })
-    .await
+    .await;
+    shared().provider_edited();
+    withdrawn
 }
 
 #[tauri::command]
@@ -536,7 +649,10 @@ pub async fn ai_models(app: tauri::AppHandle, db: tauri::State<'_, crate::DbStat
 pub async fn ai_effort_levels(app: tauri::AppHandle, db: tauri::State<'_, crate::DbState>, provider_id: i64, model: String) -> Result<Vec<String>, String> {
     let keys = profile_keys(&db)?;
     let row = with_store(keys, move |s| s.provider(provider_id)).await?;
-    let caps = if row.view.kind == Kind::Anthropic { run::caps(&app, &db, &row, &model, None).await.ok() } else { None };
+    let caps = match row.view.kind {
+        Kind::Anthropic => run::caps(&app, &db, &row, &model, None).await.ok(),
+        _ => shared().caps_for(provider_id, &model),
+    };
     Ok(provider::effort_levels(&run::endpoint(&row), caps.as_ref()))
 }
 
@@ -647,10 +763,7 @@ async fn member_of(app: &tauri::AppHandle, db: &crate::DbState, generation: u64,
         Some(sid) => match check_session(app, db, &uuid, sid).await {
             Ok(()) if ftp => act::ftp_reach(app, sid).await.map(|r| r.facts()),
             Ok(()) if level != gate::Level::Suggest => match act::connection(app, sid).await {
-                Some(conn) => {
-                    let (_keep, never) = tokio::sync::watch::channel(false);
-                    exec::probe(&conn.handle, never).await.ok()
-                }
+                Some(conn) => conn.probe(app, sid).await,
                 None => None,
             },
             Ok(()) => None,
@@ -761,8 +874,7 @@ pub async fn ai_chat_create(app: tauri::AppHandle, db: tauri::State<'_, crate::D
                 Some(sid) if level != gate::Level::Suggest => {
                     check_session(&app, &db, uuid, sid).await?;
                     let conn = act::connection(&app, sid).await.ok_or(gate::NOT_CONNECTED)?;
-                    let (_keep, never) = tokio::sync::watch::channel(false);
-                    exec::probe(&conn.handle, never).await.ok()
+                    conn.probe(&app, sid).await
                 }
                 _ => None,
             };
@@ -840,14 +952,11 @@ pub async fn ai_last_chat(db: tauri::State<'_, crate::DbState>, server_uuid: Str
 }
 
 /// Changes a chat's provider, model, effort or other settings. They apply from
-/// the next message; the chat gets a line saying what changed.
+/// the next message; the chat gets a line saying what changed. An answer under
+/// way goes on with the ones it started with: it read them then.
 #[tauri::command]
 pub async fn ai_chat_settings(db: tauri::State<'_, crate::DbState>, chat_id: i64, settings: ChatSettings) -> Result<ChatSettings, String> {
-    let keys = profile_keys(&db)?;
-    if shared().running_chat(chat_id, keys.generation) {
-        return Err("[AI] RUNNING: wait for the answer, or stop it, before changing the chat's settings".into());
-    }
-    with_store(keys, move |s| {
+    with_store(profile_keys(&db)?, move |s| {
         let old = s.chat(chat_id)?.settings;
         let mut new = settings;
         new.settings.model = new.settings.model.trim().to_string();
@@ -1280,6 +1389,18 @@ async fn run_session(app: &tauri::AppHandle, db: &crate::DbState, chat_id: i64, 
     Ok(Some(sid))
 }
 
+/// A run that was left behind after Stop: calls without results get theirs
+/// (`repair`), and the newest message says it was stopped.
+fn stopped_midway(s: &mut Store, chat_id: i64) -> Result<(), String> {
+    repair(s, chat_id)?;
+    if let Some(last) = s.turns(chat_id)?.last().filter(|r| r.turn.role == canon::Role::User) {
+        let mut ui = s.turn_ui(chat_id, last.seq)?;
+        ui["failed"] = serde_json::json!({"error": "", "partial": "", "stopped": true});
+        s.set_turn_ui(chat_id, last.seq, &ui)?;
+    }
+    s.save()
+}
+
 /// The answer to a call the app stopped in the middle of: it may have run.
 const INTERRUPTED: &str = "interrupted: it may have run; check (or read the file again) before doing it again";
 
@@ -1350,20 +1471,17 @@ pub fn note_tag(s: &Store, chat_id: i64) -> Result<Option<String>, String> {
 const CONTINUES: &str = "This continues an earlier chat. Below is the assistant's own summary of it, not my words: use it as background, and check with me before you act on anything it lists as left to do.";
 
 /// The chat's note about hidden characters taken out of a message.
-fn hidden_note(count: usize) -> String {
+pub fn hidden_note(count: usize) -> String {
     let them = if count == 1 { "1 hidden character".to_string() } else { format!("{count} hidden characters") };
     format!("Submarine took {them} out of your message before sending it. They can't be seen on screen, and they are a known way to hide instructions for an AI in text. If you pasted that text, be careful with where it came from.")
 }
 
-/// Sends the user's message and starts the run that answers it. The answer
-/// comes as events on `on_event`; the returned number names the run for
-/// `ai_stop`.
-#[tauri::command]
-pub async fn ai_send(app: tauri::AppHandle, db: tauri::State<'_, crate::DbState>, input: SendInput, on_event: tauri::ipc::Channel<AiEvent>) -> Result<u64, String> {
-    // Text pasted from a terminal or a page can hold Unicode Tag characters:
-    // nothing shows on screen, and a model reads them as words. They never go
-    // out as the user's own message, and the chat says when some were there.
-    let typed = input.text.trim();
+/// The user's message as it goes out, and how many hidden characters were
+/// taken out of it. Text pasted from a terminal or a page can hold Unicode Tag
+/// characters: nothing shows on screen, and a model reads them as words. They
+/// never go out as the user's own message, and the chat says when some were there.
+fn message_text(typed: &str) -> Result<(String, usize), String> {
+    let typed = typed.trim();
     let text = shape::strip_tags(typed).trim().to_string();
     let hidden = typed.chars().filter(|c| matches!(c, '\u{E0000}'..='\u{E007F}')).count();
     if text.is_empty() {
@@ -1372,6 +1490,29 @@ pub async fn ai_send(app: tauri::AppHandle, db: tauri::State<'_, crate::DbState>
     if text.len() > 512 * 1024 {
         return Err("[AI] TOO_LONG: the message passed 512 KiB".into());
     }
+    Ok((text, hidden))
+}
+
+/// The messages the user wrote while this run answers, the whole list each
+/// time it changes (`rev` goes up with it). The run's next step takes them,
+/// with an event for each; ones it never takes stay the page's to send. A
+/// run that ended meanwhile takes nothing.
+#[tauri::command]
+pub async fn ai_queue(run_id: u64, rev: u64, messages: Vec<QueuedMessage>) -> Result<(), String> {
+    // Held to the end, so a run ending now takes this list off with it.
+    let runs = shared().runs.lock().map_err(|_| "[AI] LOCK")?;
+    if runs.contains_key(&run_id) {
+        shared().queued.lock().map_err(|_| "[AI] LOCK")?.entry(run_id).or_default().set(rev, messages);
+    }
+    Ok(())
+}
+
+/// Sends the user's message and starts the run that answers it. The answer
+/// comes as events on `on_event`; the returned number names the run for
+/// `ai_stop`.
+#[tauri::command]
+pub async fn ai_send(app: tauri::AppHandle, db: tauri::State<'_, crate::DbState>, input: SendInput, on_event: tauri::ipc::Channel<AiEvent>) -> Result<u64, String> {
+    let (text, hidden) = message_text(&input.text)?;
     let keys = profile_keys(&db)?;
     let generation = keys.generation;
     let chat_id = input.chat_id;
@@ -1839,9 +1980,7 @@ struct RunGuard(u64);
 
 impl Drop for RunGuard {
     fn drop(&mut self) {
-        if let Ok(mut runs) = shared().runs.lock() {
-            runs.remove(&self.0);
-        }
+        shared().run_over(self.0);
     }
 }
 
@@ -1949,10 +2088,20 @@ mod tests {
         ProfileKeys { generation, key: Zeroizing::new([7u8; 32]), salt: vec![1u8; 16], vault: vault.to_path_buf() }
     }
 
+    /// An HTTP request that has arrived whole: its head, and as much after it
+    /// as the head says.
+    fn is_whole(got: &[u8]) -> bool {
+        let text = String::from_utf8_lossy(got).to_ascii_lowercase();
+        let Some((head, body)) = text.split_once("\r\n\r\n") else { return false };
+        let length = head.lines().find_map(|l| l.strip_prefix("content-length:")?.trim().parse().ok()).unwrap_or(0);
+        body.len() >= length
+    }
+
     /// The store, the runs and the rest are one per process: everything that
     /// uses them is in this one test, in order.
     #[tokio::test]
     async fn a_closed_profile_stays_closed_and_runs_keep_to_their_profile() {
+        let _alone = SHARED_STORE_TEST.lock().await;
         let dir = std::env::temp_dir().join(format!("submarine-ai-close-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1986,6 +2135,73 @@ mod tests {
         }
         shared().remember_dropped(3, "temperature");
         shared().remember_caps(3, "m", provider::ModelCaps::default());
+
+        // A request under way ends once its provider has another key, no
+        // consent any more, or is gone, and its connection closes; another
+        // name for the provider is no matter.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let input = |id: Option<i64>, name: &str, key: serde_json::Value| -> ProviderInput {
+            serde_json::from_value(serde_json::json!({"id": id, "name": name, "kind": "compat", "base_url": base, "key": key, "model": "m", "route": {"mode": "direct"}})).unwrap()
+        };
+        let set = |key: &str| serde_json::json!({"action": "set", "value": key});
+        let id = save_provider(keys(&a, 1), input(None, "P", set("sk-one"))).await.unwrap().id;
+        let (soon, late) = (std::time::Duration::from_millis(300), std::time::Duration::from_secs(10));
+        for (edit, partial, why) in [
+            ("key", "", "the provider's settings changed"),
+            ("consent", "The disk", "consent for the chat's provider was withdrawn"),
+            ("delete", "The disk", "the chat's provider was deleted"),
+        ] {
+            let row = with_store_at(1, move |s| {
+                s.set_consent(id, Some(1))?;
+                s.provider(id)
+            })
+            .await
+            .unwrap();
+            let (text, mut shown) = tokio::sync::watch::channel(false);
+            let show = |e: AiEvent| {
+                if matches!(e, AiEvent::TextDelta { .. }) {
+                    text.send_replace(true);
+                }
+            };
+            let asked = run::ask_once(1, &row, &show);
+            tokio::pin!(asked);
+            // The provider has the whole request (an answer to part of one is
+            // a broken connection), and is silent, or in the middle of its reply.
+            let took = async {
+                let (mut c, _) = listener.accept().await.unwrap();
+                let mut got = Vec::new();
+                while !is_whole(&got) {
+                    assert!(tokio::io::AsyncReadExt::read_buf(&mut c, &mut got).await.unwrap() > 0);
+                }
+                c
+            };
+            let mut provider = tokio::select! {
+                c = took => c,
+                end = &mut asked => panic!("{edit}: {end:?}"),
+            };
+            if !partial.is_empty() {
+                let piece = format!("data: {}\n\n", serde_json::json!({"choices": [{"index": 0, "delta": {"content": partial}}]}));
+                let head = format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n{:x}\r\n{piece}\r\n", piece.len());
+                tokio::io::AsyncWriteExt::write_all(&mut provider, head.as_bytes()).await.unwrap();
+                tokio::select! {
+                    on = shown.changed() => on.unwrap(),
+                    end = &mut asked => panic!("{edit}: {end:?}"),
+                }
+            }
+            assert!(tokio::time::timeout(soon, &mut asked).await.is_err(), "{edit}: nothing was edited");
+            save_provider(keys(&a, 1), input(Some(id), edit, serde_json::json!({"action": "keep"}))).await.unwrap();
+            assert!(tokio::time::timeout(soon, &mut asked).await.is_err(), "{edit}: only its name changed");
+            match edit {
+                "key" => drop(save_provider(keys(&a, 1), input(Some(id), edit, set("sk-two"))).await.unwrap()),
+                "consent" => withdraw_consent(keys(&a, 1), id).await.unwrap(),
+                _ => delete_provider(keys(&a, 1), id).await.unwrap(),
+            }
+            let end = tokio::time::timeout(late, &mut asked).await.unwrap_or_else(|_| panic!("{edit}: the request goes on"));
+            assert_eq!(end, Some((format!("[AI] PROVIDER_CHANGED: {why} while it was answering"), partial.to_string())));
+            let closed = async { while tokio::io::AsyncReadExt::read(&mut provider, &mut [0u8; 1024]).await.is_ok_and(|n| n > 0) {} };
+            assert!(tokio::time::timeout(late, closed).await.is_ok(), "{edit}: the connection stayed open");
+        }
 
         // A closes: its store is saved and dropped, and nothing brings it back.
         profile_closing(1).await;
@@ -2035,6 +2251,33 @@ mod tests {
     }
 
     #[test]
+    fn a_step_takes_each_queued_message_once_and_in_order() {
+        let list = |l: &[(u64, &str)]| l.iter().map(|(id, text)| QueuedMessage { id: *id, text: text.to_string() }).collect::<Vec<_>>();
+        let ids = |l: Vec<Said>| l.into_iter().map(|m| m.id).collect::<Vec<_>>();
+        let mut q = Queue::default();
+        assert!(q.take().is_empty());
+
+        // An older list that arrives late changes nothing: 2 was taken back.
+        q.set(2, list(&[(1, " one "), (3, "th\u{E0041}ree")]));
+        q.set(1, list(&[(1, "one"), (2, "two")]));
+        let got = q.take();
+        assert_eq!(got.iter().map(|m| (m.id, m.text.as_str(), m.hidden)).collect::<Vec<_>>(), [(1, "one", 0), (3, "three", 1)]);
+        assert!(q.take().is_empty());
+
+        // Sent before the page heard that 1 and 3 were taken: only 4 is new.
+        q.set(3, list(&[(1, "one"), (3, "three"), (4, "four")]));
+        assert_eq!(ids(q.take()), [4]);
+
+        // One that can't be sent holds back what was written after it.
+        let long = "x".repeat(512 * 1024 + 1);
+        q.set(4, list(&[(5, "five"), (6, &long), (7, "seven")]));
+        assert_eq!(ids(q.take()), [5]);
+        assert!(q.take().is_empty());
+        q.set(5, list(&[(7, "seven")]));
+        assert_eq!(ids(q.take()), [7]);
+    }
+
+    #[test]
     fn undo_refuses_a_row_that_isnt_the_cards_change() {
         let e = store::UndoEntry {
             chat_id: Some(4),
@@ -2078,6 +2321,15 @@ mod tests {
         assert_eq!(written, vec!["/etc/nginx/nginx.conf".to_string()]);
         repair(&mut s, chat).unwrap();
         assert_eq!(s.turns(chat).unwrap().len(), 3, "answered once");
+
+        // A run Stop had to leave behind is marked as stopped, on the message
+        // or on the results it was at, and never on an answer.
+        stopped_midway(&mut s, chat).unwrap();
+        let last = s.turns(chat).unwrap().pop().unwrap();
+        assert_eq!(s.turn_ui(chat, last.seq).unwrap()["failed"]["stopped"], true);
+        let seq = s.append_turn(chat, &canon::Turn { role: canon::Role::Assistant, blocks: vec![canon::Block::Text { text: "done".into() }] }, None, None, &serde_json::json!({"text": "done"})).unwrap();
+        stopped_midway(&mut s, chat).unwrap();
+        assert!(s.turn_ui(chat, seq).unwrap().get("failed").is_none());
     }
 
     #[test]

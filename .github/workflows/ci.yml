@@ -1,0 +1,125 @@
+name: CI
+
+# The type check, the list of texts and the tests, for every pull request and
+# every commit on main. release.yml builds the installers and runs no tests.
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  # Manual button on the Actions tab, for any branch.
+  workflow_dispatch:
+
+# A pull request's own code runs here (npm's scripts, build scripts, tests),
+# so these jobs can only read the repo, and get no secrets.
+permissions:
+  contents: read
+
+# A new push to a pull request stops the run of the one before. Commits on
+# main are each checked to the end.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+# As in release.yml, and no debug info: without it the tests build faster and
+# take far less of the runner's disk. A panic still names its file and line.
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_TERM_COLOR: "always"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  page:
+    name: Page and texts
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install npm deps
+        run: npm ci
+
+      - name: Type check and bundle
+        run: npm run build
+
+      # Fails on a translation no code uses any more and on a {name} that
+      # differs from the English; a missing translation is only reported.
+      # en.json is written by this script, so it must come out as committed.
+      - name: Check the texts
+        run: |
+          npm run i18n
+          git diff --exit-code -- src/i18n/en.json
+
+  tests:
+    name: Tests (${{ matrix.os_name }})
+    strategy:
+      # Many tests are for one system only, so each runs to the end.
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-latest
+            os_name: Windows
+          - platform: macos-latest
+            os_name: macOS
+          # The one release.yml builds on.
+          - platform: ubuntu-22.04
+            os_name: Linux
+    runs-on: ${{ matrix.platform }}
+    timeout-minutes: 90
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # the stable branch, as of 2026-10-20
+        with:
+          toolchain: stable
+
+      - name: Cache cargo registry + target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: src-tauri
+
+      # What release.yml installs to build the app, less what only its
+      # packages need, and the login shells that tests try where they are
+      # installed: the app's commands go through the account's own.
+      - name: Install Linux deps
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libsoup-3.0-dev \
+            libjavascriptcoregtk-4.1-dev \
+            fish tcsh zsh
+
+      # The app as it ships. The tests are built with crates of their own
+      # (Cargo.toml's dev-dependencies), so they also compile where the app
+      # itself no longer does.
+      - name: Check the app
+        working-directory: src-tauri
+        run: cargo check --locked
+
+      # The app's tests, and those of the vendored crates that have some
+      # (src-tauri/vendor). --lib: the app's main.rs only starts the library.
+      - name: Run the tests
+        working-directory: src-tauri
+        env:
+          # A test program built with MSVC doesn't start by itself (see there).
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER: node ${{ github.workspace }}/scripts/windows-test-runner.mjs
+        run: cargo test --locked --no-fail-fast --lib -p submarine -p vnc-rs -p ironrdp-rdpdr-native

@@ -15,6 +15,19 @@ Submarine's VNC tab uses (`src/vnc_client.rs`). MIT OR Apache-2.0 (`LICENSE-MIT`
    it now counts the server's late answer to that request (reason "this client", nothing pending) as
    knowing it. Before, the session could never resize again. Tested in `resize.rs`
    (`the_late_answer_to_a_timed_out_resize_lets_the_next_one_go`).
+3. The ZRLE decoder reads from a buffer of 16 KiB (`BufferedZlib` in `src/codec/zlib.rs`, used by
+   `src/codec/zrle.rs`). It called the inflater for each pixel and each run length. A full 1920×1080 update of
+   raw tiles took 108 ms instead of 182 (medians of 15, release build). Data left over after an update is an
+   error, as leftover input was. Tested in `src/codec/zrle/tests.rs`.
+4. A screen may have 4096×4096 pixels in all (`src/limits.rs`), so a 5K one or two 4K ones side by side open;
+   the library stopped at 3840×2160. A larger one is an error that says so (`VncError::ScreenTooLarge`).
+5. The two directions of the connection run at once (`src/client/connection.rs`,
+   `async_connection_process_loop`). The library read nothing while it sent, so a long paste to a server that
+   reads nothing while it sends its picture (x11vnc) stood still until the server gave up. Tested in
+   `src/client/connection/tests.rs`.
+
+Submarine doesn't offer TRLE: `src/codec/trle.rs` reads it as if it were ZRLE without the compression (a length
+first, tiles of 64×64), which isn't what RFC 6143 says, so a server that chose it ended the session.
 
 Not copied: the crate's `tests/` folder and examples (its `[[test]]` and dev-dependencies are left out of
 `Cargo.toml`, which is written out by hand from the published one). The unit tests inside `src/` are kept.

@@ -22,7 +22,8 @@ pub enum Route {
     #[default]
     System,
     Direct,
-    /// `http://`, `https://`, `socks5://` or `socks5h://` proxy.
+    /// `http://`, `https://`, `socks5://` or `socks5h://` proxy. The two SOCKS
+    /// ones are the same: the proxy looks the provider's name up.
     Manual { url: String },
     /// Through the open SSH session of a saved server (`route.rs`). The
     /// provider sees the server's address, not this device's.
@@ -164,15 +165,23 @@ impl reqwest::dns::Resolve for LocalOnly {
 pub fn client(base: &str, via: &Via) -> Result<reqwest::Client, String> {
     let mut b = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
+        // A connection whose other end vanished (sleep, another network, a
+        // router that forgot it) is found out in under a minute, and one that
+        // was idle isn't used again: a request on it would wait for an answer
+        // to the end of its time.
+        .tcp_keepalive(Duration::from_secs(20))
+        .tcp_keepalive_interval(Duration::from_secs(10))
+        .tcp_keepalive_retries(3)
+        .pool_idle_timeout(Duration::from_secs(30))
         .user_agent(concat!("submarine-app/", env!("CARGO_PKG_VERSION")))
         .redirect(reqwest::redirect::Policy::none());
     let plain = plain_http(base);
     match via {
-        Via::Proxy(url) => b = b.proxy(reqwest::Proxy::all(url).map_err(|e| format!("[AI] BAD_PROXY: {e}"))?),
+        Via::Proxy(url) => b = b.proxy(crate::http_proxy::by_name(url).map_err(|e| format!("[AI] BAD_PROXY: {e}"))?),
         Via::Direct => b = b.no_proxy(),
         // A server on this machine or network is reached directly.
         Via::System if plain || crate::cloud_config::base_is_loopback(base) => b = b.no_proxy(),
-        Via::System => {}
+        Via::System => b = crate::http_proxy::system(b, base),
     }
     if plain && !matches!(via, Via::Proxy(_)) {
         b = b.dns_resolver(Arc::new(LocalOnly));

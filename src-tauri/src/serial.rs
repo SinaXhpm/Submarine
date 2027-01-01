@@ -498,10 +498,18 @@ mod desktop {
 
     /// All of `data` to the port, a piece at a time while flow control holds
     /// it back, unless the port is to close meanwhile.
-    fn write_all(port: &mut dyn serialport::SerialPort, mut data: &[u8], stop: &AtomicBool) -> std::io::Result<()> {
+    pub(super) fn write_all(port: &mut (impl std::io::Write + ?Sized), mut data: &[u8], stop: &AtomicBool) -> std::io::Result<()> {
         while !data.is_empty() {
             match port.write(data) {
-                Ok(0) => return Err(ErrorKind::WriteZero.into()),
+                // Held back for as long as a write may wait: Unix says so with
+                // TimedOut, Windows with a write of nothing.
+                Ok(0) => {
+                    if stop.load(Ordering::SeqCst) {
+                        return Err(ErrorKind::TimedOut.into());
+                    }
+                    // Should a driver say it at once, this doesn't spin.
+                    std::thread::sleep(Duration::from_millis(1));
+                }
                 Ok(n) => data = &data[n..],
                 Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::Interrupted | ErrorKind::WouldBlock) => {
                     if stop.load(Ordering::SeqCst) {
@@ -512,6 +520,52 @@ mod desktop {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]
+mod held_back_tests {
+    use super::desktop::write_all;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// A port whose far end holds the line for the first `held` writes, as
+    /// Windows tells it: nothing written, and no error.
+    struct Held {
+        held: usize,
+        got: Vec<u8>,
+        stop_at: Option<(usize, &'static AtomicBool)>,
+    }
+
+    impl std::io::Write for Held {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            if self.held > 0 {
+                self.held -= 1;
+                if let Some((_, stop)) = self.stop_at.filter(|(at, _)| *at == self.held) {
+                    stop.store(true, Ordering::SeqCst);
+                }
+                return Ok(0);
+            }
+            let n = data.len().min(3);
+            self.got.extend_from_slice(&data[..n]);
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn flow_control_delays_a_write_and_does_not_end_the_port() {
+        let mut port = Held { held: 5, got: Vec::new(), stop_at: None };
+        write_all(&mut port, b"show version\r", &AtomicBool::new(false)).unwrap();
+        assert_eq!(port.got, b"show version\r");
+    }
+
+    #[test]
+    fn a_write_held_back_ends_when_the_port_is_to_close() {
+        static STOP: AtomicBool = AtomicBool::new(false);
+        let mut port = Held { held: usize::MAX, got: Vec::new(), stop_at: Some((usize::MAX - 4, &STOP)) };
+        assert!(write_all(&mut port, b"x", &STOP).is_err());
     }
 }
 

@@ -10,6 +10,7 @@ pub mod openai;
 pub mod profile;
 
 use super::canon::{Target, Turn};
+use super::chatgpt;
 use super::sse;
 use profile::Profile;
 use serde::{Deserialize, Serialize};
@@ -24,6 +25,9 @@ pub enum Kind {
     Anthropic,
     #[serde(rename = "openai")]
     OpenAi,
+    /// OpenAI's Responses API on the user's ChatGPT plan: signed in to, not
+    /// given a key (`chatgpt.rs`).
+    ChatGpt,
     Compat,
 }
 
@@ -32,6 +36,7 @@ impl Kind {
         match self {
             Kind::Anthropic => "anthropic",
             Kind::OpenAi => "openai",
+            Kind::ChatGpt => "chatgpt",
             Kind::Compat => "compat",
         }
     }
@@ -40,6 +45,7 @@ impl Kind {
         match s {
             "anthropic" => Some(Kind::Anthropic),
             "openai" => Some(Kind::OpenAi),
+            "chatgpt" => Some(Kind::ChatGpt),
             "compat" => Some(Kind::Compat),
             _ => None,
         }
@@ -48,7 +54,7 @@ impl Kind {
 
 /// Where one provider's requests go, with its key. Two are equal when a
 /// request would go out the same way with either.
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Endpoint {
     pub kind: Kind,
     pub profile: Profile,
@@ -64,6 +70,7 @@ impl Endpoint {
         match self.kind {
             Kind::Anthropic => Target::Anthropic,
             Kind::OpenAi => Target::OpenAi,
+            Kind::ChatGpt => Target::ChatGpt,
             Kind::Compat => Target::Compat(self.profile),
         }
     }
@@ -91,8 +98,9 @@ fn yes() -> bool {
     true
 }
 
-/// What an Anthropic model takes, from `GET /v1/models/{id}`. Unknown fields
-/// mean the request sends the setting and lets a 400 decide.
+/// What a model takes: an Anthropic one, from `GET /v1/models/{id}`, or one of
+/// a ChatGPT plan, from the list of its models. Unknown fields mean the
+/// request sends the setting and lets a 400 decide.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ModelCaps {
     pub adaptive: Option<bool>,
@@ -215,6 +223,10 @@ impl ProviderError {
 
     /// Worth trying again before any of the reply arrived.
     pub fn retryable(&self) -> bool {
+        // A ChatGPT plan's limit lasts hours, not seconds.
+        if self.kind == "subscription_sharing_usage_limit_exceeded" {
+            return false;
+        }
         match self.status {
             Some(s) => matches!(s, 408 | 429 | 500 | 502 | 503 | 504 | 529),
             None => matches!(self.kind.as_str(), "connection" | "overloaded_error"),
@@ -243,6 +255,12 @@ impl ProviderError {
     /// request id. Never a header; a key the provider quoted is taken out
     /// first (`without_key`).
     pub fn to_user(&self) -> String {
+        if let Some(told) = chatgpt::plan_error(&self.kind) {
+            return match &self.request_id {
+                Some(id) => format!("{told} [request {id}]"),
+                None => told.to_string(),
+            };
+        }
         let mut s = match self.status {
             Some(401) => "[AI] KEY_REJECTED: the provider rejected the API key".to_string(),
             Some(st) => format!("[AI] PROVIDER_ERROR {st}"),
@@ -291,10 +309,13 @@ pub fn parse_error(status: u16, body: &str, request_id: Option<String>, retry_af
         .or_else(|| v.get("message").and_then(Value::as_str))
         .map(str::to_string)
         .unwrap_or_else(|| body.chars().take(300).collect());
-    let kind = err
-        .get("type")
-        .and_then(Value::as_str)
-        .or_else(|| err.get("code").and_then(Value::as_str))
+    // What a ChatGPT plan refuses is in the code; its type only says of which
+    // sort the error is.
+    let code = err.get("code").and_then(Value::as_str);
+    let kind = code
+        .filter(|c| chatgpt::plan_error(c).is_some())
+        .or_else(|| err.get("type").and_then(Value::as_str))
+        .or(code)
         .unwrap_or("")
         .to_string();
     let request_id = request_id.or_else(|| v.get("request_id").and_then(Value::as_str).map(str::to_string));
@@ -304,7 +325,7 @@ pub fn parse_error(status: u16, body: &str, request_id: Option<String>, retry_af
 pub fn build(ep: &Endpoint, req: &Request) -> Result<HttpRequest, String> {
     match ep.kind {
         Kind::Anthropic => anthropic::build(ep, req),
-        Kind::OpenAi => openai::build(ep, req),
+        Kind::OpenAi | Kind::ChatGpt => openai::build(ep, req),
         Kind::Compat => compat::build(ep, req),
     }
 }
@@ -313,7 +334,7 @@ pub fn build(ep: &Endpoint, req: &Request) -> Result<HttpRequest, String> {
 pub fn droppable(kind: Kind) -> &'static [(&'static str, &'static str)] {
     match kind {
         Kind::Anthropic => anthropic::DROPPABLE,
-        Kind::OpenAi => openai::DROPPABLE,
+        Kind::OpenAi | Kind::ChatGpt => openai::DROPPABLE,
         Kind::Compat => compat::DROPPABLE,
     }
 }
@@ -338,7 +359,7 @@ impl Parser {
     pub fn new(kind: Kind) -> Self {
         match kind {
             Kind::Anthropic => Parser::Anthropic(anthropic::Parser::default()),
-            Kind::OpenAi => Parser::OpenAi(openai::Parser::default()),
+            Kind::OpenAi | Kind::ChatGpt => Parser::OpenAi(openai::Parser::default()),
             Kind::Compat => Parser::Compat(compat::Parser::default()),
         }
     }
@@ -376,7 +397,9 @@ pub fn effort_levels(ep: &Endpoint, caps: Option<&ModelCaps>) -> Vec<String> {
         Kind::Anthropic => caps
             .and_then(|c| c.efforts.clone())
             .unwrap_or_else(|| ["low", "medium", "high", "xhigh", "max"].iter().map(|s| s.to_string()).collect()),
-        Kind::OpenAi => ["none", "minimal", "low", "medium", "high", "xhigh", "max"].iter().map(|s| s.to_string()).collect(),
+        Kind::OpenAi | Kind::ChatGpt => caps
+            .and_then(|c| c.efforts.clone())
+            .unwrap_or_else(|| ["none", "minimal", "low", "medium", "high", "xhigh", "max"].iter().map(|s| s.to_string()).collect()),
         Kind::Compat => ep.profile.effort_levels().iter().map(|s| s.to_string()).collect(),
     }
 }
@@ -407,6 +430,17 @@ mod tests {
         assert!(plain.retryable());
         let k = parse_error(401, r#"{"error":"invalid key"}"#, None, None);
         assert!(k.to_user().starts_with("[AI] KEY_REJECTED"));
+    }
+
+    #[test]
+    fn a_chatgpt_plans_limit_is_said_plainly_and_not_tried_again() {
+        let e = parse_error(429, r#"{"error":{"message":"x","type":"rate_limit_error","code":"subscription_sharing_usage_limit_exceeded"}}"#, Some("req_1".into()), None);
+        assert!(!e.retryable());
+        assert!(e.to_user().starts_with("[AI] CHATGPT_LIMIT: ") && e.to_user().ends_with("[request req_1]"), "{}", e.to_user());
+        let busy = parse_error(503, r#"{"error":{"message":"x","type":"server_error","code":"subscription_sharing_usage_unavailable"}}"#, None, None);
+        assert!(busy.retryable());
+        // Any other code leaves the type as it was.
+        assert_eq!(parse_error(429, r#"{"error":{"message":"x","type":"rate_limit_error","code":"slow_down"}}"#, None, None).kind, "rate_limit_error");
     }
 
     #[test]

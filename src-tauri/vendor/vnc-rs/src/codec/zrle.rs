@@ -3,9 +3,9 @@ use std::future::Future;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tracing::error;
 
-use super::{initialized_vec, zlib::ZlibReader};
+use super::{initialized_vec, zlib::BufferedZlib};
 
-fn read_run_length(reader: &mut ZlibReader, remaining: usize) -> Result<usize, VncError> {
+fn read_run_length(reader: &mut BufferedZlib, remaining: usize) -> Result<usize, VncError> {
     let mut run_length_part;
     let mut run_length = 1;
     loop {
@@ -22,7 +22,7 @@ fn read_run_length(reader: &mut ZlibReader, remaining: usize) -> Result<usize, V
 }
 
 fn copy_true_color(
-    reader: &mut ZlibReader,
+    reader: &mut BufferedZlib,
     pixels: &mut Vec<u8>,
     pad: bool,
     compressed_bpp: usize,
@@ -83,7 +83,7 @@ impl Decoder {
         let mut zlib_data = initialized_vec(data_len);
         input.read_exact(&mut zlib_data).await?;
         let decompressor = self.decompressor.take().ok_or(VncError::InvalidImageData)?;
-        let mut reader = ZlibReader::new(decompressor, &zlib_data);
+        let mut reader = BufferedZlib::new(decompressor, &zlib_data);
 
         let bpp = format.bits_per_pixel as usize / 8;
         let pixel_mask = if format.true_color_flag != 0 {
