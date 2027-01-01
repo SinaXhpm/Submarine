@@ -1,0 +1,69 @@
+name: iOS release check
+
+# A try of the release in Apple's simulator (iOS 27), on a branch of its own.
+# Gets no secret, signs nothing for Apple and uploads nothing to them.
+on:
+  push:
+    branches:
+      - test/ios-release-060
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-release-check
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_TERM_COLOR: "never"
+  RUNTIME: "27.2"
+
+jobs:
+  try:
+    runs-on: xcode-27
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: skarol/duoctl
+          ref: c6ff3e961a9858fb061907448e702d7d1617dc4a
+          path: duoctl
+          persist-credentials: false
+      - name: Use Xcode 27
+        shell: bash
+        run: |
+          XC="$(ls -d /Applications/Xcode_27.2*.app | sort -V | head -1)"
+          sudo xcode-select -s "$XC"; xcodebuild -version
+          echo "XCODE_NAME=$(basename "$XC" .app)" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 20
+          cache: npm
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # the stable branch, as of 2026-10-20
+        with:
+          toolchain: stable
+          targets: aarch64-apple-ios-sim
+          components: llvm-tools
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: src-tauri
+          key: ios-sim-${{ env.XCODE_NAME }}
+          cache-on-failure: true
+      - name: Build
+        shell: bash
+        run: bash sim-test/build.sh
+      - name: Use it
+        shell: bash
+        run: |
+          NAME=iphone PHONE=phone TYPE="iPhone 18 Pro" bash sim-test/try.sh
+          ! grep -hE 'NEVER ANSWERED|STEP FAILED' out/*.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: out
+          path: out
