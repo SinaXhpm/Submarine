@@ -174,6 +174,7 @@ Most SSH clients feel like they were built a decade ago and never updated. Subma
 - **Autostart**: flag a server and it opens and connects when the app launches
 - **Per-server notes** and **per-server commands** (or commands for all servers); a command can be **secret** (hidden until you show it, and run, never pasted) and carry **tags**
 - **Folders in the Library**: a tag is a folder, and `Web/Nginx` is a folder in another one. Search in one folder or in all of them, drag a command onto a folder, rename a folder with everything in it, give a folder a colour and an icon
+- **Variables in commands**: `systemctl restart {{service:nginx}}` asks for `service` when you run or paste it, with `nginx` filled in, and shows the finished command before it is sent; `{{service}}` has no default
 - **Import and export commands** as CSV or JSON, with their titles, tags and folders; commands you already have aren't added twice, and secret ones are only written to a file when you tick them
 
 ### Login methods
