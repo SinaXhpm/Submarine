@@ -14,7 +14,7 @@ const RELEASES_URL = `${REPO_URL}/releases`;
 const APP_STORE_URL = "https://apps.apple.com/app/id6825098521";
 const ISSUES_URL = `${REPO_URL}/issues`;
 const ECHOES = "https://echoes.sinaxhpm.com";
-const POLICY_DATE = "2026-12-29";
+const POLICY_DATE = "2027-01-01";
 // The date at the top of the terms of use.
 const TERMS_DATE = "2026-11-14";
 

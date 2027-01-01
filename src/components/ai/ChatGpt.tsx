@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { ExternalLink, Loader2 } from "lucide-react";
 import { useConfirm } from "../../ui/confirm";
@@ -46,27 +46,50 @@ export const PlanNote = ({ className = "" }: { className?: string }) => (
 /** A sign-in under way: the provider that signs in again, or "new". */
 export type Waiting = number | "new" | null;
 
+type Done = { current: (p: ProviderView) => void | Promise<void> };
+
+// The one sign-in there can be, kept outside the views: the browser is where
+// the user is, and a view that is closed and opened again meanwhile still shows
+// it, with its Cancel, and is told when it is done.
+let signIn: { waiting: Waiting; error: string | null } = { waiting: null, error: null };
+const redraws = new Set<() => void>();
+const views = new Set<Done>();
+const nowSignIn = (next: typeof signIn) => {
+  signIn = next;
+  redraws.forEach((redraw) => redraw());
+};
+const watchSignIn = (redraw: () => void) => {
+  redraws.add(redraw);
+  return () => { redraws.delete(redraw); };
+};
+// A second sign-in takes the first one's place, whose end then says nothing.
+let turn = 0;
+
 /**
- * Runs the sign-in. `onDone` gets the provider once it is signed in. A view
- * that goes away meanwhile doesn't end it: the browser is where the user is.
+ * Runs the sign-in. `onDone` gets the provider once one is signed in, also
+ * when another view started it. A view that goes away meanwhile doesn't end it.
  */
-export const useChatGptSignIn = (onDone: (p: ProviderView) => void | Promise<void>) => {
+export const useChatGptSignIn = (onDone: Done["current"]) => {
   const confirm = useConfirm();
-  const [waiting, setWaiting] = useState<Waiting>(null);
-  const [error, setError] = useState<string | null>(null);
+  const { waiting, error } = useSyncExternalStore(watchSignIn, () => signIn);
   const done = useRef(onDone);
   done.current = onDone;
-  // A second sign-in takes the first one's place, whose end then says nothing.
-  const turn = useRef(0);
+  useEffect(() => {
+    views.add(done);
+    return () => {
+      views.delete(done);
+      // What went wrong has been read.
+      if (views.size === 0 && signIn.waiting === null) signIn = { waiting: null, error: null };
+    };
+  }, []);
 
   const start = async (id: number | null, route: Route | null = null) => {
-    const mine = ++turn.current;
-    setWaiting(id ?? "new");
-    setError(null);
+    const mine = ++turn;
+    nowSignIn({ waiting: id ?? "new", error: null });
     try {
       const { provider, welcome } = await ai.chatgptSignIn(id, route);
-      await done.current(provider);
-      if (mine === turn.current) setWaiting(null);
+      await Promise.all([...new Set([done, ...views])].map((view) => view.current(provider)));
+      if (mine === turn) nowSignIn({ waiting: null, error: null });
       if (welcome) {
         await confirm({
           title: "You're using your ChatGPT plan",
@@ -77,12 +100,11 @@ export const useChatGptSignIn = (onDone: (p: ProviderView) => void | Promise<voi
         });
       }
     } catch (e) {
-      if (mine !== turn.current) return;
-      setWaiting(null);
-      if (chatGptError(e) !== "CHATGPT_CANCELLED") setError(errText(e));
+      if (mine !== turn) return;
+      nowSignIn({ waiting: null, error: chatGptError(e) !== "CHATGPT_CANCELLED" ? errText(e) : null });
     }
   };
-  return { waiting, error, start, clearError: () => setError(null) };
+  return { waiting, error, start, clearError: () => nowSignIn({ ...signIn, error: null }) };
 };
 
 /** While the browser has the sign-in. `again`: a provider that was signed in before. */

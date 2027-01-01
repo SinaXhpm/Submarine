@@ -1867,10 +1867,13 @@ const TerminalView = ({
       // To the broadcast's other sessions the same way, each wrapped or not as
       // the program there wants it: this one's markers would be typed text to
       // a plain sh, and every line after them a command.
+      // One line that waits at the prompt here waits there too: a line break
+      // at its end would run it at once in a plain sh, with nothing asked.
       const typed = text.replace(/\r?\n/g, '\r');
+      const waits = lines.length === 1 && term.modes.bracketedPasteMode;
       for (const tid of broadcastTargets()) {
-        const data = takesPasteAsBlock.get(tid)?.() ? `\x1b[200~${typed}\x1b[201~` : typed;
-        writeTerminal(tid, Array.from(new TextEncoder().encode(data)));
+        const data = takesPasteAsBlock.get(tid)?.() ? `\x1b[200~${typed}\x1b[201~` : waits ? typed.replace(/\r$/, '') : typed;
+        if (data) writeTerminal(tid, Array.from(new TextEncoder().encode(data)));
       }
       if (toast) notify(t('Pasted'));
     };

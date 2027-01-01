@@ -78,6 +78,9 @@ pub(crate) struct TestServer {
     /// runner says process number 4242; the script that is to end it is
     /// answered with this ("gone" ends the command, "left" doesn't).
     refuses_signals: Option<&'static str>,
+    /// With `refuses_signals`: signals are passed on after all, and end the sh
+    /// that is to read a script. The command takes its time.
+    signals_end_scripts: bool,
     told_to_end: Arc<tokio::sync::Notify>,
     /// The scripts such a server was sent on stdin, whole, and those on their way.
     pub scripts: Arc<std::sync::Mutex<Vec<String>>>,
@@ -189,6 +192,12 @@ impl TestServer {
     /// finds it "gone" or "left" (see `refuses_signals`).
     pub(crate) fn refusing_signals(found: &'static str) -> Self {
         Self { refuses_signals: Some(found), ..Self::default() }
+    }
+
+    /// A server that passes signals on, and a command that takes its time to
+    /// end: the script that looks for it finds it "gone" or "left".
+    pub(crate) fn slow_to_end(found: &'static str) -> Self {
+        Self { signals_end_scripts: true, ..Self::refusing_signals(found) }
     }
 
     /// A server that never answers a channel open.
@@ -670,6 +679,10 @@ impl server::Handler for TestServer {
         }
         if let Some(script) = self.script_in.get_mut(&channel) {
             script.extend_from_slice(data);
+            // Run as it comes, before the script.
+            if data == b"echo SUB_UP\n" {
+                session.data(channel, b"SUB_UP\n".to_vec())?;
+            }
         }
         Ok(())
     }
@@ -740,8 +753,13 @@ impl server::Handler for TestServer {
         Ok(())
     }
 
-    async fn signal(&mut self, channel: ChannelId, _signal: russh::Sig, _session: &mut Session) -> Result<(), Self::Error> {
+    async fn signal(&mut self, channel: ChannelId, signal: russh::Sig, session: &mut Session) -> Result<(), Self::Error> {
         self.signals.fetch_add(1, Ordering::SeqCst);
+        if self.signals_end_scripts && self.script_in.remove(&channel).is_some() {
+            session.exit_signal_request(channel, signal, false, "", "")?;
+            session.eof(channel)?;
+            session.close(channel)?;
+        }
         if let Some(kill) = self.kill.remove(&channel) {
             kill.notify_one();
         }

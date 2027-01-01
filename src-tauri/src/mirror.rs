@@ -166,6 +166,9 @@ pub struct DryRunEntry {
     pub size: u64,
     /// "upload-new" | "upload-modified" | "download-new" | "download-modified"
     pub action: String,
+    /// For a download, the file here as the scan found it; `None`: there was none.
+    #[serde(skip)]
+    here: Option<Stamp>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -934,6 +937,10 @@ async fn sftp_stream_file(sftp: &SftpSession, local: &Path, tmp: &str, attrs: Fi
     Ok(())
 }
 
+/// Why a download didn't take the place of the file here.
+const EDITED_HERE: &str = "This file was made or changed on this device after the mirror had looked at it, \
+so the server's copy wasn't put over it.";
+
 /// Stream a remote file down into a local path. Mirror image of
 /// `sftp_upload_file`: chunked read so big files don't sit in RAM, parent
 /// directory created on demand. After a successful pull we stamp the
@@ -941,13 +948,21 @@ async fn sftp_stream_file(sftp: &SftpSession, local: &Path, tmp: &str, attrs: Fi
 /// see the local copy as "newer" (it was just created — wall-clock now —
 /// even though its contents are exactly the remote's older bytes).
 /// `most`: the bytes after which it is stopped (`crate::most_bytes`).
+/// `was`: the file here as the scan found it. One that was made or edited since
+/// stays (`EDITED_HERE`): a first sync can take hours, and its downloads wrote
+/// over what was saved here meanwhile.
 async fn sftp_download_file(
     sftp: &SftpSession,
     remote: &str,
     local: &Path,
     remote_mtime_secs: Option<u64>,
     most: u64,
+    was: Option<Stamp>,
 ) -> Result<(), String> {
+    let edited = || async { tokio::fs::metadata(local).await.is_ok_and(|now| Some(stamp_of(&now)) != was) };
+    if edited().await {
+        return Err(EDITED_HERE.into());
+    }
     // The root passed the path policy; what the server has under it hasn't: a
     // mirror of the home folder and a remote `.config/autostart`, say.
     crate::check_incoming_path(local)?;
@@ -1007,6 +1022,10 @@ async fn sftp_download_file(
         return Err(format!("local flush: {}", e));
     }
     drop(f);
+    if edited().await {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(EDITED_HERE.into());
+    }
     if let Err(e) = tokio::fs::rename(&tmp_path, local).await {
         let _ = tokio::fs::remove_file(&tmp_path).await;
         return Err(format!("local rename {:?} -> {:?}: {}", tmp_path, local, e));
@@ -2303,7 +2322,10 @@ async fn walk_local(
                     continue;
                 }
             };
-            out.push(DryRunEntry { path: rel, size, action: action.into() });
+            // Asked of the file itself, as the download does: on Windows a
+            // folder's listing can be behind, and every one would look edited.
+            let here = if action == "download-modified" { tokio::fs::metadata(&path).await.ok().map(|now| stamp_of(&now)) } else { None };
+            out.push(DryRunEntry { path: rel, size, action: action.into(), here });
             *total = total.saturating_add(size);
         }
     }
@@ -2795,7 +2817,7 @@ fn remote_only(tree: &RemoteTree, filter: &Filter, seen: &HashSet<String>, out: 
             continue;
         }
         let size = attr.size.unwrap_or(0);
-        out.push(DryRunEntry { path: rel.clone(), size, action: "download-new".into() });
+        out.push(DryRunEntry { path: rel.clone(), size, action: "download-new".into(), here: None });
         *total = total.saturating_add(size);
     }
 }
@@ -3163,7 +3185,7 @@ async fn run_mirror(
                     let there = sftp.metadata(remote_path.as_str()).await.ok();
                     let mtime = there.as_ref().and_then(|a| a.mtime).map(u64::from);
                     let most = there.and_then(|a| a.size).map_or(crate::DOWNLOAD_DIR_MAX_BYTES, crate::most_bytes);
-                    sftp_download_file(&sftp, &remote_path, &local_path, mtime, most).await.map(|()| Sent::Yes)
+                    sftp_download_file(&sftp, &remote_path, &local_path, mtime, most, entry.here).await.map(|()| Sent::Yes)
                 } else {
                     sftp_upload_file(&sftp, &uploads, &local_path, &remote_path, is_new).await
                 };
@@ -3241,15 +3263,25 @@ async fn run_mirror(
                              Some(format!("{} ({} bytes)", entry.action, entry.size)));
                 }
                 Err(e) => {
+                    // A mirror that goes on to watch sends it after this sync:
+                    // it isn't as `known` has it (see `not_sent`). It counts
+                    // as failed only when that fails too.
+                    let later = !once && (!is_download || e == EDITED_HERE);
+                    if later && !is_download {
+                        known.remove(&entry.path);
+                    }
                     {
                         let mut s = status.lock().await;
                         s.transfer_done = s.transfer_done.saturating_add(1);
-                        s.failed = s.failed.saturating_add(1);
+                        if !later {
+                            s.failed = s.failed.saturating_add(1);
+                        }
                     }
                     emit_update(&app, &status.lock().await.clone()).await;
-                    emit_log(&app, &session_id, &mirror_id, "error",
+                    emit_log(&app, &session_id, &mirror_id, if later { "warn" } else { "error" },
                              if is_download { "download-fail" } else { "upload-fail" },
-                             Some(entry.path.clone()), Some(e));
+                             Some(entry.path.clone()),
+                             Some(if later { format!("{e} (this device's file is sent after the first sync)") } else { e }));
                 }
             }
             // Refill the slot the finished task vacated.
@@ -3352,6 +3384,9 @@ async fn run_mirror(
     }
 
     loop {
+        if std::mem::take(&mut held.look) {
+            turns.look = Some(Instant::now() + Held::AGAIN);
+        }
         let next_look = held.next_look();
         let others_wait = !backlog.is_empty() || next_look.is_some_and(|at| at <= Instant::now());
         tokio::select! {
@@ -3469,6 +3504,9 @@ struct Held {
     /// Those that waited long enough, for `batch`: they are sent as they are.
     /// True: they failed before, so this is the last try.
     let_go: HashMap<PathBuf, bool>,
+    /// A folder couldn't be made on the server. The watcher names one that was
+    /// moved here once, so what is in it is looked for a while later.
+    look: bool,
 }
 
 struct Hold {
@@ -3844,7 +3882,7 @@ impl Watched<'_> {
             while let Some(sent) = going.next().await {
                 self.sent(sent, &mut names, known, held).await;
             }
-            let mut found = self.process_event(links, known, &path, arrived).await?;
+            let mut found = self.process_event(links, known, held, &path, arrived).await?;
             self.count_as_changed(&found);
             // An entry that is in this batch itself gets its turn here, but for
             // a folder that has to be looked into only since, and for a path that
@@ -4089,6 +4127,7 @@ impl Watched<'_> {
         &self,
         links: &mut LinksHere,
         known: &mut HashMap<String, Stamp>,
+        held: &mut Held,
         path: &Path,
         arrived: bool,
     ) -> Result<Vec<PathBuf>, String> {
@@ -4116,7 +4155,9 @@ impl Watched<'_> {
                 // first sync. The files in it it takes make it there anyway.
                 if !there && filter.keeps(&rel, true) {
                     if let Err(e) = sftp_mkdir_p(sftp, &remote).await {
-                        self.log("warn", "mkdir-fail", Some(rel), Some(e));
+                        held.look = true;
+                        let again = format!("{e} (what is in it is sent in {} seconds)", Held::AGAIN.as_secs());
+                        self.log("warn", "mkdir-fail", Some(rel), Some(again));
                         return Ok(Vec::new());
                     }
                 }
@@ -4193,6 +4234,13 @@ impl Watched<'_> {
             },
             // Nothing there to delete.
             Err(e) if is_no_such_file(&e) => return,
+            // It may be a folder that holds what this mirror doesn't copy, and
+            // the trash takes it whole. (A delete for good finds out by itself.)
+            Err(e) if spec.soft_delete && no_answer(&e) => {
+                self.note(|s| s.failed = s.failed.saturating_add(1)).await;
+                self.log("warn", "delete-fail", Some(rel), Some(format!("The server didn't answer: {}", sftp_reason(&e))));
+                return;
+            }
             Err(_) => None,
         };
         if is_dir != Some(false) {
@@ -5397,7 +5445,7 @@ mod tests {
                     sftp_upload_file(sftp, uploads, &here, &there, is_new).await.map(|_| ())
                 } else {
                     let time = sftp.metadata(there.as_str()).await.ok().and_then(|a| a.mtime).map(u64::from);
-                    sftp_download_file(sftp, &there, &here, time, u64::MAX).await
+                    sftp_download_file(sftp, &there, &here, time, u64::MAX, e.here).await
                 };
                 match done {
                     Ok(()) => format!("{} {}", e.action, e.path),
@@ -6680,10 +6728,83 @@ mod tests {
         let root = scan_root("endless-file");
         let sftp = Disk { endless: true, ..Disk::default() }.connect().await;
         let here = root.join("a.txt");
-        let download = sftp_download_file(&sftp, "/srv/a.txt", &here, None, 300 * 1024);
+        let download = sftp_download_file(&sftp, "/srv/a.txt", &here, None, 300 * 1024, None);
         let ended = tokio::time::timeout(Duration::from_secs(30), download).await.expect("stopped by itself");
         assert_eq!(ended.unwrap_err(), crate::PAST_ITS_SIZE);
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0, "no part of it is left");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    // A first sync can take hours, and what was saved here meanwhile was lost
+    // when the file's turn came.
+    #[tokio::test]
+    async fn a_download_leaves_what_was_edited_here_since_the_scan() {
+        let root = scan_root("edited-since");
+        let disk = Disk::default();
+        for name in ["both", "same", "new", "gone"] {
+            disk.put(&format!("/srv/{name}"), "theirs", 200);
+        }
+        for name in ["both", "same", "gone"] {
+            write_at(&root.join(name), "old", 100);
+        }
+        let sftp = disk.connect().await;
+        let (work, _) = scan_on(&sftp, &root, "newer", false).await.unwrap();
+        assert_eq!(work.len(), 4);
+        write_at(&root.join("both"), "mine, just now", 300);
+        write_at(&root.join("new"), "mine too", 300);
+        std::fs::remove_file(root.join("gone")).unwrap();
+        for entry in work {
+            let done = sftp_download_file(&sftp, &format!("/srv/{}", entry.path), &root.join(&entry.path), Some(200), u64::MAX, entry.here).await;
+            let edited = ["both", "new"].contains(&entry.path.as_str());
+            assert_eq!(done, if edited { Err(EDITED_HERE.to_string()) } else { Ok(()) }, "{}", entry.path);
+        }
+        let holds = |name: &str| std::fs::read_to_string(root.join(name)).unwrap();
+        assert_eq!(["both", "new", "same", "gone"].map(holds), ["mine, just now", "mine too", "theirs", "theirs"]);
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 4, "no part file is left");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    // A folder that is moved here is named once, and the server may not answer
+    // just then: nothing in it was ever sent.
+    #[tokio::test]
+    async fn a_folder_that_couldnt_be_made_is_looked_into_later() {
+        let root = scan_root("no-folder");
+        write_at(&root.join("dist/index.html"), "new", 100);
+        let disk = Disk::default();
+        disk.folders.lock().unwrap().insert("/srv".into());
+        let sftp = disk.connect().await;
+        let (spec, filter, status) = (spec_with(&[], &[], "both"), Filter::default(), status());
+        let notes = crate::file_watch::Notes::default();
+        let watched = Watched { app: None, session_id: "s", mirror_id: "m", local_root: &root, spec: &spec, filter: &filter, sftp: &sftp, uploads: &Uploads::default(), status: &status, at_once: 4, folders_at_once: 4, notes: &notes, folds_at: None, trash: Default::default() };
+        let (mut known, mut held) = (HashMap::new(), Held::default());
+        notes.arrivals.add(&root.join("dist"));
+        disk.silent.lock().unwrap().insert("/srv/dist".into());
+        let more = watched.batch(&mut LinksHere::default(), &mut known, &mut held, vec![root.join("dist")]).await.unwrap();
+        assert!(more.is_empty() && disk.holds().is_empty() && held.look);
+
+        disk.silent.lock().unwrap().clear();
+        let paths = watched.not_sent(&known).await;
+        assert_eq!(paths, [root.join("dist").join("index.html")]);
+        watched.batch(&mut LinksHere::default(), &mut known, &mut held, paths).await.unwrap();
+        assert_eq!(disk.holds(), ["/srv/dist/index.html = new"]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    // Without an answer it was taken for no folder, and moved with what the
+    // mirror doesn't copy.
+    #[tokio::test]
+    async fn what_the_server_says_nothing_of_isnt_moved_to_the_trash() {
+        let root = scan_root("unknown-gone");
+        let disk = Disk::default();
+        disk.stock(&["q/1", "q/uploads/theirs"]);
+        let sftp = disk.connect().await;
+        let (spec, status) = (spec_with(&[], &["uploads/"], "both"), status());
+        let filter = Filter::new(&spec).unwrap();
+        let watched = Watched { app: None, session_id: "s", mirror_id: "m", local_root: &root, spec: &spec, filter: &filter, sftp: &sftp, uploads: &Uploads::default(), status: &status, at_once: 4, folders_at_once: 4, notes: &Default::default(), folds_at: None, trash: Default::default() };
+        disk.silent.lock().unwrap().insert("/srv/q".into());
+        bring(&watched, &["q"]).await;
+        assert_eq!((disk.trash(), disk.holds_else().len(), status.lock().await.failed), (Vec::new(), 2, 1));
+        assert!(!disk.folders.lock().unwrap().iter().any(|path| path.contains("trash")), "nothing was tried");
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -7298,7 +7419,7 @@ mod tests {
         let lab = Lab::new(&[("/srv", Dir), ("/srv/x.desktop", File)], &[], &[]).await;
         let root = std::env::temp_dir().join(format!("sub-mirror-policy-{}", std::process::id()));
         let local = root.join(".config").join("autostart").join("x.desktop");
-        let err = sftp_download_file(&lab.sftp, "/srv/x.desktop", &local, None, u64::MAX).await.unwrap_err();
+        let err = sftp_download_file(&lab.sftp, "/srv/x.desktop", &local, None, u64::MAX, None).await.unwrap_err();
         assert!(err.contains("auto-run"), "{}", err);
         assert!(!root.exists());
     }
@@ -7494,7 +7615,7 @@ mod tests {
 
     #[test]
     fn one_way_leaves_the_moves_that_go_that_way() {
-        let entry = |path: &str, size: u64, action: &str| DryRunEntry { path: path.into(), size, action: action.into() };
+        let entry = |path: &str, size: u64, action: &str| DryRunEntry { path: path.into(), size, action: action.into(), here: None };
         let after = |direction| {
             let mut moves = vec![
                 entry("a", 1, "upload-new"),

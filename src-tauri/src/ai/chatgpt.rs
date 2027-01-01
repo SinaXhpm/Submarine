@@ -214,8 +214,18 @@ impl Attempt {
 
 /// The page the browser opens. An account that signed in here before keeps
 /// the client id it was given; one that is signed in without the plan is
-/// asked for its permission again.
-fn authorize_url(base: &str, a: &Attempt, host_id: &str, saved: Option<&ChatGptAccount>) -> Result<String, String> {
+/// asked for its permission again. Past `longest` characters the ID token is
+/// left out: the email address says as well whose sign-in it is.
+fn authorize_url(base: &str, a: &Attempt, host_id: &str, saved: Option<&ChatGptAccount>, longest: usize) -> Result<String, String> {
+    let url = address(base, a, host_id, saved, true)?;
+    if url.len() > longest { address(base, a, host_id, saved, false) } else { Ok(url) }
+}
+
+/// The longest address this system hands a browser. Windows takes 2,081
+/// characters and fails on a longer one, and an ID token alone can be that.
+const LONGEST: usize = if cfg!(windows) { 2_000 } else { usize::MAX };
+
+fn address(base: &str, a: &Attempt, host_id: &str, saved: Option<&ChatGptAccount>, id_token: bool) -> Result<String, String> {
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(a.verifier.as_bytes()));
     let mut url = reqwest::Url::parse(&format!("{base}{AUTHORIZE}")).map_err(|e| e.to_string())?;
     {
@@ -226,7 +236,7 @@ fn authorize_url(base: &str, a: &Attempt, host_id: &str, saved: Option<&ChatGptA
                 q.append_pair("agent_name_hint", "Submarine");
             }
             Some(s) => {
-                if let Some(id) = &s.id_token {
+                if let Some(id) = s.id_token.as_ref().filter(|_| id_token) {
                     q.append_pair("id_token_hint", id);
                 }
                 if let Some(email) = &s.email {
@@ -425,7 +435,7 @@ async fn sign_in(auth: &Auth, generation: u64, again: Option<i64>, route: Route,
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.map_err(|e| format!("[AI] CHATGPT_FAILED: can't listen for the browser on this computer: {e}"))?;
     let port = listener.local_addr().map_err(|e| format!("[AI] CHATGPT_FAILED: {e}"))?.port();
     let attempt = Attempt::new(port);
-    open(&authorize_url(&auth.base, &attempt, &host_id, saved.as_ref())?)?;
+    open(&authorize_url(&auth.base, &attempt, &host_id, saved.as_ref(), LONGEST)?)?;
     let came = match tokio::time::timeout(SIGN_IN_WAIT, wait_for_browser(listener, &attempt.state)).await {
         Ok(r) => r?,
         Err(_) => return Err("[AI] CHATGPT_TIMEOUT: the sign-in wasn't finished in the browser within 10 minutes; try again".into()),
@@ -636,22 +646,31 @@ pub async fn ai_chatgpt_sign_in(app: tauri::AppHandle, db: tauri::State<'_, crat
         None => net::normalize_route(&route.unwrap_or_default()),
     })
     .await?;
-    let auth = Auth::new(&run::via_route(&app, &db, &route, None).await?)?;
 
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let ticket = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let (cancel_now, mut cancelled) = tokio::sync::watch::channel(false);
     // One at a time: a second sign-in takes the first one's place.
     cancel();
+    // Kept before the way out is worked out, or Cancel did nothing until then.
+    if let Ok(mut p) = PENDING.lock() {
+        *p = Some(Pending { id: ticket, url: String::new(), cancel: cancel_now });
+    }
     let opener = app.clone();
     let open = move |url: &str| {
         if let Ok(mut p) = PENDING.lock() {
-            *p = Some(Pending { id: ticket, url: url.to_string(), cancel: cancel_now });
+            if let Some(p) = p.as_mut().filter(|p| p.id == ticket) {
+                p.url = url.to_string();
+            }
         }
         crate::about::open_external_url(opener, url.to_string())
     };
+    let work = async {
+        let auth = Auth::new(&run::via_route(&app, &db, &route, None).await?)?;
+        sign_in(&auth, generation, id, route.clone(), open).await
+    };
     let done = tokio::select! {
-        r = sign_in(&auth, generation, id, route, open) => r,
+        r = work => r,
         _ = async { while !*cancelled.borrow_and_update() { if cancelled.changed().await.is_err() { std::future::pending::<()>().await } } } => Err(CANCELLED.into()),
     };
     if let Ok(mut p) = PENDING.lock() {
@@ -692,7 +711,7 @@ fn to_front(app: &tauri::AppHandle) {
 /// Opens the browser again for the sign-in under way.
 #[tauri::command]
 pub fn ai_chatgpt_reopen(app: tauri::AppHandle) -> Result<(), String> {
-    let url = PENDING.lock().ok().and_then(|p| p.as_ref().map(|p| p.url.clone())).ok_or("[AI] CHATGPT_CANCELLED: no sign-in is under way")?;
+    let url = PENDING.lock().ok().and_then(|p| p.as_ref().map(|p| p.url.clone())).filter(|url| !url.is_empty()).ok_or("[AI] CHATGPT_CANCELLED: no sign-in is under way")?;
     crate::about::open_external_url(app, url)
 }
 
@@ -744,7 +763,7 @@ mod tests {
     #[test]
     fn the_sign_in_page_gets_what_openai_asks_for() {
         let a = Attempt::new(54321);
-        let q = query(&authorize_url(ISSUER, &a, "urn:uuid:x", None).unwrap());
+        let q = query(&authorize_url(ISSUER, &a, "urn:uuid:x", None, 2_000).unwrap());
         for (k, v) in [
             ("client_id", NEW_CLIENT),
             ("agent_name_hint", "Submarine"),
@@ -763,15 +782,22 @@ mod tests {
 
         // An account that was here before: its own client id, no name.
         let again = Attempt::new(1);
-        let q = query(&authorize_url(ISSUER, &again, "h", Some(&account())).unwrap());
+        let q = query(&authorize_url(ISSUER, &again, "h", Some(&account()), 2_000).unwrap());
         assert_eq!((q["client_id"].as_str(), q["id_token_hint"].as_str(), q["login_hint"].as_str()), ("oaiapp_1", "old-id", "a+b@example.com"));
         assert!(!q.contains_key("agent_name_hint") && !q.contains_key("prompt"));
         assert!(a.state != again.state && a.nonce != again.nonce && *a.verifier != *again.verifier);
         // Signed in without the plan: asked again.
-        let q = query(&authorize_url(ISSUER, &again, "h", Some(&ChatGptAccount { scopes: "openid email".into(), ..account() })).unwrap());
+        let q = query(&authorize_url(ISSUER, &again, "h", Some(&ChatGptAccount { scopes: "openid email".into(), ..account() }), 2_000).unwrap());
         assert_eq!(q["prompt"], "consent");
+        // One that makes the address too long for Windows is left out.
+        let long = ChatGptAccount { id_token: Some("x".repeat(1_500).into()), ..account() };
+        let url = authorize_url(ISSUER, &again, "h", Some(&long), 2_000).unwrap();
+        let q = query(&url);
+        assert!(url.len() <= 2_000 && !q.contains_key("id_token_hint"), "{}", url.len());
+        assert_eq!((q["client_id"].as_str(), q["login_hint"].as_str()), ("oaiapp_1", "a+b@example.com"));
+        assert!(query(&authorize_url(ISSUER, &again, "h", Some(&long), usize::MAX).unwrap()).contains_key("id_token_hint"));
         // Signed out: no hint of an ID token.
-        let q = query(&authorize_url(ISSUER, &again, "h", Some(&ChatGptAccount { id_token: None, access_token: None, refresh_token: None, ..account() })).unwrap());
+        let q = query(&authorize_url(ISSUER, &again, "h", Some(&ChatGptAccount { id_token: None, access_token: None, refresh_token: None, ..account() }), 2_000).unwrap());
         assert!(!q.contains_key("id_token_hint") && !q.contains_key("prompt"));
     }
 

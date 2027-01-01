@@ -857,6 +857,14 @@ pub fn drop_questions_but(conn: &Connection, all: &[crate::SyncRecord]) -> Resul
     Ok(())
 }
 
+/// The cloud copy is replaced with what is here: nothing that came from the old
+/// one is asked about any more. A yes to one of its deletions would have taken
+/// the row from every device.
+pub fn drop_all_questions(conn: &Connection) -> Result<(), String> {
+    drop_questions_but(conn, &[])?;
+    conn.execute("DELETE FROM held_deletions", []).map(|_| ()).map_err(|e| format!("[SYNC] QUESTIONS: {e}"))
+}
+
 pub fn drop_question(conn: &Connection, uuid: &str) -> Result<(), String> {
     conn.execute("DELETE FROM held_wipes WHERE uuid = ?1 AND was IS NOT NULL", [uuid])
         .map(|_| ())
@@ -1048,7 +1056,8 @@ pub fn copy_held(conn: &Connection, from_uuid: &str, to_uuid: &str) -> Result<us
 /// database, not only its rows: a trigger of theirs could throw away what
 /// `hold_foreign` writes, a view could stand in for a table, and a held table
 /// of their shaping could refuse rows without a word (`hold` ignores a failed
-/// insert). This app's own triggers are made anew at every open, and it has no
+/// insert). And a question they left open would put in whatever it holds at a yes
+/// that reads like a name. This app's own triggers are made anew at every open, and it has no
 /// views.
 pub fn clear_foreign_schema(conn: &Connection) -> Result<(), String> {
     let found: Vec<(String, String)> = conn
@@ -1059,8 +1068,11 @@ pub fn clear_foreign_schema(conn: &Connection) -> Result<(), String> {
         conn.execute_batch(&format!("DROP {kind} IF EXISTS \"{}\"", name.replace('"', "\"\"")))
             .map_err(|e| format!("[VAULT] FOREIGN_SCHEMA: {e}"))?;
     }
-    conn.execute_batch("DROP TABLE IF EXISTS held_approvals; DROP TABLE IF EXISTS held_scripts; DROP TABLE IF EXISTS lost_links;")
-        .map_err(|e| format!("[VAULT] FOREIGN_SCHEMA: {e}"))
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS held_approvals; DROP TABLE IF EXISTS held_scripts; DROP TABLE IF EXISTS lost_links;
+         DROP TABLE IF EXISTS held_wipes; DROP TABLE IF EXISTS held_deletions;",
+    )
+    .map_err(|e| format!("[VAULT] FOREIGN_SCHEMA: {e}"))
 }
 
 /// A profile file from somewhere else, at its first unlock: nothing in it has
@@ -1607,6 +1619,24 @@ mod tests {
         // The app's own triggers are back at work.
         conn.execute("DELETE FROM servers WHERE uuid='u1'", []).unwrap();
         assert!(held_for(&conn, "u1").is_empty());
+    }
+
+    /// A yes to such a question puts in what it holds, with nothing held of it.
+    #[test]
+    fn a_foreign_file_brings_no_open_questions() {
+        let conn = with_allowed_server();
+        conn.execute_batch(
+            "INSERT INTO held_wipes(uuid, entity_type, updated_at, blob, since, was) VALUES('u1', 'servers', '9', 'theirs', 0, 'x');
+             INSERT INTO held_deletions(uuid, entity_type, updated_at, since) VALUES('u2', 'servers', '9', 0);",
+        )
+        .unwrap();
+        clear_foreign_schema(&conn).unwrap();
+        create_schema(&conn).unwrap();
+        for table in ["held_wipes", "held_deletions"] {
+            let left: i64 = conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0)).unwrap();
+            assert_eq!(left, 0, "{table}");
+        }
+        conn.prepare("SELECT was FROM held_wipes").unwrap();
     }
 
     #[test]

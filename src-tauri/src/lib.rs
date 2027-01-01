@@ -7995,6 +7995,12 @@ mod sync_engine_tests {
         assert_eq!((questions(&q.0), collect_local_records(&q.0, &KEY, "").unwrap().len()), (1, 0));
         approvals::drop_questions_but(&q.0, &[]).unwrap();
         assert_eq!((questions(&q.0), collect_local_records(&q.0, &KEY, "").unwrap().len()), (0, 1));
+        // The user has the cloud copy replaced: also its deletions are over.
+        q.0.execute("INSERT INTO held_deletions(uuid, entity_type, updated_at, since) SELECT uuid, 'servers', 'z', 0 FROM servers", []).unwrap();
+        approvals::drop_questions_but(&q.0, &[]).unwrap();
+        assert_eq!(count(&q.0, "held_deletions"), 1, "a sync in full leaves them");
+        approvals::drop_all_questions(&q.0).unwrap();
+        assert_eq!((count(&q.0, "held_deletions"), count(&q.0, "servers")), (0, 1));
     }
 
     // What is held came sealed with the key from before.
@@ -9442,7 +9448,7 @@ async fn force_push_profile(
     {
         let conn_g = db_state.conn.lock().map_err(|_| "[STATE] LOCK_CONN")?;
         db_state.still_open(generation)?;
-        approvals::drop_questions_but(conn_g.as_ref().ok_or("[STATE] DB_NOT_OPEN")?, &[])?;
+        approvals::drop_all_questions(conn_g.as_ref().ok_or("[STATE] DB_NOT_OPEN")?)?;
     }
     // Pushes are always a full set, so the very next sync repopulates the
     // partition from this vault — including a fresh DEK escrow record. Only

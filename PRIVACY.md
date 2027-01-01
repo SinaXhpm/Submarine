@@ -1,6 +1,6 @@
 # Privacy policy
 
-*Last updated: 29 December 2026.*
+*Last updated: 1 January 2027.*
 
 This policy covers the Submarine app (Windows, macOS, Linux, Android and iOS), the optional Submarine sync service that the app can use, and the website [submarine.sinaxhpm.com](https://submarine.sinaxhpm.com). It is also published, with translations, at [submarine.sinaxhpm.com/privacy/](https://submarine.sinaxhpm.com/privacy/).
 
@@ -85,7 +85,7 @@ The assistant does nothing until you add an AI provider in *Settings → AI assi
 - **Your consent.** What a provider receives is under that provider's own terms and privacy policy. Before your first message goes to a provider, the app asks you, naming the provider's address, and it asks again if you change that address to another host, change the provider's type, or allow providers that may keep data. An API key saved for one host is never sent to another: when you change the host, the app asks for the key again. For some providers it adds a note: Gemini (on Google's free tier, Google may use the data to improve its products, and people may read it), DeepSeek (it stores the data in China) and OpenRouter (it passes requests on to other providers; when it is added with the OpenRouter preset, Submarine asks it to use only ones that don't keep or train on data, unless you allow them in the provider's settings). To withdraw your consent, choose *Withdraw* next to the provider in *Settings → AI assistant*: a chat that is answering stops before its next request, and the app asks again before the next message. What a provider already received stays under its own rules.
 - **A local model** (Ollama, LM Studio, or another server on your machine or network) keeps the data on that machine or network.
 - **What is kept on your device**: your providers and their API keys, your ChatGPT sign-in if you use one, your chats with everything in them, the permission level of each server and the commands you chose to always run there, and the assistant's activity log. The log lists each command the assistant ran or asked to run and each folder or file it opened or changed, with when it happened and whether and how it was allowed, and keeps the earlier content of each changed file so the change can be undone. Log entries older than 90 days are removed when the assistant's file is opened and each time a new entry is added. All of it is in the assistant's own encrypted file (see *What stays on your device*).
-- **Report this reply** (the flag under each reply) copies the reply to your clipboard and, once you confirm, opens the project's issue page on GitHub in your browser. The app sends nothing itself. What you post there is public, so leave out private data from your servers.
+- **Report this reply** (the flag under each reply) opens the *Send feedback* form with the reply in it. Nothing is sent until you press *Send*. Then the text in the form goes to the developer like any other feedback (see *Feedback you send from the app*), so take out private data from your servers first.
 
 ## AI agents on this computer (optional)
 

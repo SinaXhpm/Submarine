@@ -3296,7 +3296,7 @@ struct Where {
     /// A `cd` before it went somewhere the text doesn't say.
     lost: bool,
     /// It runs in the last of them if at all: nothing came before it but the
-    /// `cd`s to there (`cd DIR && …`).
+    /// `cd`s to there (`cd DIR && …`), and that isn't the home folder.
     there: bool,
 }
 
@@ -3324,9 +3324,11 @@ fn places(cmds: &[Simple], home: &Home) -> Places {
     let mut dirs = vec![home.at(&home.dir)];
     let mut lost = false;
     let mut only_moved = true;
+    // The last `cd` may have gone to the home folder, which is no new one.
+    let mut home_again = false;
     let mut at = Vec::with_capacity(cmds.len());
     for (n, s) in cmds.iter().enumerate() {
-        at.push(Where { dirs: dirs.len(), lost, there: n > 0 && only_moved && !lost && matches!(s.after, "&&" | "|") });
+        at.push(Where { dirs: dirs.len(), lost, there: n > 0 && only_moved && !home_again && !lost && matches!(s.after, "&&" | "|") });
         // (In a pipeline a `cd` moves only its own part.)
         only_moved &= s.words.first().is_some_and(|w| w.text == "cd") && matches!(s.after, "" | "&&") && cmds.get(n + 1).is_none_or(|s| s.after == "&&");
         let Some(i) = find_program(s, &["cd", "pushd", "popd", "chdir"]) else { continue };
@@ -3334,7 +3336,10 @@ fn places(cmds: &[Simple], home: &Home) -> Places {
             lost = true;
             continue;
         }
-        let Some(w) = cd_target(s.words.get(i + 1..).unwrap_or_default()) else { continue };
+        let Some(w) = cd_target(s.words.get(i + 1..).unwrap_or_default()) else {
+            home_again = true;
+            continue;
+        };
         let t = w.text.as_str();
         if !literal(w) || t.starts_with(['-', '+']) {
             lost = true;
@@ -3342,6 +3347,7 @@ fn places(cmds: &[Simple], home: &Home) -> Places {
         }
         let new: Vec<(String, bool)> =
             dirs.iter().map(|d| (d.resolve(t), d.leaves_system_folder(t) || (d.adrift && relative(t)))).collect();
+        home_again = new.iter().any(|(p, _)| *p == dirs[0].cwd);
         for (p, adrift) in new {
             if dirs.iter().any(|d| d.cwd == p && d.adrift == adrift) {
                 continue;
@@ -5064,9 +5070,29 @@ mod tests {
         in_group("cd() { true; }; cd /srv/app && chmod 755 ../bob", "mass permission changes");
         in_group("alias cd=true && cd /srv/app && chmod 755 ../bob", "mass permission changes");
         in_group("ls | cd /srv/app && chmod 755 ../bob", "mass permission changes");
-        for c in ["cd /srv/app/src && chmod +x ../run.sh", "cd /srv && cd app && chmod 755 ../bob"] {
+        for c in ["cd /srv/app/src && chmod +x ../run.sh", "cd /srv && cd app && chmod 755 ../bob", "cd && cd /srv/app && chmod 755 ../bob"] {
             clean(c);
         }
+    }
+
+    /// A `cd` to the home folder leaves the command there: a home others may
+    /// write to makes sshd refuse the keys in it.
+    #[test]
+    fn a_mode_change_of_the_home_folder_is_seen_after_a_cd_to_it() {
+        for c in [
+            "chmod 777 .",
+            "cd && chmod g+w .",
+            "cd ~ && chmod 777 .",
+            "cd /home/u && chmod 777 .",
+            "cd /srv && cd ~ && chmod 777 .",
+            "cd /srv && cd && chmod 777 .",
+            "cd /home && cd u && chmod 777 .",
+            "cd /home/u/app && cd .. && chmod 777 .",
+        ] {
+            in_group(c, "mass permission changes");
+        }
+        let root = Ctx { home: "/root", ..ctx(&[], &[]) };
+        assert!(always_ask("cd /root && chmod 777 .", &root).is_some_and(|why| why.starts_with("mass permission changes")));
     }
 
     #[test]

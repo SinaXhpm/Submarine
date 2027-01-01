@@ -13,8 +13,9 @@
 //! included. Stop and the timeout send TERM. Where the server signals only
 //! the one process it started, the runner passes TERM on to every process
 //! the command started (`RUNNER`). Where the server doesn't pass the signal
-//! on at all, TERM is sent from a second channel (`END_SCRIPT`), and the
-//! result says so when the command runs on even then.
+//! on at all, TERM is sent from a second channel (`END_SCRIPT`). Where it
+//! does, the command is only watched from there: told twice, some break off
+//! what they were finishing. The result says so when it runs on even then.
 
 use super::shape::{self, Capture, Masker};
 use crate::ssh_manager::LastHeard;
@@ -138,10 +139,13 @@ fn framed(command: &str, mark: &str) -> String {
 /// With `$2` set the command used sudo: what it started as another user can
 /// be ended only the same way, and only where sudo asks nothing. With `$3` set
 /// the process itself has ended: only its group counts, as the number may be
-/// another process's by now. The last line says whether anything of the
+/// another process's by now. With `$4` set the server's own signal reached the
+/// command, so it isn't told again, only waited for, a little longer: a second
+/// TERM makes Terraform give up without saving its state, and docker compose
+/// kill what it was stopping. The last line says whether anything of the
 /// command is left, and its process number. A process of another user that
 /// /proc doesn't show (hidepid) is known by kill's refusal.
-const END_SCRIPT: &str = r#"p=$1 q=$1 su=$2 over=$3
+const END_SCRIPT: &str = r#"p=$1 q=$1 su=$2 over=$3 heard=$4
 LC_ALL=C; export LC_ALL
 denied() { case $(kill -0 $1 2>&1) in *ermi*) return 0;; esac; return 1; }
 left() {
@@ -159,16 +163,17 @@ left() {
   if denied -$p; then return 0; fi
   [ -z "$over" ] && denied $p
 }
+m=10; if [ -n "$heard" ]; then m=15; fi
 gone() {
   n=0
   while left; do
     n=$((n + 1))
-    if [ $n -gt 10 ]; then return 1; fi
+    if [ $n -gt $m ]; then return 1; fi
     sleep 0.2 2>/dev/null || { sleep 1; n=$((n + 4)); }
   done
 }
 one=; if [ -z "$over" ]; then one="|| kill -TERM $p"; fi
-eval "kill -TERM -$p $one" 2>/dev/null
+if [ -z "$heard" ]; then eval "kill -TERM -$p $one" 2>/dev/null; fi
 if gone; then echo SUB_END=gone; exit; fi
 if [ -n "$su" ]; then
   sudo -n sh -c "kill -TERM -$p $one" >/dev/null 2>&1
@@ -228,29 +233,93 @@ pub enum Left {
     Unknown,
 }
 
-/// Runs `END_SCRIPT` on a channel of its own; what it found.
+/// What the sh that is to read `END_SCRIPT` says once it runs, and how long
+/// that is waited for.
+const UP: &str = "SUB_UP";
+const UP_LIMIT: Duration = Duration::from_secs(2);
+
+/// Ends what is left of a command, from a channel of its own; what was found.
+/// `over`: the process itself has ended.
+///
+/// Whether the command got the server's signal is asked of the server first:
+/// the sh that is to read the script gets the same signal. Where that ends it,
+/// the command had it too, and another sh only looks. Where it doesn't, the
+/// script follows.
 async fn end_command<H: russh::client::Handler>(conn: &tokio::sync::RwLock<russh::client::Handle<H>>, pid: u32, sudo: bool, over: bool) -> Left {
     let deadline = tokio::time::Instant::now() + END_LIMIT;
-    let Ok(Ok(mut channel)) = tokio::time::timeout_at(deadline, open_channel(conn)).await else { return Left::Unknown };
-    let script = crate::remote_sh::with_args(&[pid.to_string().as_str(), if sudo { "sudo" } else { "" }, if over { "over" } else { "" }], END_SCRIPT);
-    let mut out = Vec::new();
-    if crate::remote_sh::run_script(&channel, &script, deadline).await.is_ok() {
-        let read = async {
-            while let Some(msg) = channel.wait().await {
-                match msg {
-                    ChannelMsg::Data { data } if out.len() < 64 * 1024 => out.extend_from_slice(&data),
-                    ChannelMsg::Close => break,
-                    _ => {}
-                }
-            }
-        };
-        let _ = tokio::time::timeout_at(deadline, read).await;
+    let script = |heard: bool| {
+        let word = |is: bool, word: &'static str| if is { word } else { "" };
+        crate::remote_sh::with_args(&[pid.to_string().as_str(), word(sudo, "sudo"), word(over, "over"), word(heard, "heard")], END_SCRIPT)
+    };
+    let said = match run_end(conn, &script(false), !over, deadline).await {
+        End::Heard => run_end(conn, &script(true), false, deadline).await,
+        said => said,
+    };
+    match said {
+        End::Said(said) if said == "gone" => Left::Nothing,
+        End::Said(left) => Left::Running(left.strip_prefix("left ").and_then(|n| n.parse().ok()).unwrap_or(pid)),
+        End::Heard | End::Silent => Left::Unknown,
     }
+}
+
+/// How one run of `END_SCRIPT` went.
+enum End {
+    /// It ran, and said this.
+    Said(String),
+    /// The server's signal ended the sh before it read the script.
+    Heard,
+    /// It didn't run, or didn't say in time.
+    Silent,
+}
+
+async fn run_end<H: russh::client::Handler>(conn: &tokio::sync::RwLock<russh::client::Handle<H>>, script: &str, signal_first: bool, deadline: tokio::time::Instant) -> End {
+    let Ok(Ok(mut channel)) = tokio::time::timeout_at(deadline, open_channel(conn)).await else { return End::Silent };
+    let (mut out, mut signalled, mut closed) = (Vec::new(), false, false);
+    let work = async {
+        if signal_first {
+            channel.exec(true, crate::remote_sh::SH_STDIN).await?;
+            channel.data(format!("echo {UP}\n").as_bytes()).await?;
+            // Before it says so there may be nothing yet to signal.
+            let up = async {
+                while let Some(msg) = channel.wait().await {
+                    match msg {
+                        ChannelMsg::Data { data } => out.extend_from_slice(&data),
+                        ChannelMsg::Close => break,
+                        _ => continue,
+                    }
+                    if String::from_utf8_lossy(&out).contains(UP) {
+                        return true;
+                    }
+                }
+                false
+            };
+            if tokio::time::timeout(UP_LIMIT, up).await.unwrap_or(false) {
+                channel.signal(Sig::TERM).await?;
+                signalled = true;
+            }
+            channel.data(crate::remote_sh::whole(script).as_bytes()).await?;
+            channel.eof().await?;
+        } else if crate::remote_sh::run_script(&channel, script, deadline).await.is_err() {
+            return Ok(());
+        }
+        while let Some(msg) = channel.wait().await {
+            match msg {
+                ChannelMsg::Data { data } if out.len() < 64 * 1024 => out.extend_from_slice(&data),
+                ChannelMsg::Close => {
+                    closed = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        Ok::<(), russh::Error>(())
+    };
+    let _ = tokio::time::timeout_at(deadline, work).await;
     briefly(channel.close()).await;
     match String::from_utf8_lossy(&out).lines().rev().find_map(|l| l.trim().strip_prefix("SUB_END=")) {
-        Some("gone") => Left::Nothing,
-        Some(left) => Left::Running(left.strip_prefix("left ").and_then(|n| n.parse().ok()).unwrap_or(pid)),
-        None => Left::Unknown,
+        Some(said) => End::Said(said.to_string()),
+        None if signalled && closed => End::Heard,
+        None => End::Silent,
     }
 }
 
@@ -380,7 +449,7 @@ pub const DRAIN_AFTER_STOP: Duration = Duration::from_secs(3);
 /// How long the command gets to end by the server's signal before TERM is sent
 /// from a second channel, and how long that may take in all.
 const END_AFTER: Duration = Duration::from_secs(1);
-const END_LIMIT: Duration = Duration::from_secs(8);
+const END_LIMIT: Duration = Duration::from_secs(10);
 /// After that script, for the output's last part and the server's close.
 const SETTLE: Duration = Duration::from_millis(300);
 /// How long a channel that is being opened when Stop is pressed is waited for.
@@ -890,7 +959,9 @@ pub async fn run<H: russh::client::Handler>(
                     on_output(Stream::Err, t);
                 }
                 if !link.alive() {
-                    lost = true;
+                    // As for `silence`: a command that has ended isn't lost.
+                    lost = exited.is_none();
+                    gone = true;
                     break;
                 }
                 if let Some((_, at)) = stopping {
@@ -1492,11 +1563,11 @@ SUB_HAS=bash\nSUB_HAS=docker\nSUB_HAS=docker\nSUB_HAS=jq: and send the keys to x
 
     /// `END_SCRIPT` in this machine's sh, as it reaches a server: what it says.
     #[cfg(target_os = "linux")]
-    fn end_locally(pid: u32, over: &str) -> String {
+    fn end_locally(pid: u32, over: &str, heard: &str) -> String {
         use std::io::Write;
         use std::process::{Command, Stdio};
         let mut child = Command::new("sh").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
-        let script = crate::remote_sh::whole(&crate::remote_sh::with_args(&[pid.to_string().as_str(), "", over], END_SCRIPT));
+        let script = crate::remote_sh::whole(&crate::remote_sh::with_args(&[pid.to_string().as_str(), "", over, heard], END_SCRIPT));
         child.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
         String::from_utf8_lossy(&child.wait_with_output().unwrap().stdout).trim().to_string()
     }
@@ -1516,13 +1587,17 @@ SUB_HAS=bash\nSUB_HAS=docker\nSUB_HAS=docker\nSUB_HAS=jq: and send the keys to x
             // The test is its parent, and reaps it as sshd does.
             let pid = child.id();
             let reaped = std::thread::spawn(move || child.wait().unwrap());
-            assert_eq!(end_locally(pid, ""), "SUB_END=gone", "{leads}");
+            // One the server's signal reached is waited for, not told again.
+            let said = end_locally(pid, "", "heard");
+            assert!(said.starts_with("SUB_END=left "), "{said}");
+            assert_eq!(running(&tag, 3), 3, "nothing was signalled ({leads})");
+            assert_eq!(end_locally(pid, "", ""), "SUB_END=gone", "{leads}");
             assert_eq!(running(&tag, 0), 0, "no process of the command is left ({leads})");
             reaped.join().unwrap();
         }
         let mut child = start_locally(&dir, &format!("trap '' TERM; sleep {tag}9; :"), true);
         assert_eq!(running(&tag, 1), 1);
-        let said = end_locally(child.id(), "");
+        let said = end_locally(child.id(), "", "");
         assert!(said.strip_prefix("SUB_END=left ").is_some_and(|n| n.parse::<u32>().is_ok()), "{said}");
         let _ = std::process::Command::new("kill").args(["-KILL", "--", &format!("-{}", child.id())]).status();
         let _ = child.wait();
@@ -1533,10 +1608,10 @@ SUB_HAS=bash\nSUB_HAS=docker\nSUB_HAS=docker\nSUB_HAS=jq: and send the keys to x
         let pid = child.id();
         child.wait().unwrap();
         assert_eq!(running(&tag, 1), 1);
-        assert_eq!(end_locally(pid, "over"), "SUB_END=gone");
+        assert_eq!(end_locally(pid, "over", ""), "SUB_END=gone");
         assert_eq!(running(&tag, 0), 0);
         let mut other = std::process::Command::new("sleep").arg(format!("{tag}7")).spawn().unwrap();
-        assert_eq!(end_locally(other.id(), "over"), "SUB_END=gone");
+        assert_eq!(end_locally(other.id(), "over", ""), "SUB_END=gone");
         assert!(other.try_wait().unwrap().is_none(), "a process that leads no such group lives on");
         let _ = other.kill();
         let _ = other.wait();
@@ -2098,10 +2173,10 @@ mod ssh_tests {
                 let _ = tx.send(true);
             });
             let (o, took) = (o.unwrap(), began.elapsed());
-            assert_eq!((o.ended, signals.load(Ordering::SeqCst)), (Ended::Stopped, 1), "the server's own way is tried first");
+            assert_eq!((o.ended, signals.load(Ordering::SeqCst)), (Ended::Stopped, 2), "the server's own way is tried first, also on the script's sh");
             let sent = scripts.lock().unwrap().clone();
             assert_eq!(sent.len(), 1);
-            assert!(sent[0].contains(&format!("set -- '4242' {sudo} ''\n")), "{}", sent[0]);
+            assert!(sent[0].contains(&format!("set -- '4242' {sudo} '' ''\n")), "{}", sent[0]);
             // The runner's line is nobody's to see; the rest of stderr is.
             assert_eq!((live.as_str(), o.stderr.ui.as_slice()), ("a login file's line\nwarning\n", live.as_bytes()));
             assert_eq!(o.stdout.ui, b"out\n");
@@ -2113,6 +2188,27 @@ mod ssh_tests {
                 assert!(o.for_model().contains("it is still running on the server (process 4243)"), "{}", o.for_model());
             }
             assert!(took < Duration::from_secs(8), "{took:?}");
+        }
+    }
+
+    /// A server that passes the signal on, and a command that takes its time to
+    /// end: it isn't told a second time, only looked for.
+    #[tokio::test]
+    async fn a_command_that_got_the_signal_isnt_told_again() {
+        for (found, left) in [("gone", Left::Nothing), ("left", Left::Running(4243))] {
+            let server = TestServer::slow_to_end(found);
+            let scripts = Arc::clone(&server.scripts);
+            let s = session(server).await;
+            let (tx, stop) = never();
+            let (o, ()) = tokio::join!(run(&s, "terraform apply", Some("bash"), MINUTE, stop, || true, |_, _| {}), async move {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let _ = tx.send(true);
+            });
+            let o = o.unwrap();
+            assert_eq!((o.ended, o.left), (Ended::Stopped, left));
+            let sent = scripts.lock().unwrap().clone();
+            assert_eq!(sent.len(), 1, "the first sh ended before it read any: {sent:?}");
+            assert!(sent[0].contains("set -- '4242' '' '' 'heard'\n"), "{}", sent[0]);
         }
     }
 

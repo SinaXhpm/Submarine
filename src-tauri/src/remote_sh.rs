@@ -265,6 +265,8 @@ mod tests {
             // The assistant's runner, and its command where there is no POSIX sh.
             ("ai/exec.rs", "channel.exec(true, runner_line(login_shell, mark)).await?;", 1),
             ("ai/exec.rs", "channel.exec(true, command.as_bytes().to_vec()).await?;", 1),
+            // Stop: a signal goes to this sh before it gets its script.
+            ("ai/exec.rs", "channel.exec(true, crate::remote_sh::SH_STDIN).await?;", 1),
         ];
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut files = Vec::new();

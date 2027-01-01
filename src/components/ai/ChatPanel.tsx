@@ -655,9 +655,11 @@ export const ChatPanel = ({
 
   const signIn = useChatGptSignIn((p) => {
     forgetModels(p.id);
+    providersRef.current?.();
+    // (Another view may have signed in another account.)
+    if (p.id !== provider?.id) return;
     setSignedIn(true);
     setPlanError(null);
-    providersRef.current?.();
   });
 
   const setDrawer = (open: boolean) => {
