@@ -165,6 +165,14 @@ impl reqwest::dns::Resolve for LocalOnly {
 pub fn client(base: &str, via: &Via) -> Result<reqwest::Client, String> {
     let mut b = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
+        // A connection whose other end vanished (sleep, another network, a
+        // router that forgot it) is found out in under a minute, and one that
+        // was idle isn't used again: a request on it would wait for an answer
+        // to the end of its time.
+        .tcp_keepalive(Duration::from_secs(20))
+        .tcp_keepalive_interval(Duration::from_secs(10))
+        .tcp_keepalive_retries(3)
+        .pool_idle_timeout(Duration::from_secs(30))
         .user_agent(concat!("submarine-app/", env!("CARGO_PKG_VERSION")))
         .redirect(reqwest::redirect::Policy::none());
     let plain = plain_http(base);

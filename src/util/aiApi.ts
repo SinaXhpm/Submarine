@@ -339,6 +339,7 @@ export type AiEvent =
   | { type: "model"; model: string }
   | { type: "text_delta"; text: string }
   | { type: "thinking_delta"; text: string }
+  | { type: "answering" }
   | { type: "notice"; kind: string; text: string }
   | { type: "usage"; usage: Usage }
   | { type: "context"; used: number; limit: number | null }

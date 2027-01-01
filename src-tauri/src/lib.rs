@@ -18734,6 +18734,7 @@ async fn initiate_connection(
 
     let session_id_clone = session_id.clone();
     let state_connections = Arc::clone(&state.connections);
+    let state_heard = Arc::clone(&state.heard);
     let state_sftp_sessions = Arc::clone(&state.sftp_sessions);
     let state_tunnels = Arc::clone(&state.tunnels);
     let state_session_tunnel_specs = Arc::clone(&state.session_tunnel_specs);
@@ -19550,10 +19551,11 @@ async fn initiate_connection(
                             let g = state_session_generation.lock().await;
                             if g.get(&session_id_clone).copied().unwrap_or(0) == connect_generation {
                                 state_targets.lock().await.insert(session_id_clone.clone(), format!("{} {way}", effective_user.as_str()));
-                                state_connections
-                                    .lock()
-                                    .await
-                                    .insert(session_id_clone.clone(), Arc::clone(&session_arc));
+                                let mut connections = state_connections.lock().await;
+                                let mut heard = state_heard.lock().await;
+                                heard.retain(|id, _| connections.contains_key(id));
+                                heard.insert(session_id_clone.clone(), last_heard.clone());
+                                connections.insert(session_id_clone.clone(), Arc::clone(&session_arc));
                                 true
                             } else {
                                 false

@@ -11,10 +11,13 @@ use super::gate::{self, Call, Ctx, Decision, How, Level};
 use super::tools::{self, Tool};
 use super::workspace::{self, WsTool};
 use super::{shape, shared, with_store_at, AiEvent};
-use crate::ssh_manager::SshState;
+use crate::ssh_manager::{LastHeard, SshState};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use tauri::Manager;
 
@@ -114,6 +117,8 @@ pub struct Server {
     /// An FTP tab instead (no `conn` then): files only.
     ftp: Option<FtpReach>,
     fs: Option<Fs>,
+    /// `Line::gone`, for the whole run.
+    gone: Arc<AtomicBool>,
     stamps: HashMap<String, Stamp>,
     written: Vec<String>,
     /// In a chat with several servers: this server is one of them. Its facts
@@ -122,9 +127,12 @@ pub struct Server {
     member: bool,
 }
 
+#[derive(Clone)]
 pub struct Conn {
     key: String,
     pub handle: crate::SessionHandleArc,
+    /// When its server was last heard from, on any channel.
+    heard: LastHeard,
     /// `session_generation` of the connection and of the session, when the
     /// run took the connection.
     generations: (u64, u64),
@@ -143,9 +151,10 @@ pub async fn connection(app: &tauri::AppHandle, session_id: &str) -> Option<Conn
             None => (session_id.to_string(), conns.get(session_id)?.clone()),
         }
     };
+    let heard = ssh.heard.lock().await.get(&key).cloned().unwrap_or_default();
     let g = ssh.session_generation.lock().await;
     let generations = (g.get(&key).copied().unwrap_or(0), g.get(session_id).copied().unwrap_or(0));
-    Some(Conn { key, handle, generations })
+    Some(Conn { key, handle, heard, generations })
 }
 
 impl Conn {
@@ -167,8 +176,36 @@ impl Conn {
     }
 }
 
+impl Conn {
+    /// The first look at the server, for a new chat. `None`: it gave none (no
+    /// channel, the connection lost); the first tool call looks again.
+    pub async fn probe(&self, app: &tauri::AppHandle, session_id: &str) -> Option<Facts> {
+        let (_keep, never) = tokio::sync::watch::channel(false);
+        let line = Line { app: app.clone(), session_id: session_id.to_string(), through: Through::Ssh(self.clone()), gone: Arc::default() };
+        line.or_lost(exec::probe(&self.handle, never)).await.ok()
+    }
+}
+
+/// A session's SSH connection, as a command that runs on it sees it.
+pub struct OnConn<'a> {
+    pub app: &'a tauri::AppHandle,
+    pub session_id: &'a str,
+    pub conn: &'a Conn,
+}
+
+impl exec::Link for OnConn<'_> {
+    fn alive(&self) -> bool {
+        self.conn.alive(self.app, self.session_id)
+    }
+
+    fn heard_since(&self, t: u64) -> bool {
+        self.conn.heard.heard_since(t)
+    }
+}
+
 /// An FTP tab's file access for the assistant (ftp_sftp.rs), shared with the
 /// tab: the file tools work through it, and nothing runs commands.
+#[derive(Clone)]
 pub struct FtpReach {
     sftp: std::sync::Arc<russh_sftp::client::SftpSession>,
     /// The tab's connect that made it (`ftp_sftp::Live::generation`).
@@ -208,6 +245,84 @@ impl FtpReach {
 
     pub fn facts(&self) -> Facts {
         super::exec::ftp_facts(&self.user, &self.home)
+    }
+}
+
+/// What a call reaches its server through.
+#[derive(Clone)]
+pub enum Through {
+    Ssh(Conn),
+    Ftp(FtpReach),
+    /// Nothing is connected: the call finds that out by itself.
+    Nothing,
+}
+
+/// The connection a file call waits on. SFTP gives each request four minutes,
+/// and a call makes several: on a connection that is gone, or a server that
+/// stopped answering, the answer of the assistant hung that long.
+#[derive(Clone)]
+pub struct Line {
+    pub app: tauri::AppHandle,
+    pub session_id: String,
+    pub through: Through,
+    /// A call was given up on here: the next one asks first (`there`).
+    pub gone: Arc<AtomicBool>,
+}
+
+impl Line {
+    fn alive(&self) -> bool {
+        match &self.through {
+            Through::Ssh(c) => c.alive(&self.app, &self.session_id),
+            Through::Ftp(f) => f.alive(&self.app, &self.session_id),
+            Through::Nothing => true,
+        }
+    }
+
+    /// Ends when the connection is lost.
+    async fn lost(&self) {
+        match &self.through {
+            Through::Ssh(conn) => exec::lost(&conn.handle, &OnConn { app: &self.app, session_id: &self.session_id, conn }).await,
+            // The tab's own FTP client has short limits; what it can't tell
+            // is that the tab was closed or connected anew.
+            Through::Ftp(_) => {
+                while self.alive() {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+            }
+            Through::Nothing => std::future::pending().await,
+        }
+        self.gone.store(true, Ordering::SeqCst);
+    }
+
+    /// What `f` gives, or `exec::LOST` when the connection is lost first.
+    pub async fn or_lost<T>(&self, f: impl Future<Output = Result<T, String>>) -> Result<T, String> {
+        first(f, self.lost()).await
+    }
+
+    /// Before a call: the connection is still the one the run started on, and
+    /// when an earlier call was given up on, the server answers again. Without
+    /// this the model's next try would wait as long as the last.
+    async fn there(&self) -> Result<(), String> {
+        if !self.alive() {
+            return Err(exec::LOST.into());
+        }
+        if self.gone.load(Ordering::SeqCst) {
+            if let Through::Ssh(c) = &self.through {
+                if !exec::answers(&c.handle, Duration::from_secs(5)).await {
+                    return Err(exec::LOST.into());
+                }
+            }
+            self.gone.store(false, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+}
+
+async fn first<T>(f: impl Future<Output = Result<T, String>>, lost: impl Future<Output = ()>) -> Result<T, String> {
+    tokio::select! {
+        biased;
+        v = f => v,
+        _ = lost => Err(exec::LOST.into()),
     }
 }
 
@@ -255,7 +370,7 @@ impl Server {
             (None, Some(sid)) => ftp_reach(app, sid).await,
             _ => None,
         };
-        Ok(Server { uuid, session_id, chat_id, generation, facts, conn, ftp, fs: None, stamps, written, member })
+        Ok(Server { uuid, session_id, chat_id, generation, facts, conn, ftp, fs: None, gone: Arc::default(), stamps, written, member })
     }
 
     /// The key a file of this server has in the chat's file states.
@@ -263,13 +378,22 @@ impl Server {
         scoped(self.member.then_some(self.uuid.as_str()), path)
     }
 
-    /// The session is still the one the run started on.
-    fn alive(&self, app: &tauri::AppHandle) -> bool {
-        if let (Some(f), Some(sid)) = (&self.ftp, &self.session_id) {
-            return f.alive(app, sid);
+    fn line(&self, app: &tauri::AppHandle) -> Line {
+        let through = match (&self.conn, &self.ftp) {
+            (Some(c), _) => Through::Ssh(c.clone()),
+            (None, Some(f)) => Through::Ftp(f.clone()),
+            (None, None) => Through::Nothing,
+        };
+        Line { app: app.clone(), session_id: self.session_id.clone().unwrap_or_default(), through, gone: self.gone.clone() }
+    }
+
+    /// Before a call (`Line::there`). What an earlier one left unanswered on
+    /// the file session isn't waited for again.
+    async fn there(&mut self, line: &Line, stop: &tokio::sync::watch::Receiver<bool>) -> Result<(), String> {
+        if self.gone.load(Ordering::SeqCst) {
+            self.fs = None;
         }
-        let (Some(c), Some(sid)) = (&self.conn, &self.session_id) else { return false };
-        c.alive(app, sid)
+        or_stop(stop, line.there()).await.unwrap_or_else(|| Err(STOPPED.into()))
     }
 
     pub fn connected(&self) -> bool {
@@ -281,7 +405,7 @@ impl Server {
         self.ftp.is_some()
     }
 
-    async fn facts(&mut self, stop: &tokio::sync::watch::Receiver<bool>) -> Result<Facts, String> {
+    async fn facts(&mut self, line: &Line, stop: &tokio::sync::watch::Receiver<bool>) -> Result<Facts, String> {
         if let Some(f) = &self.facts {
             return Ok(f.clone());
         }
@@ -291,7 +415,7 @@ impl Server {
             return Ok(facts);
         }
         let c = self.conn.as_ref().ok_or(gate::NOT_CONNECTED)?;
-        let f = exec::probe(&c.handle, stop.clone()).await?;
+        let f = line.or_lost(exec::probe(&c.handle, stop.clone())).await?;
         // A probe Stop cut short found nothing to keep (it would read as a
         // server without a POSIX shell).
         if *stop.borrow() {
@@ -326,12 +450,12 @@ impl Server {
     }
 
     /// The home folder for paths: the probe's, else SFTP's starting folder.
-    async fn home(&mut self, stop: &tokio::sync::watch::Receiver<bool>) -> Result<String, String> {
-        let f = self.facts(stop).await?;
+    async fn home(&mut self, line: &Line, stop: &tokio::sync::watch::Receiver<bool>) -> Result<String, String> {
+        let f = self.facts(line, stop).await?;
         if !f.home.is_empty() {
             return Ok(f.home);
         }
-        or_stop(stop, async { self.fs().await?.home().await }).await.unwrap_or_else(|| Err(STOPPED.into()))
+        or_stop(stop, line.or_lost(async { self.fs().await?.home().await })).await.unwrap_or_else(|| Err(STOPPED.into()))
     }
 }
 
@@ -369,26 +493,13 @@ fn how_name(how: How) -> &'static str {
     }
 }
 
-/// Ends when the user stops the run.
-async fn stopped(stop: &tokio::sync::watch::Receiver<bool>) {
-    let mut stop = stop.clone();
-    loop {
-        if *stop.borrow() {
-            return;
-        }
-        if stop.changed().await.is_err() {
-            return;
-        }
-    }
-}
-
 /// What `f` gives, or `None` when the user stops the run first: a file call
 /// waits on the server, which may take minutes to answer. Stop wins when
 /// both are there.
 async fn or_stop<T>(stop: &tokio::sync::watch::Receiver<bool>, f: impl std::future::Future<Output = T>) -> Option<T> {
     tokio::select! {
         biased;
-        _ = stopped(stop) => None,
+        _ = exec::stopped(stop) => None,
         v = f => Some(v),
     }
 }
@@ -738,12 +849,18 @@ async fn one(step: &Step<'_>, server: &mut Server, mut r: CallRecord, undo: &mut
     if server.is_ftp() && matches!(tool, Tool::Run { .. }) {
         return not_run(r, "refused", NO_COMMANDS);
     }
-    let facts = match server.facts(&step.stop).await {
+    let line = server.line(step.app);
+    match server.there(&line, &step.stop).await {
+        Ok(()) => {}
+        Err(_) if *step.stop.borrow() => return not_run(r, "stopped", STOPPED),
+        Err(e) => return not_run(r, "failed", &e),
+    }
+    let facts = match server.facts(&line, &step.stop).await {
         Ok(f) => f,
         Err(_) if *step.stop.borrow() => return not_run(r, "stopped", STOPPED),
         Err(e) => return not_run(r, "failed", &e),
     };
-    let home = match server.home(&step.stop).await {
+    let home = match server.home(&line, &step.stop).await {
         Ok(h) => h,
         Err(_) if *step.stop.borrow() => return not_run(r, "stopped", STOPPED),
         Err(e) => return not_run(r, "failed", &e),
@@ -757,7 +874,7 @@ async fn one(step: &Step<'_>, server: &mut Server, mut r: CallRecord, undo: &mut
     if let Some(p) = tool.path() {
         let abs = tools::absolute(p, &home);
         as_written = tools::lexical(p, &home);
-        let resolved = or_stop(&step.stop, async { server.fs().await?.resolve(&abs).await }).await;
+        let resolved = or_stop(&step.stop, line.or_lost(async { server.fs().await?.resolve(&abs).await })).await;
         match resolved {
             None => return not_run(r, "stopped", STOPPED),
             Some(Ok(res)) => {
@@ -773,7 +890,7 @@ async fn one(step: &Step<'_>, server: &mut Server, mut r: CallRecord, undo: &mut
     // for the diff, before anyone is asked.
     let mut planned: Option<(Vec<u8>, Option<Vec<u8>>)> = None;
     if let Tool::Write { .. } | Tool::Edit { .. } = &tool {
-        match or_stop(&step.stop, plan_change(server, &tool, &path, exists)).await {
+        match or_stop(&step.stop, line.or_lost(plan_change(server, &tool, &path, exists))).await {
             None => return not_run(r, "stopped", STOPPED),
             Some(Ok((new, old))) => {
                 // Both sides are at most 1 MiB (plan_change): the card always
@@ -878,13 +995,16 @@ async fn one(step: &Step<'_>, server: &mut Server, mut r: CallRecord, undo: &mut
             run_command(step, server, r, &command, timeout, facts.posix.then_some(facts.shell.as_str()), &homes).await
         }
         Tool::List { .. } => {
-            let listed = or_stop(&step.stop, async {
-                let fs = server.fs().await?;
-                if asked {
-                    unmoved(fs, &path).await?;
-                }
-                fs.list(&path).await
-            })
+            let listed = or_stop(
+                &step.stop,
+                line.or_lost(async {
+                    let fs = server.fs().await?;
+                    if asked {
+                        unmoved(fs, &path).await?;
+                    }
+                    fs.list(&path).await
+                }),
+            )
             .await;
             match listed {
                 None => unrun(r, "stopped", STOPPED),
@@ -898,13 +1018,16 @@ async fn one(step: &Step<'_>, server: &mut Server, mut r: CallRecord, undo: &mut
             }
         }
         Tool::Read { start_line, max_lines, .. } => {
-            let read = or_stop(&step.stop, async {
-                let fs = server.fs().await?;
-                if asked {
-                    unmoved(fs, &path).await?;
-                }
-                fs.read_lines(&path, start_line, max_lines).await
-            })
+            let read = or_stop(
+                &step.stop,
+                line.or_lost(async {
+                    let fs = server.fs().await?;
+                    if asked {
+                        unmoved(fs, &path).await?;
+                    }
+                    fs.read_lines(&path, start_line, max_lines).await
+                }),
+            )
             .await;
             match read {
                 None => unrun(r, "stopped", STOPPED),
@@ -921,7 +1044,7 @@ async fn one(step: &Step<'_>, server: &mut Server, mut r: CallRecord, undo: &mut
         Tool::Write { .. } | Tool::Edit { .. } => {
             let (new, old) = planned.unwrap_or_default();
             let target = Target { path: &path, as_written: &as_written, existed: exists };
-            let (r, u) = apply_change(server, r, target, new, old, &step.stop).await;
+            let (r, u) = apply_change(server, &line, r, target, new, old, &step.stop).await;
             *undo = u;
             r
         }
@@ -1136,26 +1259,35 @@ async fn ws_one(step: &Step<'_>, servers: &mut [Server], ws: &mut Option<Workspa
         if !server.connected() {
             return (not_run(r, "refused", gate::NOT_CONNECTED), log_on);
         }
-        let facts = match server.facts(&step.stop).await {
+        let line = server.line(step.app);
+        match server.there(&line, &step.stop).await {
+            Ok(()) => {}
+            Err(_) if *step.stop.borrow() => return (not_run(r, "stopped", STOPPED), log_on),
+            Err(e) => return (not_run(r, "failed", &e), log_on),
+        }
+        let facts = match server.facts(&line, &step.stop).await {
             Ok(f) => f,
             Err(_) if *step.stop.borrow() => return (not_run(r, "stopped", STOPPED), log_on),
             Err(e) => return (not_run(r, "failed", &e), log_on),
         };
-        let home = match server.home(&step.stop).await {
+        let home = match server.home(&line, &step.stop).await {
             Ok(h) => h,
             Err(_) if *step.stop.borrow() => return (not_run(r, "stopped", STOPPED), log_on),
             Err(e) => return (not_run(r, "failed", &e), log_on),
         };
         let abs = tools::absolute(p, &home);
         let as_written = tools::lexical(p, &home);
-        let found = or_stop(&step.stop, async {
-            let fs = server.fs().await?;
-            let res = fs.resolve(&abs).await?;
-            // What is there must be a regular file (a link, a folder or a
-            // device is refused), and a copy from the server needs one.
-            let st = if res.exists { fs.stat(&res.path).await? } else { None };
-            Ok::<_, String>((res, st))
-        })
+        let found = or_stop(
+            &step.stop,
+            line.or_lost(async {
+                let fs = server.fs().await?;
+                let res = fs.resolve(&abs).await?;
+                // What is there must be a regular file (a link, a folder or a
+                // device is refused), and a copy from the server needs one.
+                let st = if res.exists { fs.stat(&res.path).await? } else { None };
+                Ok::<_, String>((res, st))
+            }),
+        )
         .await;
         let (res, st) = match found {
             None => return (not_run(r, "stopped", STOPPED), log_on),
@@ -1367,11 +1499,12 @@ async fn ws_one(step: &Step<'_>, servers: &mut [Server], ws: &mut Option<Workspa
         WsTool::Fetch { to, .. } => {
             let rm = remote.take().expect("a copy has its server side");
             let server = &mut servers[rm.at];
+            let line = server.line(step.app);
             let mut prog = Progress::new(emit, &r.id);
-            let copied = match or_stop(&step.stop, server.fs()).await {
+            let copied = match or_stop(&step.stop, line.or_lost(server.fs())).await {
                 None => Err(CopyEnd::Stopped),
                 Some(Err(e)) => Err(CopyEnd::Failed(e)),
-                Some(Ok(fs)) => fetch(&step.stop, fs, &rm.path, root.clone(), &to, expect.clone(), asked, &mut prog).await,
+                Some(Ok(fs)) => fetch(&step.stop, &line, fs, &rm.path, root.clone(), &to, expect.clone(), asked, &mut prog).await,
             };
             match copied {
                 Err(CopyEnd::Stopped) => unrun(r, "stopped", STOPPED_COPYING),
@@ -1390,21 +1523,23 @@ async fn ws_one(step: &Step<'_>, servers: &mut [Server], ws: &mut Option<Workspa
         WsTool::Send { from, .. } => {
             let rm = remote.take().expect("a copy has its server side");
             let server = &mut servers[rm.at];
+            let line = server.line(step.app);
             // What it replaces, kept for Undo when it is at most 1 MiB.
             let old = if rm.exists && rm.size <= files::MAX_EDIT {
-                match or_stop(&step.stop, async { server.fs().await?.read_small(&rm.path).await }).await {
+                match or_stop(&step.stop, line.or_lost(async { server.fs().await?.read_small(&rm.path).await })).await {
                     None => return (unrun(r, "stopped", STOPPED), log_on),
                     Some(Ok((d, _))) => Some(d),
+                    Some(Err(e)) if e == exec::LOST => return (unrun(r, "failed", &e), log_on),
                     Some(Err(_)) => None,
                 }
             } else {
                 None
             };
             let mut prog = Progress::new(emit, &r.id);
-            let copied = match or_stop(&step.stop, server.fs()).await {
+            let copied = match or_stop(&step.stop, line.or_lost(server.fs())).await {
                 None => Err(CopyEnd::Stopped),
                 Some(Err(e)) => Err(CopyEnd::Failed(e)),
-                Some(Ok(fs)) => send(&step.stop, fs, root.clone(), &from, &rm.path, rm.exists, asked, &mut prog).await,
+                Some(Ok(fs)) => send(&step.stop, &line, fs, root.clone(), &from, &rm.path, rm.exists, asked, &mut prog).await,
             };
             match copied {
                 Err(CopyEnd::Stopped) => unrun(r, "stopped", STOPPED_COPYING),
@@ -1442,9 +1577,17 @@ enum CopyEnd {
     Failed(String),
 }
 
-/// One step of a copy, which Stop ends at once and a stall after `STALL`.
-async fn piece<T>(stop: &tokio::sync::watch::Receiver<bool>, f: impl std::future::Future<Output = Result<T, String>>) -> Result<T, CopyEnd> {
-    match or_stop(stop, tokio::time::timeout(STALL, f)).await {
+impl CopyEnd {
+    /// With the connection gone: nothing can be tidied up on the server.
+    fn lost(&self) -> bool {
+        matches!(self, CopyEnd::Failed(e) if e.starts_with(exec::LOST))
+    }
+}
+
+/// One step of a copy, which Stop ends at once, a lost connection when it is
+/// seen, and a stall after `STALL`.
+async fn piece<T>(stop: &tokio::sync::watch::Receiver<bool>, line: &Line, f: impl Future<Output = Result<T, String>>) -> Result<T, CopyEnd> {
+    match or_stop(stop, tokio::time::timeout(STALL, line.or_lost(f))).await {
         None => Err(CopyEnd::Stopped),
         Some(Err(_)) => Err(CopyEnd::Failed("the copy stalled: nothing moved for two minutes".into())),
         Some(Ok(Err(e))) => Err(CopyEnd::Failed(e)),
@@ -1486,6 +1629,7 @@ impl<'a> Progress<'a> {
 #[allow(clippy::too_many_arguments)]
 async fn fetch(
     stop: &tokio::sync::watch::Receiver<bool>,
+    line: &Line,
     fs: &Fs,
     from: &str,
     root: std::sync::Arc<workspace::Root>,
@@ -1497,9 +1641,9 @@ async fn fetch(
     use sha2::Digest;
     use tokio::io::AsyncWriteExt;
     if moved {
-        piece(stop, unmoved(fs, from)).await?;
+        piece(stop, line, unmoved(fs, from)).await?;
     }
-    let (mut src, total) = piece(stop, fs.open_read(from)).await?;
+    let (mut src, total) = piece(stop, line, fs.open_read(from)).await?;
     prog.total = total;
     let begun = local({
         let (root, to) = (root.clone(), to.to_string());
@@ -1519,19 +1663,21 @@ async fn fetch(
     let mut bytes = 0u64;
     let copied = async {
         loop {
-            let n = piece(stop, fs.read_piece(&mut src, &mut buf)).await?;
+            let n = piece(stop, line, fs.read_piece(&mut src, &mut buf)).await?;
             if n == 0 {
                 break;
             }
-            piece(stop, async { out.write_all(&buf[..n]).await.map_err(|e| workspace::io_why(&e)) }).await?;
+            piece(stop, line, async { out.write_all(&buf[..n]).await.map_err(|e| workspace::io_why(&e)) }).await?;
             hash.update(&buf[..n]);
             bytes += n as u64;
             prog.add(n);
         }
-        piece(stop, async { out.flush().await.map_err(|e| workspace::io_why(&e)) }).await
+        piece(stop, line, async { out.flush().await.map_err(|e| workspace::io_why(&e)) }).await
     }
     .await;
-    let _ = tokio::time::timeout(Duration::from_secs(10), fs.close(&mut src)).await;
+    if !copied.as_ref().is_err_and(CopyEnd::lost) {
+        let _ = tokio::time::timeout(Duration::from_secs(10), fs.close(&mut src)).await;
+    }
     if let Err(end) = copied {
         drop(out);
         let _ = local(move || {
@@ -1557,6 +1703,7 @@ async fn fetch(
 #[allow(clippy::too_many_arguments)]
 async fn send(
     stop: &tokio::sync::watch::Receiver<bool>,
+    line: &Line,
     fs: &Fs,
     root: std::sync::Arc<workspace::Root>,
     from: &str,
@@ -1575,28 +1722,28 @@ async fn send(
     .map_err(CopyEnd::Failed)?;
     prog.total = total;
     if moved {
-        piece(stop, unmoved(fs, to)).await?;
+        piece(stop, line, unmoved(fs, to)).await?;
     }
     let mut src = tokio::fs::File::from_std(file);
-    let mode = if existed { fs.mode(to).await } else { None };
-    let (tmp, mut dst) = piece(stop, fs.create_beside(to)).await?;
+    let mode = if existed { piece(stop, line, async { Ok(fs.mode(to).await) }).await? } else { None };
+    let (tmp, mut dst) = piece(stop, line, fs.create_beside(to)).await?;
     let mut hash = sha2::Sha256::new();
     let mut buf = vec![0u8; workspace::PIECE];
     let mut bytes = 0u64;
     let copied = async {
         loop {
-            let n = piece(stop, async { src.read(&mut buf).await.map_err(|e| workspace::io_why(&e)) }).await?;
+            let n = piece(stop, line, async { src.read(&mut buf).await.map_err(|e| workspace::io_why(&e)) }).await?;
             if n == 0 {
                 break;
             }
-            piece(stop, fs.write_piece(&mut dst, &buf[..n])).await?;
+            piece(stop, line, fs.write_piece(&mut dst, &buf[..n])).await?;
             hash.update(&buf[..n]);
             bytes += n as u64;
             prog.add(n);
         }
-        piece(stop, fs.close(&mut dst)).await?;
+        piece(stop, line, fs.close(&mut dst)).await?;
         // The last look before it takes the target's place.
-        piece(stop, async {
+        piece(stop, line, async {
             unmoved(fs, to).await?;
             match (fs.stat(to).await?, existed) {
                 (Some(_), false) => Err(files::APPEARED.to_string()),
@@ -1608,16 +1755,21 @@ async fn send(
     }
     .await;
     let placed = match copied {
-        Ok(()) => fs.put_in_place(&tmp, to, existed, mode).await.map_err(CopyEnd::Failed),
+        // Stop doesn't cut this short: it is a few requests, and half of them
+        // would leave the target gone.
+        Ok(()) => line.or_lost(fs.put_in_place(&tmp, to, existed, mode)).await.map_err(|e| CopyEnd::Failed(if e == exec::LOST { format!("{e}. The copy was whole, but whether it took its place at the target isn't known") } else { e })),
         Err(end) => Err(end),
     };
     if let Err(end) = placed {
+        if end.lost() {
+            return Err(end);
+        }
         let quick = Duration::from_secs(10);
         let _ = tokio::time::timeout(quick, fs.close(&mut dst)).await;
         let _ = tokio::time::timeout(quick, fs.remove(&tmp)).await;
         return Err(end);
     }
-    let st = fs.stat(to).await.ok().flatten();
+    let st = line.or_lost(fs.stat(to)).await.ok().flatten();
     let stamp = Stamp { size: st.as_ref().map_or(bytes, |s| s.size), mtime: st.and_then(|s| s.mtime), sha256: Some(hex::encode(hash.finalize())) };
     Ok((stamp, bytes))
 }
@@ -1800,8 +1952,9 @@ pub enum Wrote {
 /// file's stamp when it was read. A link, a folder or a device there now is
 /// refused (`Fs::stat`). The assistant and the agent gateway both write
 /// through here.
-pub async fn checked_write(fs: &Fs, path: &str, existed: bool, old: Option<&[u8]>, seen: Option<&Stamp>, new: &[u8], stop: &tokio::sync::watch::Receiver<bool>) -> Wrote {
-    let checked = or_stop(stop, async {
+#[allow(clippy::too_many_arguments)]
+pub async fn checked_write(line: &Line, fs: &Fs, path: &str, existed: bool, old: Option<&[u8]>, seen: Option<&Stamp>, new: &[u8], stop: &tokio::sync::watch::Receiver<bool>) -> Wrote {
+    let checks = async {
         // The folders on the way are resolved once more. Were one of them
         // swapped for a link while the card waited, the write would land
         // where the card and the checks never looked. SFTP has no way to
@@ -1820,9 +1973,8 @@ pub async fn checked_write(fs: &Fs, path: &str, existed: bool, old: Option<&[u8]
             }
         }
         Ok(())
-    })
-    .await;
-    match checked {
+    };
+    match or_stop(stop, line.or_lost(checks)).await {
         None => return Wrote::NotRun { state: "stopped", why: STOPPED.into() },
         Some(Err(e)) => return Wrote::NotRun { state: "failed", why: e },
         Some(Ok(())) => {}
@@ -1831,17 +1983,18 @@ pub async fn checked_write(fs: &Fs, path: &str, existed: bool, old: Option<&[u8]
     if *stop.borrow() {
         return Wrote::NotRun { state: "stopped", why: STOPPED.into() };
     }
-    match or_stop(stop, fs.write(path, new, !existed)).await.unwrap_or_else(|| Err(STOPPED_WRITING.into())) {
+    match or_stop(stop, line.or_lost(fs.write(path, new, !existed))).await.unwrap_or_else(|| Err(STOPPED_WRITING.into())) {
         Ok(stamp) => Wrote::Done(stamp),
         Err(e) => {
             // An open the server never answered may still be carried out
             // there, and one for writing empties the file when it is: what
-            // the file holds now says nothing. After Stop the server isn't
-            // asked again either: what is there is unknown.
-            let now = if *stop.borrow() || e == files::STUCK {
+            // the file holds now says nothing. After Stop, or with the
+            // connection lost, the server isn't asked again either: what is
+            // there is unknown.
+            let now = if *stop.borrow() || e == files::STUCK || e == exec::LOST {
                 Err(STOPPED_WRITING.to_string())
             } else {
-                or_stop(stop, content_now(fs, path)).await.unwrap_or_else(|| Err(STOPPED_WRITING.into()))
+                or_stop(stop, line.or_lost(content_now(fs, path))).await.unwrap_or_else(|| Err(STOPPED_WRITING.into()))
             };
             match after_failed_write(old, &now) {
                 None => Wrote::Failed { state: "failed", why: e, after_sha: None },
@@ -1856,6 +2009,7 @@ pub async fn checked_write(fs: &Fs, path: &str, existed: bool, old: Option<&[u8]
 
 async fn apply_change(
     server: &mut Server,
+    line: &Line,
     mut r: CallRecord,
     target: Target<'_>,
     new: Vec<u8>,
@@ -1864,10 +2018,10 @@ async fn apply_change(
 ) -> (CallRecord, Option<Undo>) {
     let Target { path, as_written, existed } = target;
     let seen = server.stamps.get(path).cloned();
-    let wrote = match or_stop(stop, server.fs()).await {
+    let wrote = match or_stop(stop, line.or_lost(server.fs())).await {
         None => return (unrun(r, "stopped", STOPPED), None),
         Some(Err(e)) => return (unrun(r, "failed", &e), None),
-        Some(Ok(fs)) => checked_write(fs, path, existed, old.as_deref(), seen.as_ref(), &new, stop).await,
+        Some(Ok(fs)) => checked_write(line, fs, path, existed, old.as_deref(), seen.as_ref(), &new, stop).await,
     };
     // The path as written names the same file: it counts as the assistant's
     // under that name too.
@@ -1984,18 +2138,20 @@ async fn run_command(step: &Step<'_>, server: &mut Server, mut r: CallRecord, co
     };
     let id = r.id.clone();
     let emit = step.emit;
-    let app = step.app.clone();
-    let srv: &Server = server;
+    let sid = server.session_id.clone().unwrap_or_default();
     let outcome = exec::run(
         &conn.handle,
         command,
         shell,
         Duration::from_secs(timeout),
         step.stop.clone(),
-        || srv.alive(&app),
+        OnConn { app: step.app, session_id: &sid, conn },
         |stream, text| emit(AiEvent::ToolOutput { call_id: id.clone(), stream: if stream == Stream::Out { "out".into() } else { "err".into() }, text }),
     )
     .await;
+    if matches!(&outcome, Ok(o) if o.ended == exec::Ended::Lost) || matches!(&outcome, Err(e) if e == exec::LOST) {
+        server.gone.store(true, Ordering::SeqCst);
+    }
     match outcome {
         Ok(o) => {
             // What it writes is the assistant's from now on, whether it ran
@@ -2003,12 +2159,7 @@ async fn run_command(step: &Step<'_>, server: &mut Server, mut r: CallRecord, co
             remember_unread(server, &command_writes(command, homes)).await;
             // A command that ran and failed is still a normal result for the
             // model: it reads the exit code and the output.
-            r.state = match o.ended {
-                exec::Ended::Exited => "done",
-                exec::Ended::Stopped => "stopped",
-                _ => "failed",
-            }
-            .into();
+            r.state = o.state().into();
             r.exit = o.status;
             r.summary = o.summary();
             r.result = o.for_model();
@@ -2019,9 +2170,8 @@ async fn run_command(step: &Step<'_>, server: &mut Server, mut r: CallRecord, co
             }
             r
         }
-        Err(e) => {
-            unrun(r, "failed", &e)
-        }
+        // Stopped before it started is no failure of the command's.
+        Err(e) => unrun(r, if *step.stop.borrow() { "stopped" } else { "failed" }, &e),
     }
 }
 
@@ -2119,6 +2269,20 @@ pub fn trimmed(mut r: CallRecord) -> CallRecord {
 mod tests {
     use super::*;
     use crate::ai::store::{file_for, ActionEntry, ChatSettings, Store};
+
+    /// A file call the server never answers ends with the connection, with what
+    /// the model is to do; one that has its answer keeps it.
+    #[tokio::test]
+    async fn a_file_call_ends_when_the_connection_is_lost() {
+        let never = std::future::pending::<Result<(), String>>;
+        let soon = || tokio::time::sleep(Duration::from_millis(50));
+        let lost = tokio::time::timeout(Duration::from_secs(5), first(never(), soon())).await.expect("it ended");
+        assert_eq!(lost.unwrap_err(), exec::LOST);
+        assert_eq!(first(async { Ok(7) }, async {}).await, Ok(7));
+        // A write cut off by it may have reached the file: nothing is known.
+        assert_eq!(after_failed_write(Some(b"old"), &Err(exec::LOST.into())), Some(String::new()));
+        assert!(CopyEnd::Failed(format!("{}. More", exec::LOST)).lost() && !CopyEnd::Failed("the copy stalled".into()).lost() && !CopyEnd::Stopped.lost());
+    }
 
     #[test]
     fn a_call_in_a_chat_with_several_servers_goes_only_to_the_server_it_names() {
