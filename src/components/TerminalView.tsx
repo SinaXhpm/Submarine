@@ -38,6 +38,7 @@ import { titleReporter, type TitleReporter } from '../util/terminalTitle';
 import { readCloseOnExit } from '../util/closeOnExit';
 import { tn, useT } from '../i18n';
 import { readClipboardText, copyText } from '../util/clipboard';
+import { visibleHeight } from '../util/visibleHeight';
 import { copyFromServer, osc52Copies, parseOsc52, readServerCopy, takeServerCopyHint } from '../util/osc52';
 import { exportTerminal, holdTerminalOutput, isLeaving, markLeaving, releaseTerminalOutput, takeArrival, type TermSnapshot } from '../util/detach';
 
@@ -2840,9 +2841,9 @@ const TerminalView = ({
       });
     };
 
-    let lastVvHeight = window.visualViewport?.height ?? window.innerHeight;
+    let lastVvHeight = visibleHeight();
     const onVvResize = () => {
-      const h = window.visualViewport?.height ?? window.innerHeight;
+      const h = visibleHeight();
       // The height is followed by all, or a terminal that was hidden while the
       // keyboard closed would miss its next opening. Only the terminal being
       // typed in moves: a shown pane beside it refits with its box and keeps
