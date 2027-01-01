@@ -1025,7 +1025,9 @@ need() {
 ///
 /// GNU tar's exit code 1 means a file changed while it was read, and zip's 18
 /// that a file could not be read. The archive is still made, and the tool's
-/// messages come back as a warning.
+/// messages come back as a warning. Other tars (macOS, FreeBSD, busybox) exit 1
+/// for everything, a full disk too: what they made then must not take the place
+/// of an archive that is whole.
 const ARCHIVE_FN: &str = r#"archive_main() {
   job_init
   cd -- "$1" || return 1
@@ -1057,7 +1059,11 @@ const ARCHIVE_FN: &str = r#"archive_main() {
   esac
   warn=0
   case $format/$rc in
-    zip/18|tar/1|tar.gz/1) warn=1; rc=0 ;;
+    zip/18) warn=1; rc=0 ;;
+    tar/1|tar.gz/1)
+      case $(tar --version </dev/null 2>/dev/null) in
+        *"GNU tar"*) warn=1; rc=0 ;;
+      esac ;;
   esac
   if [ "$rc" -eq 0 ] && [ "$stop" -eq 1 ]; then
     rc=130
@@ -2634,12 +2640,24 @@ mod tests {
         fn tar_exit_1_is_a_warning() {
             let root = temp_root("warn");
             let bin = root.join("bin");
-            fake_tool(&bin, "tar", "while [ $# -gt 0 ]; do case $1 in -czf|-cf) f=$2; shift;; esac; shift; done; echo data > \"$f\"; echo 'tar: a.log: file changed as we read it' >&2; exit 1");
+            let tar = |version: &str, says: &str| {
+                let body = format!("[ \"$1\" = --version ] && {{ echo '{version}'; exit 0; }}; while [ $# -gt 0 ]; do case $1 in -czf|-cf) f=$2; shift;; esac; shift; done; echo data > \"$f\"; echo 'tar: {says}' >&2; exit 1");
+                fake_tool(&bin, "tar", &body);
+            };
+            tar("tar (GNU tar) 1.34", "a.log: file changed as we read it");
             std::fs::write(root.join("a.log"), b"x").unwrap();
             let (code, out) = sh_job(&root, &archive_script(".", &strings(&["a.log"]), "o.tar.gz", Format::TarGz, false), Some(&bin), None);
             assert_eq!(code, 0, "{}", out);
             assert!(out.contains(WARN_MARKER) && out.contains("file changed as we read it"), "{}", out);
             assert!(root.join("o.tar.gz").is_file());
+            // From any other tar it can be a full disk: the archive there stays.
+            std::fs::write(root.join("o.tar.gz"), b"whole").unwrap();
+            for version in ["bsdtar 3.5.3 - libarchive 3.7.4", "tar (busybox) 1.36.1"] {
+                tar(version, "Write error");
+                let (code, out) = sh_job(&root, &archive_script(".", &strings(&["a.log"]), "o.tar.gz", Format::TarGz, true), Some(&bin), None);
+                assert!(code == 1 && out.contains("Write error") && !out.contains(WARN_MARKER), "{} {}", code, out);
+                assert_eq!(std::fs::read(root.join("o.tar.gz")).unwrap(), b"whole");
+            }
             no_staging_left(&root);
             let _ = std::fs::remove_dir_all(&root);
         }
