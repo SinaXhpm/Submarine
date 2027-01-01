@@ -73,9 +73,20 @@ pub(crate) struct TestServer {
     pub closed: Arc<AtomicUsize>,
     /// `signal` requests the client has sent.
     pub signals: Arc<AtomicUsize>,
+    /// Pass no `signal` request on, as OpenSSH before 9.8 does for a root login,
+    /// and let a command run on when its channel is closed. The assistant's
+    /// runner says process number 4242; the script that is to end it is
+    /// answered with this ("gone" ends the command, "left" doesn't).
+    refuses_signals: Option<&'static str>,
+    told_to_end: Arc<tokio::sync::Notify>,
+    /// The scripts such a server was sent on stdin, whole, and those on their way.
+    pub scripts: Arc<std::sync::Mutex<Vec<String>>>,
+    script_in: std::collections::HashMap<ChannelId, Vec<u8>>,
     /// Leave every channel open unanswered, as a wedged server does that still
     /// answers keepalives.
     no_answer_to_opens: bool,
+    /// The same from the first `exec` on.
+    silent_after_exec: bool,
     /// Turn every channel open down, as a server at its MaxSessions limit does.
     refuse_opens: bool,
     /// Answer every `exec` with what the client sends on stdin, then exit
@@ -174,9 +185,21 @@ impl TestServer {
         Self { sftp: answer, ..Self::default() }
     }
 
+    /// A server that refuses signals; the script that ends a command there
+    /// finds it "gone" or "left" (see `refuses_signals`).
+    pub(crate) fn refusing_signals(found: &'static str) -> Self {
+        Self { refuses_signals: Some(found), ..Self::default() }
+    }
+
     /// A server that never answers a channel open.
     pub(crate) fn not_answering_opens() -> Self {
         Self { no_answer_to_opens: true, ..Self::default() }
+    }
+
+    /// A server that runs a command, and is never heard from again: its
+    /// network went, and nobody closed the connection.
+    pub(crate) fn silent_after_exec() -> Self {
+        Self { silent_after_exec: true, ..Self::default() }
     }
 
     /// A server that turns every channel open down.
@@ -439,9 +462,34 @@ impl server::Handler for TestServer {
     ) -> Result<(), Self::Error> {
         let command = String::from_utf8_lossy(data).into_owned();
         self.commands.lock().unwrap().push(command.clone());
+        if self.silent_after_exec {
+            self.no_answer_to_opens = true;
+            return Ok(());
+        }
         #[cfg(unix)]
         if self.shell.is_some() {
             self.spawn_shell(channel, command, session.handle());
+            return Ok(());
+        }
+        if self.refuses_signals.is_some() {
+            session.channel_success(channel)?;
+            let Some((_, mark)) = command.rsplit_once(" sh ").filter(|(line, _)| line.contains("sh -c 'e=$1;")) else {
+                self.script_in.insert(channel, Vec::new());
+                return Ok(());
+            };
+            let (handle, told) = (session.handle(), Arc::clone(&self.told_to_end));
+            let said = format!("a login file's line\n{mark} 4242\nwarning\n");
+            tokio::spawn(async move {
+                // In two parts, as a slow server may send it.
+                let (a, b) = said.as_bytes().split_at(30);
+                let _ = handle.extended_data(channel, 1, a.to_vec()).await;
+                let _ = handle.extended_data(channel, 1, b.to_vec()).await;
+                let _ = handle.data(channel, b"out\n".to_vec()).await;
+                told.notified().await;
+                let _ = handle.exit_signal_request(channel, russh::Sig::TERM, false, String::new(), String::new()).await;
+                let _ = handle.eof(channel).await;
+                let _ = handle.close(channel).await;
+            });
             return Ok(());
         }
         if let Some(start) = self.flood_exec.clone() {
@@ -609,12 +657,25 @@ impl server::Handler for TestServer {
         if let Some(stdin) = self.stdin.get(&channel) {
             let _ = stdin.send(Some(data.to_vec()));
         }
+        if let Some(script) = self.script_in.get_mut(&channel) {
+            script.extend_from_slice(data);
+        }
         Ok(())
     }
 
     async fn channel_eof(&mut self, channel: ChannelId, session: &mut Session) -> Result<(), Self::Error> {
         if let Some(stdin) = self.stdin.remove(&channel) {
             let _ = stdin.send(None);
+        }
+        if let (Some(script), Some(found)) = (self.script_in.remove(&channel), self.refuses_signals) {
+            self.scripts.lock().unwrap().push(String::from_utf8_lossy(&script).into_owned());
+            if found == "gone" {
+                self.told_to_end.notify_one();
+            }
+            session.data(channel, format!("SUB_END={found}{}\n", if found == "left" { " 4243" } else { "" }).into_bytes())?;
+            session.exit_status_request(channel, 0)?;
+            session.eof(channel)?;
+            session.close(channel)?;
         }
         if self.stdin_back.remove(&channel) {
             session.exit_status_request(channel, 0)?;

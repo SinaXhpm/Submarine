@@ -17,7 +17,8 @@
 //! The bridge takes a random user name and password, so another program on
 //! this machine can't use it to reach through the user's server.
 
-use crate::ssh_manager::SshState;
+use super::exec;
+use crate::ssh_manager::{LastHeard, SshState};
 use rand::Rng;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
@@ -80,10 +81,40 @@ pub async fn stop_all() {
 
 /// The session's connection to carry the traffic: the tab's dedicated
 /// connection for forwards when it has one, else its main one.
-async fn connection(app: &tauri::AppHandle, session_id: &str) -> Option<crate::SessionHandleArc> {
+async fn connection(app: &tauri::AppHandle, session_id: &str) -> Option<Carrier> {
     let ssh = app.state::<SshState>();
-    let conns = ssh.connections.lock().await;
-    conns.get(&format!("{session_id}::fwd")).or_else(|| conns.get(session_id)).cloned()
+    let (key, handle) = {
+        let conns = ssh.connections.lock().await;
+        let fwd = format!("{session_id}::fwd");
+        match conns.get(&fwd) {
+            Some(h) => (fwd, h.clone()),
+            None => (session_id.to_string(), conns.get(session_id)?.clone()),
+        }
+    };
+    let heard = ssh.heard.lock().await.get(&key).cloned().unwrap_or_default();
+    Some(Carrier { app: app.clone(), key, handle, heard })
+}
+
+/// The SSH connection that carries a request.
+struct Carrier {
+    app: tauri::AppHandle,
+    key: String,
+    handle: crate::SessionHandleArc,
+    heard: LastHeard,
+}
+
+impl exec::Link for Carrier {
+    fn alive(&self) -> bool {
+        match self.app.state::<SshState>().connections.try_lock() {
+            Ok(m) => m.get(&self.key).is_some_and(|h| Arc::ptr_eq(h, &self.handle)),
+            // Busy: nothing changed that this must know about now.
+            Err(_) => true,
+        }
+    }
+
+    fn heard_since(&self, t: u64) -> bool {
+        self.heard.heard_since(t)
+    }
 }
 
 async fn accept_loop(listener: TcpListener, app: tauri::AppHandle, session_id: String, user: String, secret: String) {
@@ -130,12 +161,12 @@ async fn admit<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(sock: &m
 
 async fn serve(mut sock: TcpStream, greeting: OwnedSemaphorePermit, permits: &Arc<Semaphore>, app: &tauri::AppHandle, session_id: &str, user: &str, secret: &str) -> Result<(), String> {
     let (target, _permit) = admit(&mut sock, greeting, permits, user, secret).await?;
-    let Some(handle) = connection(app, session_id).await else {
+    let Some(carrier) = connection(app, session_id).await else {
         let _ = sock.write_all(&reply(0x03)).await; // network unreachable
         return Err("not connected".into());
     };
     let opened = {
-        let h = handle.read().await;
+        let h = carrier.handle.read().await;
         tokio::time::timeout(OPEN_TIMEOUT, h.channel_open_direct_tcpip(target.0.clone(), target.1 as u32, "127.0.0.1".to_string(), 0)).await
     };
     let channel = match opened {
@@ -147,8 +178,13 @@ async fn serve(mut sock: TcpStream, greeting: OwnedSemaphorePermit, permits: &Ar
     };
     sock.write_all(&reply(0x00)).await.map_err(|e| e.to_string())?;
     let mut stream = crate::tunnel::drained_stream(channel);
-    crate::tunnel::pump_channel(&mut sock, &mut stream).await;
-    Ok(())
+    // With the server gone the provider's answer never comes, and the request
+    // would wait for it to the end of its time: this end closes instead, and
+    // the request fails at once.
+    tokio::select! {
+        _ = crate::tunnel::pump_channel(&mut sock, &mut stream) => Ok(()),
+        _ = exec::lost(&carrier.handle, &carrier) => Err("the connection to the server was lost".into()),
+    }
 }
 
 fn reply(code: u8) -> [u8; 10] {

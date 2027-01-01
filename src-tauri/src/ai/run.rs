@@ -22,9 +22,12 @@ use tauri::Manager;
 /// Nothing from the provider for this long ends the request. There
 /// is no limit on a whole reply: a long, steady one is fine.
 const IDLE: Duration = Duration::from_secs(120);
-/// How long a provider may take to start its answer. A local model reading a
-/// long chat on a CPU can take minutes before its first byte.
-const FIRST_ANSWER: Duration = Duration::from_secs(600);
+/// How long a provider on the internet may take to start its answer: it says
+/// that one has begun long before the first word of it.
+const FIRST_ANSWER: Duration = Duration::from_secs(180);
+/// The same for a model that may run on a computer of the user's: reading a
+/// long chat on a CPU can take minutes before the first byte.
+const FIRST_ANSWER_LOCAL: Duration = Duration::from_secs(600);
 /// The same for a question that isn't a chat's reply: a test, a model list,
 /// a model's limits.
 const QUICK_ANSWER: Duration = Duration::from_secs(30);
@@ -265,6 +268,27 @@ async fn send(client: &reqwest::Client, method: reqwest::Method, url: &str, head
     Err(provider::parse_error(status.as_u16(), &body, request_id, retry_after).without_key(headers))
 }
 
+fn first_answer(ep: &Endpoint) -> Duration {
+    // An address of the user's own can be anything, a model at home behind
+    // https too.
+    let own = ep.kind == Kind::Compat && (ep.profile.local() || ep.profile == provider::profile::Profile::Custom);
+    if own || net::plain_http(&ep.base) {
+        FIRST_ANSWER_LOCAL
+    } else {
+        FIRST_ANSWER
+    }
+}
+
+/// What the user reads while a request is tried again.
+fn again(e: &ProviderError, wait: Duration) -> String {
+    let s = wait.as_secs();
+    match e.status {
+        Some(code) => format!("The provider is busy ({code}); trying again in {s} s."),
+        None if e.kind == "connection" => format!("Couldn't reach the provider; trying again in {s} s."),
+        None => format!("The provider is busy ({}); trying again in {s} s.", e.kind),
+    }
+}
+
 /// What the user is told when a provider doesn't start its answer in time.
 fn no_answer(wait: Duration) -> String {
     let s = wait.as_secs();
@@ -367,7 +391,7 @@ pub async fn test_provider(app: &tauri::AppHandle, db: &crate::DbState, row: Pro
     let caps = if ep.kind == Kind::Anthropic { caps(app, db, &row, &settings.model, None).await.ok() } else { None };
     let http = test_request(&ep, &settings, caps.as_ref(), shared().dropped_for(row.view.id))?;
     // A server on this machine or network may load the model first.
-    let wait = if ep.profile.local() || net::plain_http(&ep.base) { FIRST_ANSWER } else { QUICK_ANSWER };
+    let wait = if ep.profile.local() || net::plain_http(&ep.base) { FIRST_ANSWER_LOCAL } else { QUICK_ANSWER };
     let resp = send_within(wait, &client, reqwest::Method::POST, &http.url, &http.headers, Some(&http.body)).await.map_err(|e| chatgpt::told(ep.kind, e))?;
     // The sender stays alive to the end: a dropped one reads as Stop.
     let (_keep, never) = tokio::sync::watch::channel(false);
@@ -539,6 +563,24 @@ impl From<String> for Failure {
 /// A message gets this many tool steps; then the chat asks whether to go on.
 const MAX_STEPS: usize = 40;
 
+/// Stop ends a run within moments, and a command that won't end within seconds
+/// (`exec::run`). Whatever else still holds the run up this long after Stop is
+/// left behind, so that Stop always ends the answer.
+const STOP_AT_LATEST: Duration = Duration::from_secs(15);
+
+/// What `work` gives, or `None` when it is still not done `latest` after Stop.
+async fn until_stopped<T>(stop: tokio::sync::watch::Receiver<bool>, latest: Duration, work: impl Future<Output = T>) -> Option<T> {
+    let late = async {
+        super::exec::stopped(&stop).await;
+        tokio::time::sleep(latest).await;
+    };
+    tokio::select! {
+        biased;
+        r = work => Some(r),
+        _ = late => None,
+    }
+}
+
 pub async fn run(input: RunInput) {
     let RunInput { app, run_id, chat_id, generation, user_seq, session_id, sessions, channel, stop } = input;
     let send_ev = |e: AiEvent| {
@@ -546,10 +588,16 @@ pub async fn run(input: RunInput) {
     };
     // The newest user turn: the message, or the results of the last step.
     let mut last_user = user_seq;
-    let outcome = answer(&app, run_id, chat_id, generation, &mut last_user, session_id, sessions, stop, &send_ev).await;
+    let outcome = until_stopped(stop.clone(), STOP_AT_LATEST, answer(&app, run_id, chat_id, generation, &mut last_user, session_id, sessions, stop, &send_ev)).await;
     let (stop, error) = match outcome {
-        Ok(s) => (s, None),
-        Err(f) => {
+        Some(Ok(s)) => (s, None),
+        // Left behind in the middle of a step: its calls are answered as ones
+        // that may have run, so the chat can go on.
+        None => {
+            let _ = with_store_at(generation, move |s| super::stopped_midway(s, chat_id)).await;
+            ("stopped".to_string(), None)
+        }
+        Some(Err(f)) => {
             // Every failure marks the message as unanswered, a failure before
             // the request (a route that isn't available, say) as much as one
             // in the middle of the reply, so the chat offers to try again.
@@ -671,15 +719,16 @@ async fn request(a: &Ask<'_>, history: &mut Vec<Value>, stripped: &mut bool, sto
         // Stop works while the provider hasn't answered yet, and a provider
         // that never does gives up in the end.
         let sent = tokio::select! {
-            r = tokio::time::timeout(FIRST_ANSWER, send(a.client, reqwest::Method::POST, &http.url, &http.headers, Some(&http.body))) => r,
+            r = tokio::time::timeout(first_answer(ep), send(a.client, reqwest::Method::POST, &http.url, &http.headers, Some(&http.body))) => r,
             _ = st.changed() => return Ok(Got::Stopped(String::new())),
             why = &mut taken_back => return Err(why.into()),
         };
         let Ok(sent) = sent else {
-            return Err(no_answer(FIRST_ANSWER).into());
+            return Err(no_answer(first_answer(ep)).into());
         };
         let failure = match sent {
             Ok(resp) => {
+                send_ev(AiEvent::Answering);
                 // What the provider's headers say is left of its limits, for
                 // this request: the page shows the newest.
                 if let Some(l) = limits(&resp, a.ep.kind) {
@@ -719,7 +768,7 @@ async fn request(a: &Ask<'_>, history: &mut Vec<Value>, stripped: &mut bool, sto
         if failure.retryable() && retries < MAX_RETRIES {
             retries += 1;
             let wait = failure.retry_after.unwrap_or(Duration::from_secs(if retries == 1 { 2 } else { 6 }));
-            send_ev(AiEvent::Notice { kind: "retry".into(), text: format!("The provider is busy ({}); trying again in {} s.", failure.status.map(|s| s.to_string()).unwrap_or_else(|| failure.kind.clone()), wait.as_secs()) });
+            send_ev(AiEvent::Notice { kind: "retry".into(), text: again(&failure, wait) });
             let mut st = stop.clone();
             tokio::select! {
                 _ = tokio::time::sleep(wait) => {}
@@ -1309,6 +1358,23 @@ async fn finish_failed(generation: u64, chat_id: i64, user_seq: i64, failure: Op
 mod tests {
     use super::*;
 
+    /// Whatever a run hangs on, Stop ends it; work that ends in time is never cut.
+    #[tokio::test]
+    async fn stop_leaves_work_behind_that_never_ends() {
+        let (tx, stop) = tokio::sync::watch::channel(false);
+        let short = Duration::from_millis(200);
+        let work = async {
+            tokio::time::sleep(short * 2).await;
+            1
+        };
+        assert_eq!(until_stopped(stop.clone(), short, work).await, Some(1), "not stopped: it takes as long as it takes");
+        tx.send(true).unwrap();
+        assert_eq!(until_stopped(stop.clone(), Duration::from_secs(30), async { 2 }).await, Some(2));
+        let began = std::time::Instant::now();
+        assert_eq!(until_stopped(stop, short, std::future::pending::<u8>()).await, None);
+        assert!(began.elapsed() >= short && began.elapsed() < Duration::from_secs(10));
+    }
+
     #[test]
     fn the_providers_rate_limits_come_from_its_headers() {
         let from = |kind, pairs: &[(&str, &str)]| {
@@ -1502,7 +1568,30 @@ mod tests {
     #[test]
     fn timeouts_say_how_long() {
         assert_eq!(no_answer(QUICK_ANSWER), "[AI] TIMEOUT: the provider didn't answer in 30 seconds");
-        assert_eq!(no_answer(FIRST_ANSWER), "[AI] TIMEOUT: the provider didn't answer in 10 minutes");
+        assert_eq!(no_answer(FIRST_ANSWER), "[AI] TIMEOUT: the provider didn't answer in 3 minutes");
+        assert_eq!(no_answer(FIRST_ANSWER_LOCAL), "[AI] TIMEOUT: the provider didn't answer in 10 minutes");
+    }
+
+    /// Only a model that may run at the user's own place gets ten minutes.
+    #[test]
+    fn a_provider_on_the_internet_is_given_up_on_sooner() {
+        let ep = |kind, profile, base: &str| Endpoint { kind, profile, base: base.into(), key: None, allow_data_collection: false };
+        for (kind, profile) in [(Kind::Anthropic, provider::profile::Profile::Custom), (Kind::ChatGpt, provider::profile::Profile::Custom), (Kind::Compat, provider::profile::Profile::OpenRouter), (Kind::Compat, provider::profile::Profile::Gemini)] {
+            assert_eq!(first_answer(&ep(kind, profile, "https://api.example")), FIRST_ANSWER);
+        }
+        for (profile, base) in [(provider::profile::Profile::Ollama, "https://gpu.example"), (provider::profile::Profile::Custom, "https://gpu.example"), (provider::profile::Profile::OpenRouter, "http://127.0.0.1:1234")] {
+            assert_eq!(first_answer(&ep(Kind::Compat, profile, base)), FIRST_ANSWER_LOCAL);
+        }
+    }
+
+    /// A provider that can't be reached isn't called busy.
+    #[test]
+    fn trying_again_says_why() {
+        let wait = Duration::from_secs(2);
+        assert_eq!(again(&ProviderError::ours("connection", "x"), wait), "Couldn't reach the provider; trying again in 2 s.");
+        assert_eq!(again(&ProviderError::ours("overloaded_error", "x"), wait), "The provider is busy (overloaded_error); trying again in 2 s.");
+        let busy = ProviderError { status: Some(529), ..ProviderError::ours("overloaded_error", "x") };
+        assert_eq!(again(&busy, wait), "The provider is busy (529); trying again in 2 s.");
     }
 
     #[tokio::test]

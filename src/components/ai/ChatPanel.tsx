@@ -44,9 +44,13 @@ interface Live {
   notices: { kind: string; text: string }[];
   usage: Usage | null;
   context: ContextUse | null;
+  /** The provider took the newest request: its answer is on the way. */
+  answering: boolean;
+  /** When the newest event came. */
+  at: number;
 }
 
-const fresh = (model: string): Live => ({ runId: null, userSeq: null, segs: [], calls: {}, cards: {}, model, notices: [], usage: null, context: null });
+const fresh = (model: string): Live => ({ runId: null, userSeq: null, segs: [], calls: {}, cards: {}, model, notices: [], usage: null, context: null, answering: false, at: Date.now() });
 
 const fmt = (n: number) => (n >= 10000 ? `${Math.round(n / 1000)}k` : n.toLocaleString());
 
@@ -79,12 +83,17 @@ const REPORT_QUOTE_MAX = 3000;
 
 /** How long the message box's Stop ignores the pointer once it takes the
  *  place of Send or Queue: the click or tap that sent or queued the message
- *  is still under it. */
+ *  is still under it. Longer for the second click of a double-click. */
 const STOP_GRACE_MS = 400;
+const STOP_DOUBLE_MS = 900;
+
+/** "stop" typed while the assistant answers is Stop, not a message for later. */
+const SAYS_STOP = /^\/?stop[.!]*$/i;
 
 /** A message written while the assistant answers. The run's next step takes it
  *  along with its results; when there is none (the answer ends first), it is
- *  sent by itself once the answers before it end, however they end. */
+ *  sent by itself once the answers before it end. Stop puts it back in the
+ *  message box instead. */
 interface Queued {
   id: number;
   text: string;
@@ -202,6 +211,26 @@ const ReplyLimit = ({ value, cap, disabled, onSet }: { value: number | null; cap
   );
 };
 
+/** Shown while the answer brings nothing new, with how long that has been: a
+ *  provider that doesn't answer looked like an app that hangs. After text it
+ *  shows only once that took a while. */
+const Waiting = ({ live, host, after }: { live: Live; host: string; after: boolean }) => {
+  const [, tick] = useState(0);
+  useEffect(() => {
+    const t = setInterval(() => tick((n) => n + 1), 1000);
+    return () => clearInterval(t);
+  }, []);
+  const s = Math.floor((Date.now() - live.at) / 1000);
+  if (after && s < 10) return null;
+  const mute = s >= 30 && !live.answering;
+  return (
+    <div data-quiet className={`flex items-center gap-2 text-[12px] ${mute ? "text-amber-300" : "text-zinc-500"}`}>
+      <Loader2 size={12} className="animate-spin shrink-0" />
+      <span className="min-w-0 break-words">{mute ? `No answer from ${host} yet` : `${live.model || "Waiting"}…`}{s >= 10 && <span className="tabular-nums">{` · ${s < 60 ? `${s} s` : `${Math.floor(s / 60)} min ${s % 60} s`}`}</span>}</span>
+    </div>
+  );
+};
+
 /** An icon button in a chat's bar: as tall on a phone as the bar's other controls. */
 export const barIcon = "h-10 w-9 sm:h-7 sm:w-7 shrink-0 rounded-lg flex items-center justify-center";
 
@@ -234,11 +263,12 @@ const addCard = (l: Live, id: string, call: LiveCall): Live => {
 const reduce = (l: Live, e: AiEvent): Live => {
   switch (e.type) {
     case "run_started": return { ...l, runId: e.run_id, userSeq: e.user_seq, model: e.model };
-    case "user_message": return { ...l, segs: [...l.segs, { kind: "user", text: e.text }] };
+    case "user_message": return { ...l, answering: false, segs: [...l.segs, { kind: "user", text: e.text }] };
     case "model": return { ...l, model: e.model };
     case "text_delta": return { ...l, segs: grow(l.segs, "text", e.text) };
     case "thinking_delta": return { ...l, segs: grow(l.segs, "thinking", e.text) };
-    case "notice": return { ...l, notices: [...l.notices, { kind: e.kind, text: e.text }] };
+    case "answering": return { ...l, answering: true };
+    case "notice": return { ...l, answering: l.answering && e.kind !== "retry", notices: [...l.notices, { kind: e.kind, text: e.text }] };
     case "usage": return { ...l, usage: e.usage };
     case "context": return { ...l, context: { used: e.used, limit: e.limit } };
     case "tool_call":
@@ -261,8 +291,8 @@ const reduce = (l: Live, e: AiEvent): Live => {
       const c = l.calls[key];
       // A result for a card that has one is another call's (the id was
       // repeated), and a call that never waited or ran has no card yet.
-      if (!c || c.record) return addCard(l, e.call_id, fromRecord(e.record));
-      return { ...l, calls: { ...l.calls, [key]: { ...c, how: e.record.how ?? c.how, out: c.out || e.record.out || "", err: c.err || e.record.err || "", record: e.record } } };
+      if (!c || c.record) return { ...addCard(l, e.call_id, fromRecord(e.record)), answering: false };
+      return { ...l, answering: false, calls: { ...l.calls, [key]: { ...c, how: e.record.how ?? c.how, out: c.out || e.record.out || "", err: c.err || e.record.err || "", record: e.record } } };
     }
     default: return l;
   }
@@ -446,6 +476,15 @@ export const ChatPanel = ({
   queueRef.current = queue;
   const queueSeq = useRef(0);
   const queueRev = useRef(0);
+  // Stop was pressed: shown until the answer has ended, which a command on a
+  // slow server can hold up for some seconds.
+  const [stopping, setStopping] = useState(false);
+  // The same for the code that is starting a run: before the run has its id
+  // there is nothing to stop yet, so it is stopped once it has.
+  const stopWanted = useRef(false);
+  // The last message queued when Stop was pressed. Those up to it go back to
+  // the message box once the answer has ended; later ones are sent.
+  const stopMark = useRef<number | null>(null);
   const runId = live?.runId ?? null;
   // A failure here loses nothing: what the run doesn't take is sent after it.
   useEffect(() => {
@@ -486,8 +525,8 @@ export const ChatPanel = ({
   const drawerRef = useRef<HTMLDivElement>(null);
   const drawerButton = useRef<HTMLButtonElement>(null);
   const composer = useRef<HTMLTextAreaElement>(null);
-  // When the last answer or summary started, for the message box's Stop.
-  const startedAt = useRef(-Infinity);
+  // When a click or tap last sent or queued a message, for the message box's Stop.
+  const clickedAt = useRef(-Infinity);
   const scroller = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
   const runEvent = useRef(onRunEvent);
@@ -707,10 +746,15 @@ export const ChatPanel = ({
     } else {
       runFeed.current?.emit(e, chatId);
     }
-    setLive((cur) => reduce(cur ?? fresh(""), e));
+    const at = Date.now();
+    setLive((cur) => ({ ...reduce(cur ?? fresh(""), e), at }));
     if (e.type === "user_message") setQueue((q) => q.filter((x) => x.id !== e.id));
     if (e.type === "limits" && runProvider.current === providerNow.current) setLimits(e.limits);
+    if (e.type === "run_started" && stopWanted.current) void ai.stop(e.run_id).catch(() => {});
     if (e.type === "run_finished") {
+      // Stopped from outside (the AI terminal's Ctrl+C, the chat's menu): the
+      // queue stops with it, as with the Stop here.
+      if (e.stop === "stopped") stopMark.current ??= queueSeq.current;
       // The plan's refusal can be a sign-in that ended: the provider says so.
       if (chatGptError(e.error)) providersRef.current?.();
       // A failed run marks its message ("No answer: …"), which the reload
@@ -777,7 +821,8 @@ export const ChatPanel = ({
     setError(null);
     setPlanError(null);
     setSignedIn(false);
-    startedAt.current = performance.now();
+    stopWanted.current = false;
+    setStopping(false);
     stick.current = true;
     callServer.current.clear();
     if (multi) {
@@ -797,7 +842,10 @@ export const ChatPanel = ({
     setLive(fresh(settings?.model ?? ""));
     runProvider.current = settings?.provider_id ?? null;
     const runSessions = multi ? memberSessions : null;
-    const go = () => (kind === "send" ? ai.send(chatId, body ?? "", onEvent, sessionId, runSessions) : ai.retry(chatId, onEvent, sessionId, runSessions));
+    const go = async () => {
+      const id = await (kind === "send" ? ai.send(chatId, body ?? "", onEvent, sessionId, runSessions) : ai.retry(chatId, onEvent, sessionId, runSessions));
+      if (stopWanted.current) void ai.stop(id).catch(() => {});
+    };
     try {
       await go();
       if (kind === "send") void load();
@@ -805,7 +853,8 @@ export const ChatPanel = ({
       const pid = consentNeeded(e);
       const own = pid !== null && pid === settings?.provider_id ? pid : null;
       try {
-        if (own !== null && (await askConsent(own))) {
+        // Stopped before it started: nothing is asked, and nothing is sent.
+        if (own !== null && !stopWanted.current && (await askConsent(own))) {
           await go();
           if (kind === "send") void load();
           onChanged();
@@ -827,9 +876,11 @@ export const ChatPanel = ({
     const body = text.trim();
     if (!body || continuing) return;
     setText("");
+    if (live && SAYS_STOP.test(body)) {
+      requestStop();
+      return;
+    }
     if (live || queue.length > 0) {
-      // Stop takes the Queue button's place now (see STOP_GRACE_MS).
-      startedAt.current = performance.now();
       const id = ++queueSeq.current;
       setQueue((q) => [...q, { id, text: body }]);
       return;
@@ -837,11 +888,22 @@ export const ChatPanel = ({
     void start("send", body);
   };
 
-  // A queued message no step took goes once the answer before it ends, however
-  // it ends: Stop stops one answer, and the queue goes on (Remove all empties it).
+  // A queued message no step took goes once the answer before it ends. After
+  // Stop, what was queued until then goes back to the message box instead: a
+  // next answer right away would look as if Stop had done nothing.
   const drain = useRef<() => void>(() => {});
   drain.current = () => {
-    if (live || continuing || !view || queue.length === 0) return;
+    if (live || continuing || !view) return;
+    setStopping(false);
+    const upTo = stopMark.current ?? -1;
+    stopMark.current = null;
+    const back = queue.filter((q) => q.id <= upTo);
+    if (back.length > 0) {
+      setQueue(queue.filter((q) => q.id > upTo));
+      setText((typed) => joined([...back.map((q) => q.text), typed]));
+      return;
+    }
+    if (queue.length === 0) return;
     const [next, ...rest] = queue;
     setQueue(rest);
     void start("send", next.text);
@@ -859,20 +921,35 @@ export const ChatPanel = ({
 
   const removeQueued = (id: number) => setQueue((list) => list.filter((x) => x.id !== id));
 
-  const stop = () => {
-    if (live?.runId) void ai.stop(live.runId);
+  /** Every Stop here. Before the run has its id, and for the summary of
+   *  "Continue in a new chat", the chat's runs are stopped; one that isn't
+   *  there yet is stopped as it starts (`stopWanted`). Pressed again, it asks
+   *  again. */
+  const requestStop = () => {
+    stopWanted.current = true;
+    stopMark.current = queueSeq.current;
+    setStopping(true);
+    (live?.runId != null ? ai.stop(live.runId) : ai.stopChat(chatId)).catch((e) => {
+      if (!alive.current) return;
+      setStopping(false);
+      setError(errText(e));
+    });
   };
+  // The summary's run is there only once what the new chat needs was checked,
+  // and its id isn't known here.
+  useEffect(() => {
+    if (!stopping || !continuing) return;
+    const again = window.setInterval(() => void ai.stopChat(chatId).catch(() => {}), 500);
+    return () => window.clearInterval(again);
+  }, [stopping, continuing, chatId]);
 
   // The message box's Stop takes the Send button's place, so the second
   // click of a double-click on Send, or a quick second tap, would land on it:
-  // those stop nothing (see STOP_GRACE_MS). A click from the keyboard has no
-  // count and stops at once. Before the run has its id, and for the summary
-  // of "Continue in a new chat", the chat's runs are stopped.
+  // those stop nothing (see STOP_GRACE_MS), and every other press does.
   const stopFromComposer = (e: React.MouseEvent) => {
-    if (e.detail > 1) return;
-    if (e.detail === 1 && performance.now() - startedAt.current < STOP_GRACE_MS) return;
-    if (live?.runId != null) void ai.stop(live.runId);
-    else void ai.stopChat(chatId);
+    const since = performance.now() - clickedAt.current;
+    if (e.detail > 0 && since < (e.detail > 1 ? STOP_DOUBLE_MS : STOP_GRACE_MS)) return;
+    requestStop();
   };
 
   const decide = async (callId: string, answer: Answer) => {
@@ -1108,7 +1185,8 @@ export const ChatPanel = ({
     if (!onContinued) return;
     setError(null);
     setPlanError(null);
-    startedAt.current = performance.now();
+    stopWanted.current = false;
+    setStopping(false);
     setContinuing(true);
     onContinuing?.(true);
     const go = () => ai.continueChat(chatId, sessionId, multi ? memberSessions : null);
@@ -1120,8 +1198,8 @@ export const ChatPanel = ({
         // As for a send: only the chat's own provider is asked about.
         const pid = consentNeeded(e);
         if (pid === null || pid !== settings?.provider_id) throw e;
-        // A no to the dialog shows nothing.
-        if (!(await askConsent(pid))) return;
+        // A no to the dialog shows nothing, and nor does Stop.
+        if (stopWanted.current || !(await askConsent(pid))) return;
         r = await go();
       }
       onChanged();
@@ -1410,8 +1488,8 @@ export const ChatPanel = ({
       {elsewhere && !live && !continuing && (
         <div className="shrink-0 px-3 py-1 text-[11px] text-zinc-400 border-b border-white/5 flex items-center gap-2">
           <Loader2 size={11} className="animate-spin shrink-0" />
-          <span className="flex-1">This chat is answering in another view.</span>
-          <button type="button" onClick={() => void ai.stopChat(chatId).then(onChanged)} className="h-10 sm:h-7 px-2.5 rounded-lg text-[11.5px] font-semibold border border-white/10 text-zinc-300 hover:bg-white/5">
+          <span className="flex-1">{stopping ? "Stopping the answer in the other view…" : "This chat is answering in another view."}</span>
+          <button type="button" onClick={requestStop} className="h-10 sm:h-7 px-2.5 rounded-lg text-[11.5px] font-semibold border border-white/10 text-zinc-300 hover:bg-white/5">
             Stop
           </button>
         </div>
@@ -1472,7 +1550,7 @@ export const ChatPanel = ({
             {live.segs.map((s, i) =>
               s.kind === "call" ? (
                 live.calls[s.key] && (
-                  <ToolCard key={s.key} call={live.calls[s.key]} live canAlways={canAlwaysOn(live.calls[s.key].server)} onDecide={(a) => decide(live.calls[s.key].id, a)} onStop={stop}
+                  <ToolCard key={s.key} call={live.calls[s.key]} live canAlways={canAlwaysOn(live.calls[s.key].server)} onDecide={(a) => decide(live.calls[s.key].id, a)} onStop={requestStop} stopping={stopping}
                     onUndo={undoFor(live.calls[s.key].server)} serverName={multi ? nameOf(live.calls[s.key].server) : null} />
                 )
               ) : s.kind === "user" ? (
@@ -1485,8 +1563,10 @@ export const ChatPanel = ({
                 </div>
               ),
             )}
-            {(live.segs.length === 0 || ["call", "user"].includes(live.segs[live.segs.length - 1].kind)) && !Object.values(live.calls).some((c) => !c.record) && (
-              <div className="flex items-center gap-2 text-[12px] text-zinc-500"><Loader2 size={12} className="animate-spin" /> {live.model || "Waiting"}…</div>
+            {stopping && !Object.values(live.calls).some((c) => !c.record) ? (
+              <div role="status" className="flex items-center gap-2 text-[12px] text-zinc-500"><Loader2 size={12} className="animate-spin" /> Stopping…</div>
+            ) : !Object.values(live.calls).some((c) => !c.record) && (
+              <Waiting live={live} host={providers.find((p) => p.id === runProvider.current)?.host ?? "the provider"} after={["text", "thinking"].includes(live.segs[live.segs.length - 1]?.kind ?? "")} />
             )}
             {live.notices.map((n, i) => (
               <div key={i} className={`text-[11.5px] rounded-lg px-3 py-1.5 border ${n.kind === "context" || n.kind === "max_sessions" || n.kind === "steps" || n.kind === "hidden" ? "text-amber-300 bg-amber-500/10 border-amber-500/20" : "text-zinc-400 bg-white/[0.03] border-white/5"}`}>{n.text}</div>
@@ -1505,8 +1585,8 @@ export const ChatPanel = ({
                 {continuing ? "Writing a summary…" : "Continue in a new chat"}
               </button>
               {continuing && (
-                <button type="button" onClick={() => void ai.stopChat(chatId)} className="h-10 sm:h-8 px-2.5 rounded-lg text-[12px] font-semibold border border-white/10 text-zinc-300 hover:bg-white/5">
-                  Stop
+                <button type="button" onClick={requestStop} className="h-10 sm:h-8 px-2.5 rounded-lg text-[12px] font-semibold border border-white/10 text-zinc-300 hover:bg-white/5">
+                  {stopping ? "Stopping…" : "Stop"}
                 </button>
               )}
             </div>
@@ -1515,7 +1595,7 @@ export const ChatPanel = ({
         {continuing && !(share !== null && share >= CONTEXT_WARN) && (
           <div className="flex items-center gap-2 text-[12px] text-zinc-400">
             <Loader2 size={12} className="animate-spin" /> Writing a summary for the new chat…
-            <button type="button" onClick={() => void ai.stopChat(chatId)} className="h-10 sm:h-7 px-2 rounded-lg text-[11px] border border-white/10 text-zinc-300 hover:bg-white/5">Stop</button>
+            <button type="button" onClick={requestStop} className="h-10 sm:h-7 px-2 rounded-lg text-[11px] border border-white/10 text-zinc-300 hover:bg-white/5">{stopping ? "Stopping…" : "Stop"}</button>
           </div>
         )}
         {error && <div className="text-[12px] text-rose-300 bg-rose-500/10 border border-rose-500/20 rounded-lg px-3 py-2" dir="auto">{error}</div>}
@@ -1623,11 +1703,12 @@ export const ChatPanel = ({
             <button
               type="button"
               aria-label="Stop"
-              title={queue.length > 0 ? "Stop this answer. The queued messages still go." : "Stop the answer"}
+              aria-busy={stopping}
+              title={stopping ? "Stopping…" : queue.length > 0 ? "Stop the answer. The queued messages go back to the message box." : "Stop the answer"}
               onClick={stopFromComposer}
               className="h-10 w-10 shrink-0 rounded-xl bg-rose-500/15 border border-rose-500/40 text-rose-300 flex items-center justify-center hover:bg-rose-500/25 transition-all"
             >
-              <Square size={14} fill="currentColor" />
+              {stopping ? <Loader2 size={16} className="animate-spin" /> : <Square size={14} fill="currentColor" />}
             </button>
           )}
           {/* While an answer runs, what is typed gets the Send button's place
@@ -1639,8 +1720,10 @@ export const ChatPanel = ({
               aria-label={live ? "Add to queue" : "Send"}
               title={live ? (hasSteps ? "Send while the assistant works" : "Send after this answer") : undefined}
               disabled={!text.trim()}
-              onClick={() => {
+              onClick={(e) => {
                 const queueing = !!live;
+                // Stop takes this button's place now.
+                if (e.detail > 0) clickedAt.current = performance.now();
                 send();
                 // The Queue button goes with the text: the box keeps the focus.
                 if (queueing && !IS_MOBILE) composer.current?.focus();

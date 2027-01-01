@@ -14,7 +14,7 @@ use super::hub::Hub;
 use super::mask::Mask;
 use super::tools::FileTool;
 use crate::ai::act::{self, Answer, CallRecord, Preview, Wrote};
-use crate::ai::exec::{self, Ended, Facts, Stream};
+use crate::ai::exec::{self, Facts, Stream};
 use crate::ai::files::{Fs, Stamp};
 use crate::ai::gate::{Ctx, Decision, How, Level};
 use crate::ai::tools::{self as ai_tools, Tool};
@@ -54,6 +54,15 @@ impl Reach {
             Reach::Ssh(c) => c.alive(app, session),
             Reach::Ftp(f) => f.alive(app, session),
         }
+    }
+
+    /// The connection, for the calls that wait on it.
+    fn line(&self, app: &tauri::AppHandle, session: &str) -> act::Line {
+        let through = match self {
+            Reach::Ssh(c) => act::Through::Ssh(c.clone()),
+            Reach::Ftp(f) => act::Through::Ftp(f.clone()),
+        };
+        act::Line { app: app.clone(), session_id: session.to_string(), through, gone: Arc::default() }
     }
 
     /// A file access over it: an SFTP session of its own over SSH, the FTP
@@ -193,7 +202,7 @@ impl Drop for Queued<'_> {
     }
 }
 
-async fn facts_of(live: &Live, halt: &watch::Receiver<bool>) -> Result<Facts, String> {
+async fn facts_of(live: &Live, line: &act::Line, halt: &watch::Receiver<bool>) -> Result<Facts, String> {
     let mut slot = live.facts.lock().await;
     if let Some(f) = slot.as_ref() {
         return Ok(f.clone());
@@ -202,7 +211,7 @@ async fn facts_of(live: &Live, halt: &watch::Receiver<bool>) -> Result<Facts, St
         // FTP has no shell to ask: what its connection reported.
         Reach::Ftp(r) => r.facts(),
         Reach::Ssh(c) => {
-            let f = exec::probe(&c.handle, halt.clone()).await?;
+            let f = line.or_lost(exec::probe(&c.handle, halt.clone())).await?;
             // A probe that was cut short found nothing to keep.
             if *halt.borrow() {
                 return Err(STOPPED.into());
@@ -311,6 +320,7 @@ async fn told_apart(hub: &Hub, grant: &Grant, mut record: CallRecord, state: &st
 /// it. No host name and no address is in it; the mask goes over it all the
 /// same.
 pub async fn facts(hub: &Hub, connection: u64, access: &str, stop: watch::Receiver<bool>) -> (String, bool) {
+    let Some(app) = hub.app() else { return ("Submarine isn't ready yet".into(), true) };
     let (grant, live) = match hub.grant(connection, access) {
         Ok(found) => found,
         Err(why) => return (why, true),
@@ -353,7 +363,7 @@ pub async fn facts(hub: &Hub, connection: u64, access: &str, stop: watch::Receiv
         record.how = Some("read_only".into());
     }
     hub.call_event(&grant, AiEvent::ToolRunning { call_id: record.id.clone(), how: record.how.clone().unwrap_or_default(), command: None });
-    match facts_of(&live, &halt).await {
+    match facts_of(&live, &live.reach.line(app, &live.session), &halt).await {
         Ok(f) => {
             let text = live.mask.apply(&shape::strip_tags(&f.text)).into_owned();
             record.state = "done".into();
@@ -403,7 +413,8 @@ pub async fn run(hub: &Hub, connection: u64, access: &str, command: String, time
     };
     let mut record = CallRecord { id: super::tools::new_id(16), tool: "run_command".into(), input: json!({"command": command, "timeout_seconds": timeout}), level: Some(mode_name(&grant)), ..Default::default() };
 
-    let facts = match facts_of(&live, &halt).await {
+    let line = live.reach.line(app, &live.session);
+    let facts = match facts_of(&live, &line, &halt).await {
         Ok(f) => f,
         Err(e) => return unrun(hub, &grant, record, if *halt.borrow() { "stopped" } else { "failed" }, &e).await,
     };
@@ -473,7 +484,7 @@ pub async fn run(hub: &Hub, connection: u64, access: &str, command: String, time
         facts.posix.then_some(facts.shell.as_str()),
         Duration::from_secs(timeout),
         halt.clone(),
-        || live.reach.alive(app, &live.session),
+        act::OnConn { app, session_id: &live.session, conn },
         |stream, text| hub.call_event(&grant, AiEvent::ToolOutput { call_id: call_id.clone(), stream: if stream == Stream::Out { "out".into() } else { "err".into() }, text }),
     )
     .await;
@@ -491,12 +502,7 @@ pub async fn run(hub: &Hub, connection: u64, access: &str, command: String, time
     live.wrote(wrote);
     // A command that ran and failed is a normal answer: the agent reads the
     // exit code and the output.
-    record.state = match o.ended {
-        Ended::Exited => "done",
-        Ended::Stopped => "stopped",
-        _ => "failed",
-    }
-    .into();
+    record.state = o.state().into();
     record.exit = o.status;
     record.summary = o.summary();
     let mut text = o.for_model();
@@ -522,6 +528,7 @@ pub async fn run(hub: &Hub, connection: u64, access: &str, command: String, time
 /// a delete always asks. A change is planned before anyone is asked, so the
 /// card shows its diff, and checked once more right before it is written.
 pub async fn file(hub: &Hub, connection: u64, access: &str, tool: FileTool, stop: watch::Receiver<bool>) -> (String, bool) {
+    let Some(app) = hub.app() else { return ("Submarine isn't ready yet".into(), true) };
     let (grant, live) = match hub.grant(connection, access) {
         Ok(found) => found,
         Err(why) => return (why, true),
@@ -553,12 +560,13 @@ pub async fn file(hub: &Hub, connection: u64, access: &str, tool: FileTool, stop
     let mut record = CallRecord { id: super::tools::new_id(16), tool: tool.name().into(), input: tool.input(), level: Some(mode_name(&grant)), ..Default::default() };
 
     // The home folder, for a path given relative to it.
-    let facts = match facts_of(&live, &halt).await {
+    let line = live.reach.line(app, &live.session);
+    let facts = match facts_of(&live, &line, &halt).await {
         Ok(f) => f,
         Err(e) => return unrun(hub, &grant, record, stopped_or_failed(&halt), &e).await,
     };
     let home = if facts.home.is_empty() { "/".to_string() } else { facts.home.clone() };
-    let fs = match until_halt(&halt, fs_of(&live)).await {
+    let fs = match until_halt(&halt, line.or_lost(fs_of(&live))).await {
         None => return unrun(hub, &grant, record, "stopped", STOPPED).await,
         Some(Err(e)) => return unrun(hub, &grant, record, "failed", &e).await,
         Some(Ok(fs)) => fs,
@@ -586,7 +594,7 @@ pub async fn file(hub: &Hub, connection: u64, access: &str, tool: FileTool, stop
         shape::one_line(&as_written),
         grant.folders.join(", ")
     );
-    let res = match until_halt(&halt, fs.resolve(&ai_tools::absolute(tool.path(), &home))).await {
+    let res = match until_halt(&halt, line.or_lost(fs.resolve(&ai_tools::absolute(tool.path(), &home)))).await {
         None => return unrun(hub, &grant, record, "stopped", STOPPED).await,
         Some(Err(e)) => {
             record.path = Some(as_written.clone());
@@ -610,7 +618,7 @@ pub async fn file(hub: &Hub, connection: u64, access: &str, tool: FileTool, stop
     let seen = live.stamp(&path);
     let mut planned: Option<(Vec<u8>, Option<Vec<u8>>)> = None;
     match &tool {
-        FileTool::Ai(t @ (Tool::Write { .. } | Tool::Edit { .. })) => match until_halt(&halt, act::plan_change_on(&fs, seen.as_ref(), t, &path, res.exists)).await {
+        FileTool::Ai(t @ (Tool::Write { .. } | Tool::Edit { .. })) => match until_halt(&halt, line.or_lost(act::plan_change_on(&fs, seen.as_ref(), t, &path, res.exists))).await {
             None => return unrun(hub, &grant, record, "stopped", STOPPED).await,
             Some(Err(e)) => return unrun(hub, &grant, record, "failed", &e).await,
             Some(Ok((new, old))) => {
@@ -619,7 +627,7 @@ pub async fn file(hub: &Hub, connection: u64, access: &str, tool: FileTool, stop
             }
         },
         // One file as it is: not a folder, a link or a device.
-        FileTool::Delete { .. } => match until_halt(&halt, fs.stat(&path)).await {
+        FileTool::Delete { .. } => match until_halt(&halt, line.or_lost(fs.stat(&path))).await {
             None => return unrun(hub, &grant, record, "stopped", STOPPED).await,
             Some(Ok(Some(_))) => {}
             Some(Ok(None)) => return unrun(hub, &grant, record, "failed", "no such file").await,
@@ -686,23 +694,23 @@ pub async fn file(hub: &Hub, connection: u64, access: &str, tool: FileTool, stop
     // The path still leads where it did when the user was asked: the
     // folders on the way are resolved once more (a write does that itself).
     let done: Result<String, (&'static str, String)> = match tool {
-        FileTool::Ai(Tool::List { .. }) => match until_halt(&halt, async {
+        FileTool::Ai(Tool::List { .. }) => match until_halt(&halt, line.or_lost(async {
             if asked {
                 act::unmoved(&fs, &path).await?;
             }
             fs.list(&path).await
-        })
+        }))
         .await
         {
             None => Err(("stopped", STOPPED.into())),
             Some(r) => r.map_err(|e| ("failed", e)),
         },
-        FileTool::Ai(Tool::Read { start_line, max_lines, .. }) => match until_halt(&halt, async {
+        FileTool::Ai(Tool::Read { start_line, max_lines, .. }) => match until_halt(&halt, line.or_lost(async {
             if asked {
                 act::unmoved(&fs, &path).await?;
             }
             fs.read_lines(&path, start_line, max_lines).await
-        })
+        }))
         .await
         {
             None => Err(("stopped", STOPPED.into())),
@@ -714,7 +722,7 @@ pub async fn file(hub: &Hub, connection: u64, access: &str, tool: FileTool, stop
         },
         FileTool::Ai(Tool::Write { .. } | Tool::Edit { .. }) => {
             let (new, old) = planned.unwrap_or_default();
-            match act::checked_write(&fs, &path, res.exists, old.as_deref(), seen.as_ref(), &new, &halt).await {
+            match act::checked_write(&line, &fs, &path, res.exists, old.as_deref(), seen.as_ref(), &new, &halt).await {
                 Wrote::Done(stamp) => {
                     undo = Some(act::Undo { path: path.clone(), before: old, after_sha: stamp.sha256.clone().unwrap_or_default() });
                     live.remember(&path, stamp, true);
@@ -743,19 +751,20 @@ pub async fn file(hub: &Hub, connection: u64, access: &str, tool: FileTool, stop
             // Where the card said, and still one file. Once sent, the
             // removal is waited for: a call given up then may have removed
             // it all the same.
-            match until_halt(&halt, async {
+            match until_halt(&halt, line.or_lost(async {
                 act::unmoved(&fs, &path).await?;
                 fs.stat(&path).await?.ok_or_else(|| "the file is gone; read the folder again".to_string())
-            })
+            }))
             .await
             {
                 None => Err(("stopped", STOPPED.into())),
                 Some(Err(e)) => Err(("failed", e)),
-                Some(Ok(_)) => match fs.remove(&path).await {
+                Some(Ok(_)) => match line.or_lost(fs.remove(&path)).await {
                     Ok(()) => {
                         live.forget(&path);
                         Ok(format!("Deleted {}", shape::one_line(&path)))
                     }
+                    Err(e) if e == exec::LOST => Err(("failed", format!("{e}. Whether the file was deleted isn't known"))),
                     Err(e) => Err(("failed", e)),
                 },
             }

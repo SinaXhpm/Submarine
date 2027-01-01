@@ -254,6 +254,9 @@ pub enum AiEvent {
     RunStarted { run_id: u64, chat_id: i64, model: String, user_seq: i64 },
     /// The run took on a message the user wrote meanwhile (`ai_queue`).
     UserMessage { id: u64, text: String },
+    /// The provider took the request, and its answer is on the way. Until then
+    /// the page says that it waits for the provider.
+    Answering,
     /// The model that answers, once the provider says.
     Model { model: String },
     TextDelta { text: String },
@@ -760,10 +763,7 @@ async fn member_of(app: &tauri::AppHandle, db: &crate::DbState, generation: u64,
         Some(sid) => match check_session(app, db, &uuid, sid).await {
             Ok(()) if ftp => act::ftp_reach(app, sid).await.map(|r| r.facts()),
             Ok(()) if level != gate::Level::Suggest => match act::connection(app, sid).await {
-                Some(conn) => {
-                    let (_keep, never) = tokio::sync::watch::channel(false);
-                    exec::probe(&conn.handle, never).await.ok()
-                }
+                Some(conn) => conn.probe(app, sid).await,
                 None => None,
             },
             Ok(()) => None,
@@ -874,8 +874,7 @@ pub async fn ai_chat_create(app: tauri::AppHandle, db: tauri::State<'_, crate::D
                 Some(sid) if level != gate::Level::Suggest => {
                     check_session(&app, &db, uuid, sid).await?;
                     let conn = act::connection(&app, sid).await.ok_or(gate::NOT_CONNECTED)?;
-                    let (_keep, never) = tokio::sync::watch::channel(false);
-                    exec::probe(&conn.handle, never).await.ok()
+                    conn.probe(&app, sid).await
                 }
                 _ => None,
             };
@@ -1388,6 +1387,18 @@ async fn run_session(app: &tauri::AppHandle, db: &crate::DbState, chat_id: i64, 
     let Some(uuid) = uuid else { return Ok(None) };
     check_session(app, db, &uuid, &sid).await?;
     Ok(Some(sid))
+}
+
+/// A run that was left behind after Stop: calls without results get theirs
+/// (`repair`), and the newest message says it was stopped.
+fn stopped_midway(s: &mut Store, chat_id: i64) -> Result<(), String> {
+    repair(s, chat_id)?;
+    if let Some(last) = s.turns(chat_id)?.last().filter(|r| r.turn.role == canon::Role::User) {
+        let mut ui = s.turn_ui(chat_id, last.seq)?;
+        ui["failed"] = serde_json::json!({"error": "", "partial": "", "stopped": true});
+        s.set_turn_ui(chat_id, last.seq, &ui)?;
+    }
+    s.save()
 }
 
 /// The answer to a call the app stopped in the middle of: it may have run.
@@ -2310,6 +2321,15 @@ mod tests {
         assert_eq!(written, vec!["/etc/nginx/nginx.conf".to_string()]);
         repair(&mut s, chat).unwrap();
         assert_eq!(s.turns(chat).unwrap().len(), 3, "answered once");
+
+        // A run Stop had to leave behind is marked as stopped, on the message
+        // or on the results it was at, and never on an answer.
+        stopped_midway(&mut s, chat).unwrap();
+        let last = s.turns(chat).unwrap().pop().unwrap();
+        assert_eq!(s.turn_ui(chat, last.seq).unwrap()["failed"]["stopped"], true);
+        let seq = s.append_turn(chat, &canon::Turn { role: canon::Role::Assistant, blocks: vec![canon::Block::Text { text: "done".into() }] }, None, None, &serde_json::json!({"text": "done"})).unwrap();
+        stopped_midway(&mut s, chat).unwrap();
+        assert!(s.turn_ui(chat, seq).unwrap().get("failed").is_none());
     }
 
     #[test]

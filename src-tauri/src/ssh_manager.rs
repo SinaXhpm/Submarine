@@ -1179,6 +1179,9 @@ pub struct SshState {
     /// open waits on its own reply, so channels open side by side, and a slow
     /// one (a tunnel's target that never answers) holds no one else up.
     pub connections: Arc<Mutex<HashMap<String, Arc<RwLock<client::Handle<ClientHandler>>>>>>,
+    /// When the server of each was last heard from. Set before the connection;
+    /// the handler that stamps it went into the connection.
+    pub heard: Arc<Mutex<HashMap<String, LastHeard>>>,
     /// Which server each of those is to, by what way and as whom. A tab keeps
     /// its id when it connects again, and the server's address may have been
     /// changed since: what was fetched before must not go back to another one.
@@ -1294,6 +1297,7 @@ impl SshState {
             fp_txs: Arc::new(Mutex::new(HashMap::new())),
             kbi_txs: Arc::new(Mutex::new(HashMap::new())),
             connections: Arc::new(Mutex::new(HashMap::new())),
+            heard: Arc::new(Mutex::new(HashMap::new())),
             targets: Arc::new(Mutex::new(HashMap::new())),
             jump_connections: Arc::new(Mutex::new(HashMap::new())),
             terminal_txs: Arc::new(Mutex::new(HashMap::new())),

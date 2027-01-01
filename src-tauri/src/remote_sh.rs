@@ -263,7 +263,7 @@ mod tests {
             ("lib.rs", "None => channel.request_shell(true).await,", 1),
             ("docker.rs", ".exec(true, terminal_cmd.as_bytes())", 1),
             // The assistant's runner, and its command where there is no POSIX sh.
-            ("ai/exec.rs", "channel.exec(true, runner_line(login_shell, &mark)).await?;", 1),
+            ("ai/exec.rs", "channel.exec(true, runner_line(login_shell, mark)).await?;", 1),
             ("ai/exec.rs", "channel.exec(true, command.as_bytes().to_vec()).await?;", 1),
         ];
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");

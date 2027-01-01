@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Check, ChevronDown, Copy, Download, FileEdit, FileText, Folder, HelpCircle, ShieldAlert, Square, TerminalSquare, Trash2, Undo2, Upload, X, Pencil } from "lucide-react";
+import { Check, ChevronDown, Copy, Download, FileEdit, FileText, Folder, HelpCircle, Loader2, ShieldAlert, Square, TerminalSquare, Trash2, Undo2, Upload, X, Pencil } from "lucide-react";
 import { ExactSegments, ExactText, HiddenWarnings } from "./ExactText";
 import { LineDiff } from "./LineDiff";
 import { inspect, segments } from "../../util/hiddenChars";
@@ -91,6 +91,8 @@ interface Props {
   canAlways: boolean;
   onDecide: (answer: Answer) => Promise<void>;
   onStop?: () => void;
+  /** Stop was pressed; the command is still ending. */
+  stopping?: boolean;
   /** `path`: the file as the card shows it, which Undo checks against its log entry. */
   onUndo?: (actionId: number, path: string) => void;
   /** This change was undone: it can't be undone again. */
@@ -196,7 +198,7 @@ const LABELS: Record<string, string> = {
 /** A question is no call on a server: its own card, with no gate buttons. */
 export const ToolCard = (p: Props) => (p.call.tool === ASK_TOOL ? <QuestionCard call={p.call} live={p.live} onDecide={p.onDecide} /> : <ActCard {...p} />);
 
-const ActCard = ({ call, live, canAlways, onDecide, onStop, onUndo, undone, serverName }: Props) => {
+const ActCard = ({ call, live, canAlways, onDecide, onStop, stopping, onUndo, undone, serverName }: Props) => {
   const waiting = live && call.needs === "approval" && !call.how && !call.record;
   const running = live && !!call.how && !call.record;
   const r = call.record;
@@ -392,7 +394,7 @@ const ActCard = ({ call, live, canAlways, onDecide, onStop, onUndo, undone, serv
             <span>Running · {call.started ? Math.floor((now - call.started) / 1000) : 0} s{isCopy && progress ? ` · ${progress}` : ""}</span>
             {onStop && (
               <button type="button" onClick={onStop} className="ml-auto h-10 sm:h-8 px-2.5 rounded-lg text-[11.5px] font-semibold border border-rose-500/40 text-rose-300 hover:bg-rose-500/10 flex items-center gap-1">
-                <Square size={10} fill="currentColor" /> Stop
+                {stopping ? <><Loader2 size={11} className="animate-spin" /> Stopping…</> : <><Square size={10} fill="currentColor" /> Stop</>}
               </button>
             )}
           </div>
