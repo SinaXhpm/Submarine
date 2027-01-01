@@ -15,6 +15,34 @@
 	<true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
+	<!-- The app's window lives in a scene. Without this iOS 26 doesn't tell the
+	     page when the safe area changes (the phone turned, or an iPhone Duo's
+	     camera column on its other side), and Apple asks for it from the iOS 27
+	     SDK on. TaoSceneDelegate is the window library's own class (tao). One
+	     window: the app has no second one to open. -->
+	<key>UIApplicationSceneManifest</key>
+	<dict>
+		<key>UIApplicationSupportsMultipleScenes</key>
+		<false/>
+		<key>UISceneConfigurations</key>
+		<dict>
+			<key>UIWindowSceneSessionRoleApplication</key>
+			<array>
+				<dict>
+					<key>UISceneConfigurationName</key>
+					<string>Default Configuration</string>
+					<key>UISceneDelegateClassName</key>
+					<string>TaoSceneDelegate</string>
+				</dict>
+			</array>
+		</dict>
+	</dict>
+	<!-- The strip under the clock, and the column beside the page on an iPhone
+	     Duo, keep the window's dark colour (tauri.conf.json). In the phone's
+	     light appearance iOS wrote the clock and battery in black on it, and
+	     started the app with a white screen. -->
+	<key>UIUserInterfaceStyle</key>
+	<string>Dark</string>
 	<key>UISupportedInterfaceOrientations</key>
 	<array>
 		<string>UIInterfaceOrientationPortrait</string>

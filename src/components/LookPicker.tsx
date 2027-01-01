@@ -152,7 +152,12 @@ export function LookPopover({ name, at, color, icon, fallback, onColor, onIcon, 
       ref={panelRef}
       role="dialog"
       aria-label={t("Colour and icon for {name}", { name })}
-      style={{ top: at.y, left: at.x }}
+      // Kept in the window as it is now: a phone turned, or an iPhone Duo folded,
+      // with the panel open has less room than when its place was picked.
+      style={{
+        top: Math.max(8, Math.min(at.y, window.innerHeight - 272)),
+        left: Math.max(8, Math.min(at.x, window.innerWidth - 288)),
+      }}
       // Wide enough for eight of each across, on a phone's bigger cells too.
       className="fixed z-[9998] w-[280px] bg-shade-0c0c0e border border-white/10 rounded-lg shadow-2xl p-3 space-y-3"
       onClick={(e) => e.stopPropagation()}

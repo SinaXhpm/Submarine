@@ -38,6 +38,7 @@ import { titleReporter, type TitleReporter } from '../util/terminalTitle';
 import { readCloseOnExit } from '../util/closeOnExit';
 import { tn, useT } from '../i18n';
 import { readClipboardText, copyText } from '../util/clipboard';
+import { visibleHeight } from '../util/visibleHeight';
 import { copyFromServer, osc52Copies, parseOsc52, readServerCopy, takeServerCopyHint } from '../util/osc52';
 import { exportTerminal, holdTerminalOutput, isLeaving, markLeaving, releaseTerminalOutput, takeArrival, type TermSnapshot } from '../util/detach';
 
@@ -2624,6 +2625,13 @@ const TerminalView = ({
     // Handle Resize, once the size has settled (PTY_SIZE_SETTLE_MS).
     let sizeTimer = 0;
     const onResizeDisposable = term.onResize(() => {
+      // xterm moves the hidden field that takes the typing when the cursor
+      // moves, not when the size changes. In a terminal made shorter (the
+      // keyboard opened, a phone turned or folded) it was left below the box,
+      // and the next key had the browser scroll the box down to it: the
+      // terminal was blank until the server echoed something, which it doesn't
+      // at a password prompt.
+      (term as any)._core?._syncTextArea?.();
       window.clearTimeout(sizeTimer);
       sizeTimer = window.setTimeout(() => {
         if (!attachOnly && (wallTiles.get(terminalId) ?? 0) > 0) return;
@@ -2833,9 +2841,9 @@ const TerminalView = ({
       });
     };
 
-    let lastVvHeight = window.visualViewport?.height ?? window.innerHeight;
+    let lastVvHeight = visibleHeight();
     const onVvResize = () => {
-      const h = window.visualViewport?.height ?? window.innerHeight;
+      const h = visibleHeight();
       // The height is followed by all, or a terminal that was hidden while the
       // keyboard closed would miss its next opening. Only the terminal being
       // typed in moves: a shown pane beside it refits with its box and keeps
@@ -2976,7 +2984,9 @@ const TerminalView = ({
     <div className="theme-dark h-full w-full p-2 pr-2 pb-0 relative flex flex-col" style={{ background: termBg }}>
       <div
         ref={terminalRef}
-        className="flex-1 min-h-0 w-full overflow-hidden select-text"
+        // `clip` where the web view has it (iOS 16+): a box with `hidden` can
+        // still be scrolled by the browser, to a field in it that is typed in.
+        className="flex-1 min-h-0 w-full overflow-hidden overflow-clip select-text"
       />
       {/* The long press's handles and bar (see touchUi). Pressing them
           doesn't take the focus, so the soft keyboard stays up. A handle's
