@@ -46,6 +46,10 @@ export interface RdpOptions {
   /** Ask the server to stop sending the picture while the tab is hidden (a
    *  few seconds on), and to send all of it when the tab is back. */
   pauseHidden: boolean;
+  /** The built-in client sends the Windows key to the server. Off, it is this
+   *  device's alone, as in other RDP apps (#524). Not asked on an Apple
+   *  keyboard: its Cmd key always goes (Cmd+V pastes with it). */
+  windowsKey: boolean;
   /** Files the built-in client shares with the server: nothing, one folder,
    *  or a whole drive (`sharePath`: the folder, or the drive's `D:\`), read
    *  only or not. Kept equal to `rdp_share::Share`. */
@@ -72,7 +76,7 @@ export const RDP_OPTIONS_KEY = "submarine-rdp-options";
 // What Remote Desktop Connection does on its own, files kept private.
 export const DEFAULT_RDP_OPTIONS: RdpOptions = {
   app: "system", fullScreen: true, width: 1600, height: 900, allMonitors: false, connectionBar: true, appColors: 32, clipboard: true, drives: false, allowNoNla: false,
-  colors: 32, effects: "standard", network: "lan", remoteFx: false, resolution: 1, pauseHidden: true,
+  colors: 32, effects: "standard", network: "lan", remoteFx: false, resolution: 1, pauseHidden: true, windowsKey: false,
   share: "off", sharePath: "", shareReadOnly: false, sharedFor: "",
 };
 
@@ -212,6 +216,7 @@ export function readRdpOptions(uuid?: string | null): RdpOptions {
     if (typeof kept.remoteFx === "boolean") o.remoteFx = kept.remoteFx;
     if (RDP_RESOLUTION_CHOICES.some((c) => c.value === kept.resolution)) o.resolution = kept.resolution as RdpResolution;
     if (typeof kept.pauseHidden === "boolean") o.pauseHidden = kept.pauseHidden;
+    if (typeof kept.windowsKey === "boolean") o.windowsKey = kept.windowsKey;
     if (kept.share === "off" || kept.share === "folder" || kept.share === "drive") o.share = kept.share;
     if (typeof kept.sharePath === "string") o.sharePath = kept.sharePath;
     if (typeof kept.shareReadOnly === "boolean") o.shareReadOnly = kept.shareReadOnly;

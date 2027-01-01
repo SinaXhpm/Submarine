@@ -542,6 +542,18 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
     lastSelectedPathRef.current = path;
     rangeBaseRef.current = null;
   };
+  // What a transfer copied leaves the selection, as in other two-pane file
+  // managers. What failed, was skipped or didn't get its turn stays in it, to
+  // be sent again. Ends a run of Shift ranges: its base would bring them back.
+  const deselectCopied = (copied: Set<string>) => {
+    if (copied.size === 0) return;
+    setSelected((prev) => {
+      const kept = [...prev].filter((p) => !copied.has(p));
+      return kept.length === prev.size ? prev : new Set(kept);
+    });
+    const anchor = lastSelectedPathRef.current;
+    setAnchor(anchor && !copied.has(anchor) ? anchor : null);
+  };
   // Selection mode: the rows show selection boxes, and a plain click adds or
   // removes a row instead of selecting just that one. Entered by Ctrl/⌘-click,
   // a Shift range, Ctrl+A, Space, "Select" in a row's menu (on a touch screen
@@ -1633,6 +1645,7 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
     notify(summary, "info");
     const batch: OverwriteBatch = { kind: "ask" };
     let count = 0;
+    const copied = new Set<string>();
     let cancelled = false;
     const limits = await invoke<BatchLimits>("sftp_batch_limits", { sessionId }).catch(() => ONE_BY_ONE);
     // The rest of the batch starts from this window: the tab can't move to
@@ -1648,7 +1661,7 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
           (ow) => invoke(cmd, { sessionId, remotePath: e.path, localPath: dest, overwrite: ow }),
           e.name, "download", items.length, batch, overwritePrompt
         );
-        if (res === "done") count++;
+        if (res === "done") { count++; copied.add(e.path); }
         if (res === "cancelled") { cancelled = true; }
       } catch (err: any) {
         // Stopped from its card: the rest of the batch stops with it.
@@ -1656,6 +1669,7 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
         notify(t("Download failed for {name}: {error}", { name: e.name, error: String(err) }), "error");
       }
     }).finally(done);
+    deselectCopied(copied);
     if (count > 0) onTransferred?.();
     if (cancelled) {
       notify(count > 0 ? t("Download stopped after {count} of {total} items", { count, total: items.length }) : t("Download batch cancelled"), "info");
@@ -1687,6 +1701,7 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
     notify(summary, "info");
     const batch: OverwriteBatch = { kind: "ask" };
     let count = 0;
+    const copied = new Set<string>();
     let cancelled = false;
     const limits = await invoke<BatchLimits>("sftp_batch_limits", { sessionId }).catch(() => ONE_BY_ONE);
     // The rest of the batch starts from this window: the tab can't move to
@@ -1703,7 +1718,7 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
           (ow) => invoke(cmd, { sessionId, localPath: e.path, remotePath, overwrite: ow }),
           e.name, "upload", items.length, batch, overwritePrompt
         );
-        if (res === "done") count++;
+        if (res === "done") { count++; copied.add(e.path); }
         if (res === "cancelled") { cancelled = true; }
       } catch (err: any) {
         // Stopped from its card: the rest of the batch stops with it.
@@ -1711,6 +1726,7 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
         notify(t("Upload failed for {name}: {error}", { name: e.name, error: String(err) }), "error");
       }
     }).finally(done);
+    deselectCopied(copied);
     if (count > 0) onTransferred?.();
     if (cancelled) {
       notify(count > 0 ? t("Upload stopped after {count} of {total} items", { count, total: items.length }) : t("Upload batch cancelled"), "info");
