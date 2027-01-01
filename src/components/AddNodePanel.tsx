@@ -11,7 +11,7 @@ import { folderTree } from "../util/folderTree";
 import { DEFAULT_RDP_OPTIONS, RDP_BUILTIN_EXPERIMENTAL, RDP_COLOR_CHOICES, RDP_WINDOW_SIZES, type RdpColors, type RdpOptions } from "../util/rdpOptions";
 import { DEFAULT_SESSION_KEEP } from "../util/sessionKeep";
 import { ChoiceRow, SwitchRow } from "./FormRows";
-import { RdpShareFields, RdpSpeedFields } from "./RdpOptionFields";
+import { RdpShareFields, RdpSpeedFields, RdpWindowsKeyField } from "./RdpOptionFields";
 import { VncSpeedFields } from "./VncOptionFields";
 import { NetworkCardField } from "./NetworkCardField";
 import { SerialLineFields, SerialPortField } from "./SerialOptionFields";
@@ -1287,6 +1287,7 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                         <span className={`absolute top-0.5 left-0.5 w-5 h-5 bg-zinc-100 rounded-full shadow transition-transform ${o.clipboard ? "translate-x-5" : "translate-x-0"}`} />
                       </button>
                     </div>
+                    <RdpWindowsKeyField o={o} set={set} />
                     {/* Files: a folder or a whole drive of this computer (rdp_share.rs). */}
                     {!IS_MOBILE && <RdpShareFields o={o} set={set} drives={localDrives} />}
                     <div className="pt-1 space-y-2.5">

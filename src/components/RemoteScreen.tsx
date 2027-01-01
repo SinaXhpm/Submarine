@@ -61,6 +61,9 @@ const LOCK_KEYS = new Set(["NumLock", "CapsLock", "ScrollLock"]);
 // server's stays on.
 const NUM_LOCK_ALWAYS_ON = IS_MAC;
 
+// By the key itself: with some Linux layouts Alt+Shift says it is "Meta" too.
+const isWindowsKey = (e: React.KeyboardEvent) => /^Meta(Left|Right)$/.test(e.code || codeForKey(e.key));
+
 // The server's mouse pointer (RDP): the standard arrow, none, or a picture
 // with its tip at (x, y).
 type ServerPointer = "default" | "none" | { image: ImageData; x: number; y: number };
@@ -102,10 +105,13 @@ type Props = {
   /** The server takes this device's lock keys (RDP): sent before a key when
    *  they may differ from what it has. */
   syncLocks?: boolean;
+  /** The Windows key goes to the server. Where not, it is this device's, with
+   *  what is pressed while it is held. */
+  windowsKey?: boolean;
 };
 
 const RemoteScreen = forwardRef<RemoteScreenHandle, Props>(
-  ({ sessionId, active, connected, inputCommand, resizeCommand, scale = 1, syncLocks = false }, ref) => {
+  ({ sessionId, active, connected, inputCommand, resizeCommand, scale = 1, syncLocks = false, windowsKey = true }, ref) => {
     const t = useT();
     const boxRef = useRef<HTMLDivElement | null>(null);
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -396,8 +402,21 @@ const RemoteScreen = forwardRef<RemoteScreenHandle, Props>(
       sentLocks.current = now;
       send({ t: "sync", num, caps, scroll });
     };
+    // The Windows key stays here (`windowsKey`): this system opens its own menu
+    // with it or keeps the whole combination. What does come through while it is
+    // held isn't typed on the server either. metaKey as well: a let-go the
+    // system kept for itself doesn't hold the keys back.
+    const windowsKeyHeld = useRef(false);
+    const staysHere = (e: React.KeyboardEvent, down: boolean) => {
+      if (windowsKey) return false;
+      if (isWindowsKey(e)) {
+        windowsKeyHeld.current = down;
+        return true;
+      }
+      return down && windowsKeyHeld.current && e.metaKey;
+    };
     const onKey = (down: boolean) => (e: React.KeyboardEvent) => {
-      if (e.nativeEvent.isComposing) return;
+      if (e.nativeEvent.isComposing || staysHere(e, down)) return;
       const code = scancodeFor(e.code);
       if (down) syncLocksFor(e);
       if (code !== null) {
@@ -411,6 +430,7 @@ const RemoteScreen = forwardRef<RemoteScreenHandle, Props>(
     };
     const onBlur = () => {
       held.current.clear();
+      windowsKeyHeld.current = false;
       send({ t: "releaseall" });
       // The lock keys may change while the keys are elsewhere.
       sentLocks.current = null;
@@ -565,6 +585,7 @@ const RemoteScreen = forwardRef<RemoteScreenHandle, Props>(
       const n = e.nativeEvent;
       if (n.isComposing || n.keyCode === 229 || e.key === "Unidentified" || e.key === "Process" || e.key === "Dead") return;
       if (e.key === "Backspace" || e.key === "Enter" || e.key === "Shift" || e.key === "CapsLock") return;
+      if (staysHere(e, down)) return;
       const named = e.key.length > 1;
       const held = (e.ctrlKey || e.altKey || e.metaKey) && !e.getModifierState("AltGraph");
       if (!named && !held) return;
@@ -621,7 +642,7 @@ const RemoteScreen = forwardRef<RemoteScreenHandle, Props>(
                 const end = e.currentTarget.value.length;
                 e.currentTarget.setSelectionRange(end, end);
               }}
-              onBlur={() => { typing.current = false; send({ t: "releaseall" }); }}
+              onBlur={() => { typing.current = false; windowsKeyHeld.current = false; send({ t: "releaseall" }); }}
               className="absolute opacity-0 w-px h-px -left-10 top-0"
             />
             <button
