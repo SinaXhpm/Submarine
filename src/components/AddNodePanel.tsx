@@ -23,6 +23,7 @@ import { LookFields } from "./LookPicker";
 import { PROTOCOL_ICON, protocolOf } from "../util/serverLook";
 import { USUAL_PORTS, isFtp, type FtpProtocol, type ServerProtocol } from "../util/serverProtocol";
 import { jumpHostNamed, type JumpCandidate } from "../util/jumpHost";
+import { JumpServerField } from "./JumpServerField";
 import { readUseSshConfig } from "../util/sshConfig";
 import { startupChoice, startupFields, type StartupChoice } from "../util/startupChoice";
 import { t, tn, tx, useT } from "../i18n";
@@ -675,7 +676,7 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
       ));
     }
     if (noJumpHost.length > 0) {
-      notes.push(t("Not among your servers: the jump host of {names}. They connect directly until you pick one under \"Jump via\".", { names: noJumpHost.join(", ") }));
+      notes.push(t("Not among your servers: the jump server of {names}. They connect directly until you pick one under \"Jump server\".", { names: noJumpHost.join(", ") }));
     }
     if (notes.length > 0) {
       setImportNotice(notes.join(" "));
@@ -917,15 +918,6 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
               )}
             </div>
 
-            {/* Its colour and glyph where it is listed (components/LookPicker). */}
-            <LookFields
-              color={newNode.color ?? null}
-              icon={newNode.icon ?? null}
-              fallback={PROTOCOL_ICON[protocolOf(newNode)]}
-              onColor={(color) => setNewNode({ ...newNode, color })}
-              onIcon={(icon) => setNewNode({ ...newNode, icon })}
-            />
-
             {isSerial ? (() => {
               const s: SerialSettings = newNode.serial || DEFAULT_SERIAL;
               return (
@@ -949,6 +941,33 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
             </div>
             )}
 
+            {/* ProxyJump: another saved server to reach this one through (like
+                `ssh -J bastion target`), under the address as it is part of the
+                way there. Not the SOCKS/HTTP proxy further down, a plain TCP
+                one: this is a full SSH hop that opens a direct-tcpip channel. */}
+            {!isSerial && (
+              <JumpServerField
+                open={isOpen}
+                servers={servers}
+                folders={folders}
+                selfId={newNode.id}
+                value={newNode.jumpHostId || ""}
+                lost={lostJumpHost}
+                label={isSsh ? t("Jump server") : t("Through SSH server")}
+                direct={isSsh ? t("Direct — no jump server") : t("Direct — no SSH server")}
+                onChange={(jumpHostId) => setNewNode({ ...newNode, jumpHostId })}
+              />
+            )}
+
+            {/* Its colour and glyph where it is listed (components/LookPicker),
+                after what it takes to connect: the two fill most of a screen. */}
+            <LookFields
+              color={newNode.color ?? null}
+              icon={newNode.icon ?? null}
+              fallback={PROTOCOL_ICON[protocolOf(newNode)]}
+              onColor={(color) => setNewNode({ ...newNode, color })}
+              onIcon={(icon) => setNewNode({ ...newNode, icon })}
+            />
           </div>
 
           <div className="pt-5 border-t border-white/5 space-y-4">
@@ -1150,44 +1169,16 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
             )}
             </>)}
 
-            {/* ProxyJump — bounce through another saved node to reach this one
-                (like `ssh -J bastion target`). Distinct from the SOCKS/HTTP
-                proxy above: that's a plain TCP proxy, this is a full SSH hop
-                that opens a direct-tcpip channel to the target. Self is filtered
-                out so a node can't jump through itself. */}
-            {!isSerial && (<>
-            <div className="flex justify-between items-center gap-3">
-              <label className="text-[11px] font-bold text-zinc-400 shrink-0">{isSsh ? t("Jump via") : t("Through SSH server")}</label>
-              <select
-                className="flex-1 min-w-0 h-9 bg-shade-1a1a1e rounded-lg px-3 text-[12px] text-zinc-300 border border-white/10 outline-none focus:border-primary/50 focus:bg-shade-232328 transition-all shadow-inner"
-                value={newNode.jumpHostId || ""}
-                onChange={e => setNewNode({ ...newNode, jumpHostId: e.target.value })}
-              >
-                <option value="" className="bg-shade-1a1a1e text-zinc-500">{isSsh ? t("Direct — no jump host") : t("Direct — no SSH server")}</option>
-                {/* One that was deleted, or is another kind of server now: without
-                    its own line the box would read "Direct", which isn't so. */}
-                {lostJumpHost !== null && (
-                  <option value={newNode.jumpHostId} className="bg-shade-1a1a1e text-rose-300">{lostJumpHost}</option>
-                )}
-                {(servers || [])
-                  .filter((s: any) => s.id !== newNode.id && (s.protocol ?? "ssh") === "ssh")
-                  .map((s: any) => (
-                    <option key={s.id} value={s.id.toString()} className="bg-shade-1a1a1e text-zinc-300">
-                      {s.name} ({s.host})
-                    </option>
-                  ))}
-              </select>
-            </div>
-
             {/* The network card its connections leave by: this device's own
                 (util/networkCards), not synced. */}
-            <NetworkCardField
-              open={isOpen}
-              value={newNode.networkCard ?? null}
-              onChange={(networkCard) => setNewNode({ ...newNode, networkCard })}
-              via={!!newNode.jumpHostId}
-            />
-            </>)}
+            {!isSerial && (
+              <NetworkCardField
+                open={isOpen}
+                value={newNode.networkCard ?? null}
+                onChange={(networkCard) => setNewNode({ ...newNode, networkCard })}
+                via={!!newNode.jumpHostId}
+              />
+            )}
 
             {/* RDP options: this device's own (util/rdpOptions), not synced. */}
             {isRdp && (() => {

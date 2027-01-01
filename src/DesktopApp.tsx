@@ -11,6 +11,8 @@ import {
   ChevronDown, Columns, LayoutGrid, Pin, PinOff, Server, Lock, FileCode2
 } from "lucide-react";
 import { useBroadcast } from "./ui/broadcast";
+import { MenuBox } from "./ui/menuBox";
+import { copyText } from "./util/clipboard";
 
 import ProfileSelectPage from "./components/ProfileSelectPage";
 import logoUrl from "./assets/logo-ui.png";
@@ -215,7 +217,12 @@ function DesktopApp() {
   const clearOscTitle = (sid: string) => setOscTitles(prev => { const { [sid]: _, ...rest } = prev; return rest; });
   // The tab whose menu shows the name editor; gone with the menu.
   const [tabRename, setTabRename] = useState<string | null>(null);
-  useEffect(() => { if (!tabMenu) setTabRename(null); }, [tabMenu]);
+  // "Split view with" in that menu lists the other tabs once it is opened.
+  const [tabSplitOpen, setTabSplitOpen] = useState(false);
+  useEffect(() => {
+    if (!tabMenu) setTabRename(null);
+    setTabSplitOpen(false);
+  }, [tabMenu]);
   const tabLabel = (s: Session) => tabNames[s.id] ?? s.serverName;
   const clearTabName = (sid: string) => setTabNames(prev => { const { [sid]: _, ...rest } = prev; return rest; });
   // Sessions merged into the current session-view canvas. When a session
@@ -3222,14 +3229,19 @@ function DesktopApp() {
         // connect (server 0), or once the server has been deleted.
         const targetServerId = sessions.find(s => s.id === targetId)?.serverId ?? 0;
         const targetServer = targetServerId > 0 ? servers.find(sv => sv.id === targetServerId) : undefined;
+        // Its address, for Copy address: none for a serial port or a shell here.
+        const targetAddress: string = targetServer
+          ? (targetServer.protocol === "serial" ? "" : targetServer.host || "")
+          : sessions.find(s => s.id === targetId)?.quickAuth?.host ?? "";
         // A shell on this computer (#442): nothing to connect or disconnect; Close ends it.
         const targetIsLocal = !!sessions.find(s => s.id === targetId)?.local;
         return (
         <>
           <div className="fixed inset-0 z-[60]" onClick={() => { setTabMenu(null); setTabRename(null); }} onContextMenu={(e) => { e.preventDefault(); setTabMenu(null); setTabRename(null); }} />
-          <div
-            className="fixed z-[70] bg-shade-15151a border border-white/10 rounded-md shadow-2xl py-1 min-w-[240px] text-[11px] no-drag"
-            style={{ left: Math.min(tabMenu.x, window.innerWidth - 260), top: Math.min(tabMenu.y, window.innerHeight - 380) }}
+          <MenuBox
+            x={tabMenu.x}
+            y={tabMenu.y}
+            className="z-[70] bg-shade-15151a border border-white/10 rounded-md shadow-2xl py-1 min-w-[240px] max-w-[320px] text-[11px] no-drag"
           >
             {/* The tab's name. The editor opens inside this menu: Enter
                 keeps the name (an empty one goes back to the server's),
@@ -3261,6 +3273,18 @@ function DesktopApp() {
                   void handleEditNode(targetServer);
                 }}
               >{t("Edit server")}</button>
+            )}
+            {targetAddress && (
+              <button
+                className="w-full text-left px-3 py-1.5 hover:bg-primary/15 hover:text-primary text-zinc-200 flex items-center gap-3"
+                onClick={() => {
+                  setTabMenu(null);
+                  copyText(targetAddress).catch((e) => addLog(`${e}`, "error"));
+                }}
+              >
+                <span className="shrink-0">{t("Copy address")}</span>
+                <span className="ml-auto min-w-0 truncate font-mono text-[10.5px] text-zinc-500" dir="ltr">{targetAddress}</span>
+              </button>
             )}
             {/* A tab that hasn't connected yet (opened at startup, or an RDP
                 tab on a phone) connects; there's nothing to disconnect. */}
@@ -3335,24 +3359,34 @@ function DesktopApp() {
                 any tab, tick which OTHER tabs you want tiled beside it.
                 The right-clicked tab becomes the focused pane; ticked
                 rows become side panes. Ticking auto-applies so there's
-                no "Apply" button to hunt. Hidden entirely when there's
-                only one open session (nothing to pair with). */}
+                no "Apply" button to hunt. One row until it is opened: with
+                many tabs the list was most of the menu. Hidden entirely when
+                there's only one open session (nothing to pair with). */}
             {others.length > 0 && (
               <>
                 <div className="border-t border-white/5 my-1" />
-                <div className="px-3 pt-1 pb-1.5 flex items-center justify-between">
-                  <span className="text-[11px] font-semibold text-zinc-500">
-                    {t("Split view with")}
-                  </span>
-                  {targetIsActive && currentMerges.length > 0 && (
+                <div className="flex items-center">
+                  <button
+                    aria-expanded={tabSplitOpen}
+                    onClick={() => setTabSplitOpen(open => !open)}
+                    className="flex-1 min-w-0 text-left px-3 py-1.5 hover:bg-primary/15 hover:text-primary text-zinc-200 flex items-center gap-2"
+                  >
+                    <ChevronRight size={12} className={`shrink-0 text-zinc-500 transition-transform ${tabSplitOpen ? "rotate-90" : ""}`} />
+                    <span className="truncate">{t("Split view with")}</span>
+                    {currentMerges.length > 1 && (
+                      <span className="shrink-0 px-1.5 rounded-full bg-primary/15 text-primary text-[10px] font-semibold">{currentMerges.length - 1}</span>
+                    )}
+                  </button>
+                  {currentMerges.length > 0 && (
                     <button
                       onClick={() => { setMergedSessionIds([]); setTabMenu(null); }}
-                      className="text-[11px] font-semibold text-zinc-500 hover:text-white"
+                      className="shrink-0 px-3 py-1.5 text-[11px] font-semibold text-zinc-500 hover:text-white"
                     >
                       {t("Clear")}
                     </button>
                   )}
                 </div>
+                {tabSplitOpen && (
                 <div className="max-h-[200px] overflow-y-auto custom-scrollbar px-1 pb-1">
                   {others.map(s => {
                     const st = sessionStatuses[s.id] ?? "connecting";
@@ -3402,6 +3436,7 @@ function DesktopApp() {
                     );
                   })}
                 </div>
+                )}
               </>
             )}
 
@@ -3413,7 +3448,7 @@ function DesktopApp() {
                 setTabMenu(null);
               }}
             >{t("Close tab")}</button>
-          </div>
+          </MenuBox>
         </>
         );
       })()}
