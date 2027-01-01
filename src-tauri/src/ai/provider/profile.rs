@@ -7,11 +7,13 @@
 //! still Ollama).
 
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Profile {
     OpenRouter,
+    TrustedRouter,
     DeepSeek,
     Groq,
     Gemini,
@@ -37,8 +39,9 @@ pub enum Effort {
 }
 
 impl Profile {
-    pub const ALL: [Profile; 8] = [
+    pub const ALL: [Profile; 9] = [
         Profile::OpenRouter,
+        Profile::TrustedRouter,
         Profile::DeepSeek,
         Profile::Groq,
         Profile::Gemini,
@@ -51,6 +54,7 @@ impl Profile {
     pub fn as_str(&self) -> &'static str {
         match self {
             Profile::OpenRouter => "open_router",
+            Profile::TrustedRouter => "trusted_router",
             Profile::DeepSeek => "deep_seek",
             Profile::Groq => "groq",
             Profile::Gemini => "gemini",
@@ -84,6 +88,18 @@ impl Profile {
         !matches!(self, Profile::Ollama)
     }
 
+    /// A router passes requests on to other providers. This is what its
+    /// `provider` field takes to keep away from those that may keep or train
+    /// on what they get. On TrustedRouter `data_collection: "deny"` is only a
+    /// preference; `min_privacy` refuses a model it can't serve that way.
+    pub fn data_rule(&self) -> Option<Value> {
+        match self {
+            Profile::OpenRouter => Some(json!({"data_collection": "deny"})),
+            Profile::TrustedRouter => Some(json!({"min_privacy": "zdr"})),
+            _ => None,
+        }
+    }
+
     /// Fields of an assistant message, besides `role`, `content` and
     /// `tool_calls`, that go back with it on the next request. A missing one is
     /// a 400 on DeepSeek (thinking mode with tools) and on Gemini 3 (the thought
@@ -92,7 +108,7 @@ impl Profile {
     /// the server sent stays in the stored copy and isn't sent.
     pub fn echo_fields(&self) -> &'static [&'static str] {
         match self {
-            Profile::OpenRouter => &["reasoning", "reasoning_details"],
+            Profile::OpenRouter | Profile::TrustedRouter => &["reasoning", "reasoning_details"],
             Profile::DeepSeek => &["reasoning_content"],
             Profile::Groq => &["reasoning"],
             Profile::Gemini => &["extra_content"],
@@ -106,7 +122,7 @@ impl Profile {
         match self {
             Profile::OpenRouter => Effort::OpenRouter,
             Profile::DeepSeek => Effort::DeepSeekToggle,
-            Profile::Groq | Profile::Gemini | Profile::Ollama | Profile::LmStudio => Effort::ReasoningEffort,
+            Profile::TrustedRouter | Profile::Groq | Profile::Gemini | Profile::Ollama | Profile::LmStudio => Effort::ReasoningEffort,
             Profile::OpenAiChat | Profile::Custom => Effort::None,
         }
     }
@@ -158,6 +174,7 @@ mod tests {
         assert!(Profile::Gemini.echo_fields().contains(&"extra_content"));
         assert!(!Profile::Ollama.sends_tool_choice());
         assert!(!Profile::OpenRouter.sends_stream_options());
+        assert!(Profile::TrustedRouter.sends_stream_options());
         assert_eq!(Profile::Ollama.default_context(), 4096);
     }
 }

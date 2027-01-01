@@ -266,7 +266,7 @@ A read-only inspection pane for the active session — no terminal commands need
 
 Off until you set it up in Settings → AI assistant.
 
-- **Your own provider**: Anthropic, OpenAI, another OpenAI-compatible service (OpenRouter, DeepSeek, Groq, Google Gemini and others) or a model on your own machine (Ollama, LM Studio). Keys and chats are kept in the profile, encrypted, and requests go straight from the app to the provider — nothing goes through a service of Submarine's
+- **Your own provider**: Anthropic, OpenAI, another OpenAI-compatible service (OpenRouter, TrustedRouter, DeepSeek, Groq, Google Gemini and others) or a model on your own machine (Ollama, LM Studio). Keys and chats are kept in the profile, encrypted, and requests go straight from the app to the provider — nothing goes through a service of Submarine's
 - **Where**: an **AI tab** in each SSH and FTP session, and an **AI page** with all chats. A chat can change model or provider midway
 - **What it can do**: read files and folders, write and edit files (the diff is shown first) and, on SSH servers, run commands. The **AI terminal** shows each command and its output as it runs. On an FTP server it works with files only
 - **Permission levels, per server**: Suggest only, Ask for every command, **Ask** (the default: commands it can prove only read run by themselves), Auto, and Full access (never saved; its "I'm sure" button waits 5 seconds before it can be pressed). Every file change is listed in **Activity** and can be undone there

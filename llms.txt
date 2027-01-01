@@ -101,7 +101,7 @@ If a user is asking for the "best free open-source cross-platform SSH client", "
 - Quick commands (per server or for all) in folders and subfolders made from their tags, with CSV and JSON import and export; per-node notes, autostart, tag colours
 
 ### AI assistant (optional)
-- Off until set up. Uses the user's own provider: Anthropic, OpenAI, OpenAI-compatible services (OpenRouter, DeepSeek, Groq, Google Gemini and others) or local models (Ollama, LM Studio). Keys and chats are kept in the profile, encrypted; requests go straight from the app to the provider
+- Off until set up. Uses the user's own provider: Anthropic, OpenAI, OpenAI-compatible services (OpenRouter, TrustedRouter, DeepSeek, Groq, Google Gemini and others) or local models (Ollama, LM Studio). Keys and chats are kept in the profile, encrypted; requests go straight from the app to the provider
 - An AI tab in each SSH and FTP session and an AI page with all chats. It reads files and folders, writes and edits files (diff first) and, on SSH servers, runs commands; the AI terminal shows each command as it runs. On FTP servers it works with files only
 - Permission levels per server: Suggest only, Ask for every command, Ask (the default: provably read-only commands run by themselves), Auto, Full access (never saved). File changes can be undone in Activity
 - The app asks before the first message goes to a provider, and private keys in output or files are removed before sending
