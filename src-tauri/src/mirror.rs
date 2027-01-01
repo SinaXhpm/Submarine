@@ -287,7 +287,10 @@ struct Tidy {
 ///
 /// A pattern without `*` or `?` is matched anywhere in the path ("/" + the
 /// path, and a folder's ends with "/"). That is how skips always worked, so a
-/// mirror saved before there were globs still skips all it skipped then.
+/// mirror saved before there were globs still skips all it skipped then. But
+/// one that ends in "/" names folders by their whole name, as the app's help
+/// says (`cache/`, "folders only"): `log/` is a folder named log, and no
+/// longer `blog/` and `catalog/` too.
 #[derive(Default)]
 struct Filter {
     only: Vec<Pattern>,
@@ -306,6 +309,9 @@ impl Pattern {
             return Ok(None);
         }
         if !p.contains(['*', '?']) {
+            // A word that ends in "/" is a folder's whole name: it starts
+            // where a name does.
+            let p = if p.ends_with('/') && !p.starts_with('/') { format!("/{p}") } else { p };
             return Ok(Some(Pattern::Word(p)));
         }
         let folders_only = p.ends_with('/');
@@ -4110,6 +4116,17 @@ mod tests {
         assert!(!hits("build/", "build", false), "a file of that name");
         assert!(hits("/build/", "build/x.o", false));
         assert!(!hits("/build/", "mybuild/x.o", false));
+        // With a "/" at the end: a folder's whole name, as "/build/" is.
+        assert!(!hits("build/", "mybuild/x.o", false));
+        assert!(!hits("log/", "blog", true));
+        assert!(!hits("log/", "a/catalog/x", false));
+        assert!(hits("log/", "a/log", true));
+        assert!(hits("log/", "a/log/b/x", false));
+        assert!(hits("src/log/", "x/src/log/y", false));
+        assert!(!hits("src/log/", "mysrc/log/y", false));
+        // Without one: anywhere, as before.
+        assert!(hits("log", "blog", true));
+        assert!(hits("log", "app.log", false));
         assert!(Pattern::new("  ").unwrap().is_none());
     }
 
@@ -4149,7 +4166,8 @@ mod tests {
         assert!(filter.keeps("any/thing.txt", false));
     }
 
-    // A mirror saved before there were globs keeps skipping all it skipped.
+    // A mirror saved before there were globs keeps skipping all it skipped,
+    // but for a word that ends in "/": that names a folder's whole name now.
     #[test]
     fn what_a_skip_left_out_before_it_still_leaves_out() {
         // The skips as they were; a folder was also asked about with its "/".
@@ -4195,17 +4213,28 @@ mod tests {
             ("node_modules", true),
             ("a.swp", false),
         ];
-        let mut skipped = 0;
+        // Whether a word that ends in "/" finds a whole name in `rel`.
+        let whole = |rel: &str, pattern: &str| {
+            let p = pattern.trim();
+            !p.ends_with('/') || p.starts_with('/') || p.contains(['*', '?']) || format!("/{rel}/").contains(&format!("/{p}"))
+        };
+        let (mut skipped, mut changed) = (0, Vec::new());
         for pattern in patterns {
             let filter = Filter::new(&spec_with(&[], &[pattern], "both")).unwrap();
             for (rel, is_dir) in paths {
                 if before(rel, is_dir, pattern) {
                     skipped += 1;
-                    assert!(filter.skips(rel, is_dir), "{pattern:?} {rel}");
+                    if whole(rel, pattern) || Filter::default().skips(rel, is_dir) {
+                        assert!(filter.skips(rel, is_dir), "{pattern:?} {rel}");
+                    } else {
+                        assert!(!filter.skips(rel, is_dir), "{pattern:?} {rel}");
+                        changed.push(format!("{pattern} {rel}"));
+                    }
                 }
             }
         }
         assert!(skipped > 40, "{skipped}");
+        assert_eq!(changed, ["build/ mybuild"], "the one change among these");
     }
 
     #[test]
