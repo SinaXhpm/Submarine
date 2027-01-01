@@ -142,6 +142,9 @@ export const OPS: Record<GatewayOp, { label: string; changes: boolean }> = {
 /** It works on files, so it needs folders. */
 export const isFileOp = (o: GatewayOp) => o.startsWith("files.");
 
+/** The most folders one access can name (MAX_FOLDERS in gateway/grant.rs). */
+export const MAX_FOLDERS = 8;
+
 /** It runs commands, which an FTP server can't. */
 export const isCommandOp = (o: GatewayOp) => o.startsWith("commands.");
 
