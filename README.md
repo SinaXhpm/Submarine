@@ -297,9 +297,12 @@ The assistant's and the agents' screens are in English for now.
 ### Cloud sync (optional)
 
 - Turn it on to keep your profiles in step across your computers and your phone; sync sends **only what changed**, compressed
+- **Two devices can change the same server**: a password changed on one and a new name or place given on the other are both kept. Where both changed the same thing, the later one counts
+- The Profile page shows **what each sync did**: when it ran, which items went up or came down, and, if it failed, why and when it tries again
 - **Share a profile** with other accounts as **Owner, Editor or Viewer**; changes by others that would run something or lead a server elsewhere, and mass deletions, wait for your OK
 - Before a sync deletes rows from one of your profiles (a deletion arrives from the server), the profile is **copied next to its file** (`<name>.submarine.bak-<time>`, the newest five kept), and the sync log says how many rows went and where the copy is
-- Use the hosted server, or **point Submarine at your own sync server** ([submarine-sync-server](https://github.com/SinaXhpm/submarine-sync-server): Docker or plain PHP hosting) in Cloud Sync → Sync server, with an optional proxy for the sync connection
+- Use the hosted server, or **point Submarine at your own sync server** ([submarine-sync-server](https://github.com/SinaXhpm/submarine-sync-server): Docker or plain PHP hosting) in Cloud Sync → Sync server
+- Behind a proxy? Set an HTTP, HTTPS or SOCKS5 one for sync, with a login if it needs one, under Settings → Cloud sync, and test it there
 - What the server can and can't see is spelled out under [Security and privacy](#security-and-privacy)
 
 ## Install

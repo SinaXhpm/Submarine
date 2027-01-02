@@ -2,7 +2,8 @@ import { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Server, AlertTriangle, ChevronRight, ShieldCheck } from "lucide-react";
 import { useConfirm } from "../ui/confirm";
-import { tk, useT } from "../i18n";
+import { useT } from "../i18n";
+import ProxyEditor, { draftOf, proxyIncomplete, proxyLabel, proxyOf, type ProxyConfig, type ProxyDraft } from "./ProxyEditor";
 
 // Self-hosting: which server cloud sync uses, and an optional proxy. Shown at
 // the end of the Cloud panel, one line until "Change". The backend checks and
@@ -10,8 +11,6 @@ import { tk, useT } from "../i18n";
 // out, since a sign-in only counts on the server that issued it, and every
 // profile stays with the server it syncs with.
 
-export type ProxyMode = "system" | "direct" | "manual";
-export interface ProxyConfig { mode: ProxyMode; url: string; }
 export interface CloudConfigView {
   /** The server in use. */
   server: string;
@@ -53,25 +52,19 @@ interface Props {
   onChanged: (view: CloudConfigView, serverChanged: boolean) => void;
 }
 
-const PROXY_MODES: { mode: ProxyMode; label: string }[] = [
-  { mode: "system", label: tk("System") },
-  { mode: "direct", label: tk("None") },
-  { mode: "manual", label: tk("Manual") },
-];
-
 const SyncServerSetting = ({ view, signedIn, onChanged }: Props) => {
   const t = useT();
   const confirm = useConfirm();
   const [editing, setEditing] = useState(false);
   const [server, setServer] = useState("");
-  const [proxy, setProxy] = useState<ProxyConfig>(view.proxy);
+  const [draft, setDraft] = useState<ProxyDraft>(() => draftOf(view.proxy));
   const [proxyOpen, setProxyOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const startEdit = () => {
     setServer(view.is_custom ? view.server : "");
-    setProxy(view.proxy);
+    setDraft(draftOf(view.proxy));
     setProxyOpen(view.proxy.mode !== "system");
     setError(null);
     setEditing(true);
@@ -110,6 +103,7 @@ const SyncServerSetting = ({ view, signedIn, onChanged }: Props) => {
   // it signs this device out.
   const save = async (input: string) => {
     setError(null);
+    const proxy = proxyOf(draft);
     const custom = input.trim();
     const changing = custom
       ? custom.replace(/\/+$/, "").toLowerCase() !== view.server.toLowerCase()
@@ -168,7 +162,6 @@ const SyncServerSetting = ({ view, signedIn, onChanged }: Props) => {
 
   const input =
     "w-full h-9 px-3 bg-zinc-900/60 border border-white/10 rounded-lg text-[12.5px] font-mono text-zinc-50 placeholder:text-zinc-600 outline-none focus:border-primary/50 disabled:opacity-50";
-  const proxyLabel = proxy.mode === "manual" ? (proxy.url ? hostOf(proxy.url) : t("Manual")) : t(PROXY_MODES.find((m) => m.mode === proxy.mode)!.label);
 
   return (
     <div className="mt-2 pt-3 border-t border-white/5 text-[11.5px] text-zinc-500 space-y-2">
@@ -204,7 +197,7 @@ const SyncServerSetting = ({ view, signedIn, onChanged }: Props) => {
           <input
             value={server}
             onChange={(e) => setServer(e.target.value)}
-            onKeyDown={(e) => e.key === "Enter" && !busy && save(server)}
+            onKeyDown={(e) => e.key === "Enter" && !busy && !proxyIncomplete(draft) && save(server)}
             placeholder={t("{host} (default)", { host: hostOf(view.default_server) })}
             disabled={busy}
             className={input}
@@ -220,39 +213,11 @@ const SyncServerSetting = ({ view, signedIn, onChanged }: Props) => {
             className="flex items-center gap-1 hover:text-zinc-300"
           >
             <ChevronRight size={12} className={`transition-transform ${proxyOpen ? "rotate-90" : ""}`} />
-            {t("Proxy: {mode}", { mode: proxyLabel })}
+            {t("Proxy: {mode}", { mode: proxyLabel(draft) })}
           </button>
           {proxyOpen && (
-            <div className="pl-4 space-y-2">
-              <div role="radiogroup" aria-label={t("Proxy")} className="grid grid-cols-3 gap-1">
-                {PROXY_MODES.map((m) => (
-                  <button
-                    key={m.mode}
-                    type="button"
-                    role="radio"
-                    aria-checked={proxy.mode === m.mode}
-                    disabled={busy}
-                    onClick={() => setProxy({ ...proxy, mode: m.mode })}
-                    className={`h-7 rounded border transition-colors disabled:opacity-50 ${
-                      proxy.mode === m.mode
-                        ? "bg-primary/15 border-primary/40 text-zinc-100"
-                        : "bg-white/[0.04] border-white/10 text-zinc-400 hover:bg-white/[0.08]"
-                    }`}
-                  >
-                    {t(m.label)}
-                  </button>
-                ))}
-              </div>
-              {proxy.mode === "manual" && (
-                <input
-                  value={proxy.url}
-                  onChange={(e) => setProxy({ ...proxy, url: e.target.value })}
-                  placeholder={t("socks5h://127.0.0.1:1080 or http://user:pw@proxy:3128")}
-                  disabled={busy}
-                  className={input}
-                  aria-label={t("Proxy address")}
-                />
-              )}
+            <div className="pl-4">
+              <ProxyEditor draft={draft} disabled={busy} onChange={setDraft} />
             </div>
           )}
 
@@ -272,7 +237,7 @@ const SyncServerSetting = ({ view, signedIn, onChanged }: Props) => {
             </button>
             <button
               onClick={() => save(server)}
-              disabled={busy}
+              disabled={busy || proxyIncomplete(draft)}
               className="h-7 px-3 rounded bg-primary text-black font-bold disabled:opacity-50"
             >
               {busy ? t("Checking…") : t("Save")}
