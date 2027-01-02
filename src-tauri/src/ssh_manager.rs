@@ -1280,22 +1280,44 @@ impl SshState {
 #[derive(Clone, Default)]
 pub struct LastHeard(Arc<std::sync::atomic::AtomicU64>);
 
-/// What the server said when it closed the connection, for the message the
-/// session watcher gives once it sees the connection gone. It's the server's text:
-/// no control characters, and not all of it if it runs long.
+/// How a connection ended, for the message the session watcher gives once it
+/// sees the connection gone: what the server said when it closed it (its own
+/// text: no control characters, and not all of it if it runs long), or else
+/// the error the connection ended with.
 #[derive(Clone, Default)]
-pub struct ServerGoodbye(Arc<std::sync::Mutex<Option<String>>>);
+pub struct ServerGoodbye {
+    said: Arc<std::sync::Mutex<Option<String>>>,
+    broke: Arc<std::sync::Mutex<Option<String>>>,
+}
 
 impl ServerGoodbye {
     pub fn set(&self, message: &str) {
         let clean: String = message.chars().filter(|c| !c.is_control()).take(200).collect();
-        if let Ok(mut said) = self.0.lock() {
+        if let Ok(mut said) = self.said.lock() {
             *said = Some(clean.trim().to_string());
         }
     }
 
     pub fn take(&self) -> Option<String> {
-        self.0.lock().ok().and_then(|mut said| said.take())
+        self.said.lock().ok().and_then(|mut said| said.take())
+    }
+
+    /// It ended with an error and no word from the server. Which one tells a
+    /// dropped network, a firewall's reset and a fault of ours apart (#522).
+    pub fn set_error(&self, e: &russh::Error) {
+        let why = match e {
+            russh::Error::IO(io) if io.kind() == std::io::ErrorKind::UnexpectedEof => {
+                "The server closed the connection without saying why".to_string()
+            }
+            e => format!("Connection lost: {e}"),
+        };
+        if let Ok(mut broke) = self.broke.lock() {
+            *broke = Some(why);
+        }
+    }
+
+    pub fn take_error(&self) -> Option<String> {
+        self.broke.lock().ok().and_then(|mut broke| broke.take())
     }
 }
 
@@ -1773,10 +1795,10 @@ impl client::Handler for ClientHandler {
         Ok(())
     }
 
-    // Keeps what the server said when it closed the connection (see
-    // `ServerGoodbye`). An error must be handed back as it came, as russh's
-    // own default does: the session then ends with that error instead of a
-    // plain `Disconnect`.
+    // Keeps what the server said when it closed the connection, or the error
+    // the connection ended with (see `ServerGoodbye`). An error must be handed
+    // back as it came, as russh's own default does: the session then ends with
+    // that error instead of a plain `Disconnect`.
     async fn disconnected(
         &mut self,
         reason: client::DisconnectReason<Self::Error>,
@@ -1786,7 +1808,10 @@ impl client::Handler for ClientHandler {
                 self.server_goodbye.set(&info.message);
                 Ok(())
             }
-            client::DisconnectReason::Error(e) => Err(e),
+            client::DisconnectReason::Error(e) => {
+                self.server_goodbye.set_error(&e);
+                Err(e)
+            }
         }
     }
 
@@ -2163,6 +2188,22 @@ mod tests {
         assert_eq!(goodbye.take(), None);
         goodbye.set(&"x".repeat(500));
         assert_eq!(goodbye.take().map(|m| m.len()), Some(200));
+    }
+
+    // "Connection lost" alone can't be read in a report (#522).
+    #[test]
+    fn a_lost_connection_says_what_it_was_lost_with() {
+        use std::io::{Error, ErrorKind};
+        let goodbye = ServerGoodbye::default();
+        assert_eq!(goodbye.take_error(), None);
+        goodbye.set_error(&russh::Error::IO(ErrorKind::UnexpectedEof.into()));
+        assert_eq!(goodbye.take_error().as_deref(), Some("The server closed the connection without saying why"));
+        assert_eq!(goodbye.take_error(), None);
+        goodbye.set_error(&russh::Error::IO(Error::new(ErrorKind::TimedOut, "no answer (os error 10060)")));
+        assert_eq!(goodbye.take_error().as_deref(), Some("Connection lost: no answer (os error 10060)"));
+        goodbye.set_error(&russh::Error::Inconsistent);
+        assert_eq!(goodbye.take_error(), Some(format!("Connection lost: {}", russh::Error::Inconsistent)));
+        assert_eq!(goodbye.take(), None, "the server said nothing");
     }
 
     #[test]

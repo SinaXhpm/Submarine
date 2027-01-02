@@ -18499,7 +18499,9 @@ async fn initiate_connection(
                                         Some(said) if !said.is_empty() => format!("The server closed the connection: {said}"),
                                         Some(_) => "The server closed the connection".to_string(),
                                         None if went_quiet => "No answer to two keepalives in a row".to_string(),
-                                        None => "Connection lost".to_string(),
+                                        // The system's error or the SSH library's, where there
+                                        // is one: a reset that came while closing leaves none.
+                                        None => server_goodbye_w.take_error().unwrap_or_else(|| "Connection lost".to_string()),
                                     };
                                     // Another of the tab's connections: the tab
                                     // only resets a dot or writes a line in a
